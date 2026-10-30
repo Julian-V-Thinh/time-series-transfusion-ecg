@@ -1,7 +1,4 @@
-
-
 from dataclasses import dataclass
-
 
 @dataclass(frozen=True)
 class GenTrainingConfig:
@@ -13,7 +10,7 @@ class Hyperparameters:
     seed: int = 42
     learning_rate: float = 1e-4
     batch_size: int = 32
-    epochs: int = 100
+    epochs: int = 1000 
     latent_dim: int = 128
     num_layers: int = 4
     n_heads: int = 8

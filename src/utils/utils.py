@@ -6,13 +6,13 @@ import os
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from pathlib import Path
+
 import numpy as np
 
-# NOTE: wandb / torch chỉ import khi thật sự dùng (xem phần TODO cuối file),
-# để pipeline tiền xử lý không bắt buộc phải cài chúng.
-
-
-
+# NOTE: wandb / torch chỉ import khi thật sự dùng (xem phần TODO cuối file), để pipeline tiền xử lý không bắt buộc phải cài chúng.
+# TODO : wandb_setup, global_seed, summary, save/load_checkpoint,
+# list_runs ... Khi cần, import torch / wandb bên trong từng hàm.
 
 # def load_raw_record(
 #     data_dir: str,
@@ -122,19 +122,13 @@ import numpy as np
 #     with open(os.path.join(save_dir, "metadata.json"), "w", encoding="utf-8") as f:
 #         json.dump(metadata, f, indent=4, ensure_ascii=False)
 #
-# # def wandb_setup()
-# #
 # # def global_seed():
 # #     random = INF
 # #     return random
-# #
 # # def summary():
 # # def visual_data():
-# #
 # # def save_processed():
-# #
 # # def load_processed():
-# #
 # # def list_runs():
 # #
 # #
@@ -204,12 +198,6 @@ import numpy as np
 #
 #
 
-
-
-
-# ============================================================================
-# Đọc dữ liệu thô
-# ============================================================================
 def load_raw_record(
     data_dir: str,
     rec_id: str,
@@ -333,8 +321,56 @@ def save_segmentation_artifacts(
     with open(os.path.join(save_dir, "metadata.json"), "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=4, ensure_ascii=False)
 
+def save_checkpoint(
+    ckpt_path: Path,
+    diffusion: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    best_metric: float,
+) -> None:
+    try: 
+        import torch 
+    except:
+        print("Utils: Please install torch for load checkpoint")
+    """
+    Lưu checkpoint an toàn thông qua tệp tạm (.tmp) rồi ghi đè nguyên tử,
+    tránh hỏng tệp khi VM bị ngắt nguồn đột ngột giữa lúc đang ghi đĩa.
+    """
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ckpt_path.with_suffix(".tmp")
 
-        
+    state = {
+        "epoch": epoch,
+        "best_metric": best_metric,
+        "diffusion_state_dict": diffusion.state_dict(),
+        "diffusion_optim_state_dict": optimizer.state_dict(),
+    }
+    torch.save(state, tmp_path)
+    tmp_path.replace(ckpt_path)
 
-# TODO (giữ lại để dùng sau): wandb_setup, global_seed, summary, save/load_checkpoint,
-# list_runs ... Khi cần, import torch / wandb bên trong từng hàm.
+
+def load_checkpoint(
+    ckpt_path: Path,
+    diffusion: torch.nn.Module,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    device: str = "cpu",
+) -> tuple[int, float]:
+    try: 
+        import torch 
+    except:
+        print("Utils: Please install torch for load checkpoint")
+
+    """Khôi phục trạng thái mô hình, trả về (start_epoch, best_metric)."""
+    if not ckpt_path.exists():
+        return 0, float("inf")
+
+    print(f"[checkpoint] Đang khôi phục từ: {ckpt_path}")
+    ckpt = torch.load(ckpt_path, map_location=device)
+    diffusion.load_state_dict(ckpt["diffusion_state_dict"])
+    if optimizer is not None and "diffusion_optim_state_dict" in ckpt:
+        optimizer.load_state_dict(ckpt["diffusion_optim_state_dict"])
+
+    start_epoch = int(ckpt.get("epoch", 0))
+    best_metric = float(ckpt.get("best_metric", float("inf")))
+    print(f"[checkpoint] Tiếp tục từ epoch {start_epoch} (best_ftd = {best_metric:.4f})")
+    return start_epoch, best_metric

@@ -28,3 +28,9 @@ reports/
 checkpoints/
 artifacts/
 notebooks/
+wandb/
+datasets/
+data/
+*.pt
+*.pth
+*.ckpt
