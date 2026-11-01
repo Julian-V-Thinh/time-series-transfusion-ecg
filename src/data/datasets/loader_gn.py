@@ -12,11 +12,14 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 curr_dir = Path(__file__).resolve()
-root_dir = curr_dir.parents[3]          # <root>/src/data/datasets/<file>
+root_dir = curr_dir.parents[3]          
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
-from configs.genModel.data import ProcessDataConfig
+try:
+    from configs.genModel.data import ProcessDataConfig
+except Exception:
+    from configs.gn_cfgs.data import ProcessDataConfig
 
 
 # class ECGDataset(Dataset):

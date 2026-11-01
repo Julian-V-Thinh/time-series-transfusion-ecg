@@ -254,6 +254,13 @@ class BandpassFilterConfig:
 class BaseWindowingConfig:
     method: str = field(default="base", init=False)
 
+"""
+FIWIN = Fixed Windowing 
+ADWIN = Adaptive Windowing
+ol = overlap
+Ex: FIWIN_R_ol_512_312 = Fixed Windowing, R-peak aligned, overlap 512, stride 312
+    FIWIN_S_nol_512_312 = Fixed Windowing, Start aligned, no overlap 512, stride 312 
+"""
 
 @dataclass(frozen=True)
 class FixedWindowingConfig(BaseWindowingConfig):
@@ -284,25 +291,40 @@ class ProcessingPipeline:
 def add_cli_args(parser) -> None:
     p = parser
 
+    def _has(opt):
+        for action in p._actions:
+            if opt in getattr(action, "option_strings", []):
+                return True
+        return False
+
+    def _add(*args, **kwargs):
+        for a in args:
+            if isinstance(a, str) and a.startswith("-") and _has(a):
+                return
+        try:
+            return p.add_argument(*args, **kwargs)
+        except Exception:
+            return
+
     # dataloader
-    p.add_argument("--batch_size",  type=int, default=None)
-    p.add_argument("--num_workers", type=int, default=None)
-    p.add_argument("--no_pin",      action="store_true", help="tắt pin_memory")
+    _add("--batch_size", type=int, default=None)
+    _add("--num_workers", type=int, default=None)
+    _add("--no_pin", action="store_true", help="tắt pin_memory")
 
     # dataset / segmentation
-    p.add_argument("--data_dir",   type=str, default=None)
-    p.add_argument("--no_shuffle", action="store_true", help="tắt shuffle")
+    _add("--data_dir", type=str, default=None)
+    _add("--no_shuffle", action="store_true", help="tắt shuffle")
 
     # bandpass
-    p.add_argument("--lowcut",  type=float, default=None)
-    p.add_argument("--highcut", type=float, default=None)
-    p.add_argument("--fs",      type=float, default=None)
-    p.add_argument("--order",   type=int,   default=None)
+    _add("--lowcut", type=float, default=None)
+    _add("--highcut", type=float, default=None)
+    _add("--fs", type=float, default=None)
+    _add("--order", type=int, default=None)
 
     # windowing
-    p.add_argument("--method",  type=str, default=None, help="hard_fixed | rpeak | adaptive")
-    p.add_argument("--seq_len", type=int, default=None, help="hard_fixed: độ dài cửa sổ")
-    p.add_argument("--stride",  type=int, default=None, help="hard_fixed: bước nhảy")
-    p.add_argument("--pre_peak_ms",  type=int, default=None, help="rpeak: ms trước R-peak")
-    p.add_argument("--post_peak_ms", type=int, default=None, help="rpeak: ms sau R-peak")
-    p.add_argument("--target_len",   type=int, default=None, help="adaptive: độ dài đích sau warp")
+    _add("--method", type=str, default=None, help="hard_fixed | rpeak | adaptive")
+    _add("--seq_len", type=int, default=None, help="hard_fixed: độ dài cửa sổ")
+    _add("--stride", type=int, default=None, help="hard_fixed: bước nhảy")
+    _add("--pre_peak_ms", type=int, default=None, help="rpeak: ms trước R-peak")
+    _add("--post_peak_ms", type=int, default=None, help="rpeak: ms sau R-peak")
+    _add("--target_len", type=int, default=None, help="adaptive: độ dài đích sau warp")

@@ -34,3 +34,4 @@ data/
 *.pt
 *.pth
 *.ckpt
+wandb/

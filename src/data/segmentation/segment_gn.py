@@ -257,10 +257,51 @@ class AdaptiveRRintervalSegmentation(BaseSegmentation):
     def __init__(self, cfg: ProcessingPipeline):
         super().__init__(cfg)
         self._windower = windowing(self.w)
-        if not isinstance(self._windower,AdaptiveRRintervalWindowing):
-            raise TypeError("AdaptiveRpeakSegmentation requires windowing_method = 'adaptive_r_r_interval'")
-            
+        if not isinstance(self._windower, AdaptiveRRintervalWindowing):
+            raise TypeError("AdaptiveRRintervalSegmentation requires windowing_method = 'adaptive_r_r_interval'")
+
     def _window_record(self, processed: np.ndarray):
+        return self._windower.apply(processed)
+
+
+#******************************************************************************
+#%%%%%%%%%%%%%% SEGMENT ENTRYPOINT
+#==============================================================================
+# Đây là nơi DUY NHẤT quyết định "windowing_cfg nào -> segmentation nào".
+# Muốn thêm thuật toán mới: viết class Segmentation + class Windower, rồi thêm
+# một dòng vào dict bên dưới. Không cần sửa chỗ gọi.
+_SEGMENTERS_BY_CONFIG: Dict[type, type] = {
+    FixedWindowingConfig: FixedSegmentation,
+    # AdaptiveWindowingConfig: AdaptiveRpeakSegmentation,      # TODO
+    # AdaptiveRRintervalConfig: AdaptiveRRintervalSegmentation,  # TODO
+}
+
+
+def segment(cfg: ProcessingPipeline) -> BaseSegmentation:
+    """Endpoint: tự chọn segmentation phù hợp dựa trên cfg.windowing_cfg.
+
+    Ví dụ:
+        seg = segment(cfg)
+        train, test, save_dir = seg.run()
+    """
+    w_cfg = cfg.windowing_cfg
+
+    for win_cfg_type, seg_cls in _SEGMENTERS_BY_CONFIG.items():
+        if isinstance(w_cfg, win_cfg_type):
+            print(f"[SEGMENT] cfg={type(w_cfg).__name__} -> {seg_cls.__name__}")
+            return seg_cls(cfg)
+
+    registered = ", ".join(c.__name__ for c in _SEGMENTERS_BY_CONFIG)
+    raise ValueError(
+        f"Chưa có segmentation cho windowing_cfg={type(w_cfg).__name__} "
+        f"(method='{getattr(w_cfg, 'method', '?')}'). "
+        f"Đã đăng ký: {registered}"
+    )
+
+
+def run_segmentation(cfg: ProcessingPipeline) -> Tuple[np.ndarray, np.ndarray, str]:
+    """Tiện dụng: chọn segmentation rồi chạy luôn toàn bộ pipeline."""
+    return segment(cfg).run()
 
 
 
