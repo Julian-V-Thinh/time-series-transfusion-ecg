@@ -254,12 +254,16 @@ class BandpassFilterConfig:
 class BaseWindowingConfig:
     method: str = field(default="base", init=False)
 
+    stratery: Literal["hard_fixed", "rpeak", "adaptive"] = field(default="hard_fixed", init=False) 
+
+
 """
 FIWIN = Fixed Windowing 
 ADWIN = Adaptive Windowing
 ol = overlap
 Ex: FIWIN_R_ol_512_312 = Fixed Windowing, R-peak aligned, overlap 512, stride 312
     FIWIN_S_nol_512_312 = Fixed Windowing, Start aligned, no overlap 512, stride 312 
+{METHOD}_{ALIGNMENT}_{SEQ_LEN}_{STRIDE}_{tail_policy}_{sampling_rate}
 """
 
 @dataclass(frozen=True)

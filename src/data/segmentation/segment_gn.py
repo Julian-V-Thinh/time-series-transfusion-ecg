@@ -57,9 +57,6 @@ Luồng: load_raw_record -> preprocess_record (bandpass + minmax scaler)
 # Help Function
 ###############
 
-
-
-
 #******************************************************************************
 #%%%%%%%%%%%%%% WINDOWING 
 #==============================================================================
@@ -68,7 +65,6 @@ class BaseWindower:
     def apply(self, signals: np.ndarray) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
         """signals: (T, leads) -> windows (N, seq_len, leads), spans [(start, end), ...]"""
         raise NotImplementedError
-
 
 class HardFixedWindowing(BaseWindower):
     def __init__(self, seq_len: int, stride: int):

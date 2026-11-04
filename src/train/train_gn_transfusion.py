@@ -28,7 +28,7 @@ if str(root_dir) not in sys.path:
 
 try:
     import wandb
-    from wandb_utils import (
+    from src.utils.wandb import (
         setup_wandb,
         log_metrics,
         upload_checkpoint_async,
@@ -223,7 +223,9 @@ def trainer(cfg, args):
     ).to(device)
 
     if args.opimizer == "adamW":
+
         optimizer = torch.optim.AdamW(diffusion.parameters(), lr=args.lr, betas=(_0D.9, 0.99))
+
     else:
         optimizer = torch.optim.Adam(diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99))
 

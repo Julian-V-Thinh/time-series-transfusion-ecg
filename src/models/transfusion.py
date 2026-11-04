@@ -1,6 +1,5 @@
 """
-Paper:
-TransFusion: Generating Long, High Fidelity Time Series using Diffusion Models with Transformers (2025)
+Paper: TransFusion: Generating Long, High Fidelity Time Series using Diffusion Models with Transformers (2025)
 Reference: https://arxiv.org/abs/2502.08671
 Authors: Fahim Sikder, Resmi Ramachandranpillai, Fredrik Heintz
 License: Apache-2.0

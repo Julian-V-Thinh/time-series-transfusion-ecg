@@ -1,17 +1,16 @@
 """
 Paper: 
-Author
-License: MIT
+Reference: 
+Authors: 
+License: MIT 
 
+This code is adapted from:
+Repository: https://github.com/emadeldeen24/ECGTransForm
+Code author:  
+Original file: 
 
-Repo: https://github.com/emadeldeen24/ECGTransForm
-
-
-
-
+Modifications:
 """
-
-
 
 import torch
 from torch import nn

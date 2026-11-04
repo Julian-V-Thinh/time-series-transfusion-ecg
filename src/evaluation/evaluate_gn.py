@@ -1,74 +1,83 @@
 from __future__ import annotations
 
+import importlib
 import json
-import warnings
+import os
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
 import matplotlib.pyplot as plt
-from scipy.stats import pearsonr
+import numpy as np
 from scipy.fft import fft, fftfreq
 from scipy.linalg import sqrtm
+from sklearn.base import clone
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.svm import SVC
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import StratifiedKFold, train_test_split
 
 try:
-    import neurokit2 as nk 
-    AVALIBLE_NK =  True 
+    import neurokit2 as nk
+
+    AVAILABLE_NK = True
 except ImportError:
-    AVALIBLE_NK = False
+    AVAILABLE_NK = False
 
 try:
-
-    import os
-    os.environ["KERAS_BACKEND"] = "torch"
+    os.environ.setdefault("KERAS_BACKEND", "torch")
     import keras
+    import tsgm
     import tsgm.metrics as tsgm_m
-    AVALIBLE_TSGM = True
+    from tsgm.metrics import BaseDownstreamEvaluator, DownstreamPerformanceMetric
+
+    AVAILABLE_TSGM = True
 except ImportError:
-    AVALIBLE_TSGM = False
-    
-"""
-Metrics:
-    - Fidelity: n-th epochs
-        * distance/similarity: 
-        MMD                      — distribution distance  (via tsgm)
-        Fréchet Time-Series Dist — FID-style distance in feature space | 
-        Fréchet Time-Series Distance (FTD)
-        #TODO: xem xets lai metric nay xem cai nao thich hop
-        DTW 
-        Autocorrelation Sim.     — temporal structure diff
-        * visualization 
-        PCA                      — visualization
-        t-SNE                    — visualization
-        sample traces            - visualization   
-        * statistical validity     
-    - Diversity: n-th epoch
-        Coverage
-        Discriminative Score     — real vs fake classifier (via tsgm)
-        FFT Reconstruction Error — spectral amplitude difference
-        Reference: TimeGAN: Time-series Generative Adversarial Networks - GS. Jinsung Yoon, GS. Mihaela van der Schaar 
-                   FreGAN: Frequency-consistent GAN for Time-series Generation - Viện Khoa học và Công nghệ Tiên tiến Hàn Quốc (KAIST)
-                   BeatGAN: Anomalous Time-Series Detection and Generation - 
-        Sig-W1 Metric            — path signature Wasserstein-1 distance
-        Reference: https://arxiv.org/abs/2206.05064 ???
-                   https://gdr-trag.math.cnrs.fr/cirm2021/slides/ni.pdf
-            
-    - Utility: final check  
-        Downstream Effectiveness — train-on-fake/test-on-real accuracy (via tsgm)
-    NOTE: trained model to make label for d_syn 
-    - Clincal Metric: final check  
-        HRV Metrics              — SDNN, RMSSD (via NeuroKit2 / scipy)
-        Morphological Intervals  — PR interval, QRS duration, QT/QTc
-    - Expert Examinate: surrvey form
+    AVAILABLE_TSGM = False
+    BaseDownstreamEvaluator = object
+    DownstreamPerformanceMetric = None
 
-"""
+AVALIBLE_TSGM = AVAILABLE_TSGM
+AVALIBLE_NK = AVAILABLE_NK
 
-# HELP FUNCTION 
+
+# ============================================================================
+# Helpers
+# ============================================================================
+
+
+def _as_3d(data: np.ndarray, name: str = "data") -> np.ndarray:
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr[..., np.newaxis]
+    if arr.ndim != 3:
+        raise ValueError(f"{name} phải có shape (N, seq_len, features), nhận {arr.shape}")
+    return arr
+
+
+def _as_labels(labels: np.ndarray, name: str = "labels") -> np.ndarray:
+    arr = np.asarray(labels)
+    if arr.ndim > 1:
+        arr = np.argmax(arr, axis=-1) if arr.ndim == 2 else arr.reshape(len(arr), -1)[:, 0]
+    return arr.astype(np.int64).reshape(-1)
+
+
+def _as_cfg(cfg: Any) -> Dict[str, Any]:
+    if cfg is None:
+        return {}
+    if isinstance(cfg, dict):
+        return dict(cfg)
+    if hasattr(cfg, "items"):
+        return dict(cfg.items())
+    return {}
+
 
 def prepare_and_subsample(
     real: np.ndarray,
@@ -78,10 +87,7 @@ def prepare_and_subsample(
     max_samples: int = 500,
     seed: int = 42,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
-    """
-    Transform to Shape(N, seq_len, channels)
-    Balancing the samples 
-    """
+    """Chuẩn hoá về (N, seq_len, features), cân bằng số mẫu và lấy mẫu ngẫu nhiên có seed."""
     real = np.asarray(real, dtype=np.float64)
     fake = np.asarray(fake, dtype=np.float64)
 
@@ -103,16 +109,17 @@ def prepare_and_subsample(
 
     return sub_r, sub_f, sub_lr, sub_lf
 
+
 def compute_tsgm_statistics(real: np.ndarray, fake: np.ndarray) -> Dict[str, float]:
-    """Gom nhóm các phép đo thống kê từ thư viện tsgm (nếu đã cài đặt)."""
-    results = {}
-    if not AVALIBLE_TSGM:
+    """Tính MMD và chênh lệch spectral entropy bằng tsgm."""
+    results: Dict[str, float] = {}
+    if not AVAILABLE_TSGM:
         return results
 
     try:
         results["mmd"] = float(tsgm_m.MMDMetric()(real, fake))
-    except Exception as e:
-        print(f"[ evaluator ] Lỗi khi tính MMD: {e}")
+    except Exception as exc:
+        print(f"[ evaluator ] Lỗi khi tính MMD: {exc}")
 
     try:
         results["entropy_diff"] = abs(
@@ -121,14 +128,351 @@ def compute_tsgm_statistics(real: np.ndarray, fake: np.ndarray) -> Dict[str, flo
     except Exception:
         pass
 
-    return results  
+    return results
 
-#%%%%%%%%%%%%%%%%%
-# FIDELITY        
-#%%%%%%%%%%%%%%%%%
-    
-    # visualization: PCA & t-SNE, sample traces, FFT comparison
-    #%%%%%%%%%%%%%%%%%%%
+
+# ============================================================================
+# Label generation for synthetic data
+# ============================================================================
+
+
+def _import_from_path(path: str) -> Any:
+    if ":" in path:
+        module_name, attr = path.split(":", 1)
+    else:
+        module_name, attr = path.rsplit(".", 1)
+    module = importlib.import_module(module_name)
+    return getattr(module, attr)
+
+
+def _resolve_builder(builder: Any) -> Optional[Callable]:
+    if builder is None:
+        return None
+    if callable(builder):
+        return builder
+    if isinstance(builder, str):
+        return _import_from_path(builder)
+    raise TypeError(f"model_builder không hợp lệ: {type(builder)!r}")
+
+
+def _looks_like_state_dict(obj: Any) -> bool:
+    if not isinstance(obj, dict) or not obj:
+        return False
+    values = list(obj.values())
+    return all(hasattr(v, "shape") for v in values)
+
+
+def _load_trained_model(
+    model_path: Optional[Union[str, Path]],
+    cfg: Any = None,
+    device: Optional[str] = None,
+) -> Any:
+    """Load model đã train từ checkpoint .pt/.pth, .pkl/.joblib hoặc .keras/.h5."""
+    cfg = _as_cfg(cfg)
+    if model_path is None:
+        model = cfg.get("model") or cfg.get("labels_model")
+        if model is None:
+            raise ValueError(
+                "Cần truyền model hoặc labels_model_path/model_builder trong cfg."
+            )
+        return model
+
+    path = Path(model_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Không tìm thấy label model: {path}")
+
+    suffix = path.suffix.lower()
+
+    if suffix in {".pkl", ".pickle", ".joblib"}:
+        import joblib
+
+        return joblib.load(path)
+
+    if suffix in {".keras", ".h5", ".hdf5"}:
+        return keras.models.load_model(path)
+
+    if suffix not in {".pt", ".pth", ".ckpt", ".bin"}:
+        raise ValueError(f"Không hỗ trợ định dạng checkpoint: {suffix}")
+
+    import torch
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    try:
+        obj = torch.load(path, map_location=device, weights_only=False)
+    except TypeError:
+        obj = torch.load(path, map_location=device)
+
+    if isinstance(obj, torch.nn.Module):
+        return obj.to(device).eval()
+
+    builder = _resolve_builder(cfg.get("model_builder") or cfg.get("model_class"))
+    model_kwargs = dict(cfg.get("model_kwargs") or {})
+
+    if builder is None:
+        embedded_builder = obj.get("model_builder") if isinstance(obj, dict) else None
+        builder = _resolve_builder(embedded_builder)
+        if isinstance(obj, dict):
+            model_kwargs = {**obj.get("model_kwargs", {}), **model_kwargs}
+
+    if builder is None:
+        raise ValueError(
+            "Checkpoint không chứa model object. Hãy truyền cfg['model_builder'] "
+            "và cfg['model_kwargs'] để khởi tạo kiến trúc trước khi load state_dict."
+        )
+
+    model = builder(**model_kwargs)
+
+    if isinstance(obj, dict):
+        state = None
+        for key in ("model_state_dict", "state_dict", "diffusion_state_dict"):
+            if key in obj:
+                state = obj[key]
+                break
+        if state is None and _looks_like_state_dict(obj):
+            state = obj
+        if state is None:
+            raise ValueError("Không tìm thấy state_dict trong checkpoint.")
+        model.load_state_dict(state)
+
+    return model.to(device).eval()
+
+
+def _infer_torch_layout(model: Any, data: np.ndarray) -> str:
+    """Trả về 'nct' nếu model nhận (N, C, T), ngược lại 'ntc'."""
+    seq_len, n_features = int(data.shape[1]), int(data.shape[2])
+    for param in model.parameters():
+        if param.ndim == 3:
+            in_channels = int(param.shape[1])
+            if in_channels == n_features and in_channels != seq_len:
+                return "nct"
+            if in_channels == seq_len and in_channels != n_features:
+                return "ntc"
+            break
+    if n_features == 1 and seq_len != 1:
+        return "nct"
+    return "ntc"
+
+
+def _to_layout(data: np.ndarray, layout: str) -> np.ndarray:
+    if layout == "nct":
+        return np.transpose(data, (0, 2, 1))
+    return data
+
+
+def _logits_to_probabilities(logits: Any) -> np.ndarray:
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.ndim == 3:
+        arr = arr.reshape(arr.shape[0], -1)
+    if arr.ndim == 1 or (arr.ndim == 2 and arr.shape[1] == 1):
+        z = np.clip(arr.reshape(-1), -50.0, 50.0)
+        return 1.0 / (1.0 + np.exp(-z))
+    arr = arr - arr.max(axis=1, keepdims=True)
+    exp = np.exp(arr)
+    return exp / exp.sum(axis=1, keepdims=True)
+
+
+def _probabilities_to_labels(
+    probabilities: Any, threshold: float = 0.5, label_offset: int = 0
+) -> np.ndarray:
+    arr = np.asarray(probabilities)
+    if arr.ndim == 3:
+        arr = arr.reshape(arr.shape[0], -1)
+    if arr.ndim == 1 or (arr.ndim == 2 and arr.shape[1] == 1):
+        labels = (arr.reshape(-1) >= threshold).astype(np.int64)
+    else:
+        labels = np.argmax(arr, axis=-1).astype(np.int64)
+    return labels + int(label_offset)
+
+
+def _logits_to_labels(logits: Any, threshold: float = 0.5, label_offset: int = 0) -> np.ndarray:
+    arr = np.asarray(logits)
+    if arr.ndim == 3:
+        arr = arr.reshape(arr.shape[0], -1)
+    if arr.ndim == 1 or (arr.ndim == 2 and arr.shape[1] == 1):
+        probs = _logits_to_probabilities(arr)
+        labels = (probs >= threshold).astype(np.int64)
+    else:
+        labels = np.argmax(arr, axis=-1).astype(np.int64)
+    return labels + int(label_offset)
+
+
+def _predict_torch(
+    model: Any,
+    data: np.ndarray,
+    cfg: Dict[str, Any],
+    batch_size: int,
+    device: Optional[str],
+    return_scores: bool = False,
+) -> np.ndarray:
+    import torch
+
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    model = model.to(device).eval()
+
+    layout = str(cfg.get("input_layout", "auto")).lower()
+    if layout in {"auto", "nct", "channel_first", "cf"}:
+        if layout == "auto":
+            layout = _infer_torch_layout(model, data)
+        else:
+            layout = "nct"
+    else:
+        layout = "ntc"
+    x = _to_layout(data, layout)
+
+    threshold = float(cfg.get("threshold", 0.5))
+    label_offset = int(cfg.get("label_offset", 0))
+    outputs: List[np.ndarray] = []
+
+    with torch.no_grad():
+        for start in range(0, len(x), batch_size):
+            batch = torch.from_numpy(np.ascontiguousarray(x[start : start + batch_size])).float()
+            output = model(batch.to(device))
+            if isinstance(output, (tuple, list)):
+                output = output[0]
+            outputs.append(output.detach().cpu().numpy())
+
+    if not outputs:
+        dtype = np.float32 if return_scores else np.int64
+        shape = (0,) if not return_scores else (0, 1)
+        return np.empty(shape, dtype=dtype)
+
+    scores = np.concatenate(outputs, axis=0)
+    if return_scores:
+        return _logits_to_probabilities(scores)
+    return _logits_to_labels(scores, threshold, label_offset)
+
+
+def _predict_sklearn(
+    model: Any,
+    data: np.ndarray,
+    cfg: Dict[str, Any],
+    return_scores: bool = False,
+) -> np.ndarray:
+    x = data.reshape(len(data), -1) if cfg.get("sklearn_flatten", True) else data
+
+    if return_scores:
+        if hasattr(model, "predict_proba"):
+            return np.asarray(model.predict_proba(x))
+        if hasattr(model, "decision_function"):
+            scores = np.asarray(model.decision_function(x))
+            return _logits_to_probabilities(scores)
+        raise ValueError("Sklearn label model không hỗ trợ predict_proba/decision_function.")
+
+    scores = _positive_scores(model, x)
+    if scores is not None:
+        probs = scores if hasattr(model, "predict_proba") else _logits_to_probabilities(scores)
+        threshold = float(cfg.get("threshold", 0.5))
+        if probs.ndim == 1 or (probs.ndim == 2 and probs.shape[1] == 1):
+            labels = (np.asarray(probs).reshape(-1) >= threshold).astype(np.int64)
+        else:
+            labels = np.argmax(probs, axis=-1).astype(np.int64)
+        return labels + int(cfg.get("label_offset", 0))
+
+    preds = np.asarray(model.predict(x)).reshape(-1).astype(np.int64)
+    return preds + int(cfg.get("label_offset", 0))
+
+
+def _predict_keras(
+    model: Any,
+    data: np.ndarray,
+    cfg: Dict[str, Any],
+    batch_size: int,
+    return_scores: bool = False,
+) -> np.ndarray:
+    layout = str(cfg.get("input_layout", "auto")).lower()
+    if layout in {"auto", "nct", "channel_first", "cf"}:
+        layout = "nct" if data.shape[2] == 1 else "ntc"
+    x = _to_layout(data, layout)
+    preds = np.asarray(model.predict(x, batch_size=batch_size, verbose=0))
+    if bool(cfg.get("keras_outputs_logits", False)):
+        probabilities = _logits_to_probabilities(preds)
+    else:
+        probabilities = preds
+    if return_scores:
+        return probabilities
+    return _probabilities_to_labels(
+        probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+    )
+
+
+def generate_labels_from_data(
+    data: np.ndarray,
+    cfg: Any = None,
+    model: Any = None,
+    *,
+    batch_size: int = 256,
+    device: Optional[str] = None,
+    return_probabilities: bool = False,
+) -> Union[np.ndarray, Tuple[np.ndarray, Optional[np.ndarray]]]:
+    """Sinh nhãn cho dữ liệu tổng hợp bằng một trained model.
+
+    Model có thể là:
+      * torch.nn.Module đã train, hoặc checkpoint .pt kèm cfg["model_builder"];
+      * sklearn estimator (đã fit) hoặc file .pkl/.joblib;
+      * keras model hoặc file .keras/.h5;
+      * callable nhận numpy array và trả về logits/probabilities.
+
+    Các key cfg hữu ích:
+      labels_model_path, model, model_builder, model_kwargs, input_layout
+      ("auto" | "ntc" | "nct"), threshold, label_offset, sklearn_flatten,
+      keras_outputs_logits (mặc định False vì keras.predict trả probabilities).
+    """
+    cfg = _as_cfg(cfg)
+    data = _as_3d(data, "synthetic data")
+
+    model_path = cfg.get("labels_model_path") or cfg.get("model_path") or cfg.get("label_model_path")
+    if model is None:
+        model = _load_trained_model(model_path, cfg, device=device)
+
+    if callable(model) and not hasattr(model, "predict") and not hasattr(model, "forward"):
+        preds = model(data)
+        probabilities = _logits_to_probabilities(preds)
+        labels = _probabilities_to_labels(
+            probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+        )
+        return (labels, probabilities) if return_probabilities else labels
+
+    import torch
+
+    if isinstance(model, torch.nn.Module):
+        if return_probabilities:
+            probabilities = _predict_torch(
+                model, data, cfg, batch_size, device, return_scores=True
+            )
+            labels = _probabilities_to_labels(
+                probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+            )
+            return labels, probabilities
+        labels = _predict_torch(model, data, cfg, batch_size, device)
+    elif hasattr(model, "predict") and not hasattr(model, "forward"):
+        is_keras = model.__class__.__module__.startswith("keras") or hasattr(model, "input_shape")
+        if is_keras:
+            if return_probabilities:
+                probabilities = _predict_keras(model, data, cfg, batch_size, return_scores=True)
+                labels = _probabilities_to_labels(
+                    probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+                )
+                return labels, probabilities
+            labels = _predict_keras(model, data, cfg, batch_size)
+        else:
+            if return_probabilities:
+                probabilities = _predict_sklearn(model, data, cfg, return_scores=True)
+                labels = _probabilities_to_labels(
+                    probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+                )
+                return labels, probabilities
+            labels = _predict_sklearn(model, data, cfg)
+    else:
+        raise TypeError(f"Không hỗ trợ label model kiểu {type(model)!r}")
+
+    return labels
+
+
+# ============================================================================
+# Fidelity: visualization
+# ============================================================================
+
+
 def plot_pca_tsne(
     real: np.ndarray,
     fake: np.ndarray,
@@ -136,21 +480,19 @@ def plot_pca_tsne(
     perplexity: int = 30,
     seed: int = 42,
 ) -> plt.Figure:
-    """Vẽ song song PCA và t-SNE trên một khung hình để dễ đối chiếu."""
+    """Vẽ song song PCA và t-SNE trên cùng một khung hình."""
     X_real = real.reshape(len(real), -1)
     X_fake = fake.reshape(len(fake), -1)
 
-    # 1. PCA: Fit trên dữ liệu thực, chiếu cả hai lên cùng không gian
     pca = PCA(n_components=2, random_state=seed).fit(X_real)
     pca_r = pca.transform(X_real)
     pca_f = pca.transform(X_fake)
 
-    # 2. t-SNE: Fit chung trên tập hợp nhất
     X_all = np.concatenate([X_real, X_fake], axis=0)
     eff_perp = min(perplexity, max(5, len(X_all) // 4))
     tsne = TSNE(n_components=2, perplexity=eff_perp, random_state=seed)
     emb_all = tsne.fit_transform(X_all)
-    tsne_r, tsne_f = emb_all[:len(X_real)], emb_all[len(X_real):]
+    tsne_r, tsne_f = emb_all[: len(X_real)], emb_all[len(X_real) :]
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
 
@@ -184,9 +526,9 @@ def plot_sample_traces(
 
     for i in range(n_traces):
         axes[i, 0].plot(real[i, :, channel], color="#1f77b4", lw=1.0)
-        axes[i, 0].set_title(f"Real Sample #{i+1}")
+        axes[i, 0].set_title(f"Real Sample #{i + 1}")
         axes[i, 1].plot(fake[i, :, channel], color="#ff7f0e", lw=1.0)
-        axes[i, 1].set_title(f"Synthetic Sample #{i+1}")
+        axes[i, 1].set_title(f"Synthetic Sample #{i + 1}")
 
     fig.suptitle("Waveform Comparison — Real vs Synthetic", fontsize=13)
     fig.tight_layout()
@@ -201,7 +543,7 @@ def plot_fft_spectrum(
     save_path: Path,
     channel: int = 0,
 ) -> plt.Figure:
-    """So sánh phổ biên độ tần số trung bình (Mean Amplitude Spectrum)."""
+    """So sánh phổ biên độ tần số trung bình giữa real và synthetic."""
     seq_len = real.shape[1]
     half_len = seq_len // 2
     freqs = fftfreq(seq_len, d=1.0 / fs)[:half_len]
@@ -219,14 +561,22 @@ def plot_fft_spectrum(
     fig.tight_layout()
     fig.savefig(save_path, dpi=150)
     return fig
-    # distance/similarity: MMD, FTD, autocorrelation similarity 
-    #%%%%%%%%%%%%%%%%%%%%
+
+
+# ============================================================================
+# Fidelity: distances
+# ============================================================================
+
+
+def compute_rmse(real: np.ndarray, fake: np.ndarray) -> float:
+    """RMSE giữa hai tập dữ liệu đã flatten."""
+    X_r = real.reshape(len(real), -1)
+    X_f = fake.reshape(len(fake), -1)
+    return float(np.sqrt(np.mean((X_r - X_f) ** 2)))
+
 
 def compute_frechet_distance(real: np.ndarray, fake: np.ndarray, eps: float = 1e-6) -> float:
-    """
-    Khoảng cách Fréchet (FTD) trên không gian phẳng với điều chuẩn ma trận (regularization)
-    để tránh suy biến số học khi số mẫu nhỏ hơn số chiều.
-    """
+    """Fréchet distance trên không gian flatten với regularization."""
     X_r = real.reshape(len(real), -1)
     X_f = fake.reshape(len(fake), -1)
 
@@ -240,12 +590,11 @@ def compute_frechet_distance(real: np.ndarray, fake: np.ndarray, eps: float = 1e
         cov_mean = cov_mean.real
 
     ftd = float(diff @ diff + np.trace(sigma_r + sigma_f - 2.0 * cov_mean))
-
     return max(0.0, ftd)
 
 
 def compute_fft_mae(real: np.ndarray, fake: np.ndarray) -> float:
-    """Sai số tuyệt đối trung bình (MAE) giữa hai phổ biên độ FFT."""
+    """MAE giữa hai phổ biên độ FFT trung bình."""
     half = real.shape[1] // 2
     amp_r = np.mean(np.abs(fft(real, axis=1))[:, :half, :], axis=0)
     amp_f = np.mean(np.abs(fft(fake, axis=1))[:, :half, :], axis=0)
@@ -253,14 +602,11 @@ def compute_fft_mae(real: np.ndarray, fake: np.ndarray) -> float:
 
 
 def compute_autocorr_mae(real: np.ndarray, fake: np.ndarray, max_lag: int = 50) -> float:
-    """
-    Sai số tuyệt đối trung bình của hệ số tự tương quan (ACF) qua các độ trễ (lags).
-    Đã được vector hóa để chạy nhanh trên tập mẫu lớn.
-    """
+    """MAE của hệ số tự tương quan trung bình qua các lag."""
     max_lag = min(max_lag, real.shape[1] // 2)
 
     def _mean_acf(data: np.ndarray) -> np.ndarray:
-        x = data[:, :, 0]  # (N, L)
+        x = data[:, :, 0]
         x_centered = x - np.mean(x, axis=1, keepdims=True)
         var = np.var(x, axis=1) + 1e-12
         acf_lags = []
@@ -275,7 +621,7 @@ def compute_autocorr_mae(real: np.ndarray, fake: np.ndarray, max_lag: int = 50) 
 
 
 def compute_correlation_mae(real: np.ndarray, fake: np.ndarray) -> float:
-    """Sai số tuyệt đối trung bình giữa hai ma trận tương quan chéo theo thời gian/đặc trưng."""
+    """MAE giữa hai ma trận tương quan cross-feature."""
     X_r = real.reshape(len(real), -1)
     X_f = fake.reshape(len(fake), -1)
     corr_r = np.nan_to_num(np.corrcoef(X_r, rowvar=False), nan=0.0)
@@ -283,539 +629,610 @@ def compute_correlation_mae(real: np.ndarray, fake: np.ndarray) -> float:
     return float(np.mean(np.abs(corr_r - corr_f)))
 
 
-# # via tsgm.metrics
-# def mmd(
-#     real: np.ndarray, 
-#     fake: np.ndarray,
-# )-> float:
-#     """
-#     Maximum Mean Discrepancy (MMD) metric for time-series data.
-#     Lower = better distributional match.
-#     """ 
-#     return float(MMDMetric()(real, fake))
-#
-#
-# def discriminative(
-#         real: np.ndarray, 
-#         fake: np.ndarray
-# ) -> float:
-#     """
-#
-#     """
-#     return float(DiscriminativeMetric()(real, fake))
-#
-# def _predictive(self, real: np.ndarray, fake: np.ndarray) -> float:
-#     return float(PredictiveMetric()(real, fake))
-#
-# def DTW():
-#
-#
-# def fid(q,q):
-#     """
-#     Reference: https://github.com/spiros/discrete_frechet/blob/master/frechetdist.py
-#     or using API from tslear.metrics 
-#     """
-#
-#         output_dir = Path(output_dir)
-#         output_dir.mkdir(parents=True, exist_ok=True)
-#
-#         real_data      = np.asarray(real_data)
-#         synthetic_data = np.asarray(synthetic_data)
-#
-#         # căn bằng số lượng mẫu
-#         n = min(len(real_data), len(synthetic_data), self.ecfg.sample_size)
-#         idx_real = np.random.permutation(len(real_data))[:n]
-#         idx_fake = np.random.permutation(len(synthetic_data))[:n]
-#         real = real_data[idx_real]
-#         fake = synthetic_data[idx_fake]
-#         labels_real_sub = labels_real[idx_real] if labels_real is not None else None
-#         labels_fake_sub = labels_fake[idx_fake] if labels_fake is not None else None
-#     def _frechet_ts_distance(self, real: np.ndarray, fake: np.ndarray) -> float:
-#         """
-#         FID-style Fréchet distance computed in the flattened feature space.
-#
-#         FTD = ||μ_r − μ_f||² + Tr(Σ_r + Σ_f − 2(Σ_r Σ_f)^{1/2})
-#
-#         Lower = better distributional match.
-#
-#         Note: đây là approximate FTD không qua neural feature extractor.
-#         Để có FTD chính xác hơn, thay X_* bằng activation từ một encoder
-#         đã huấn luyện trên ECG.
-#         """
-#         from scipy.linalg import sqrtm
-#
-#         X_real = real.reshape(len(real), -1).astype(np.float64)
-#         X_fake = fake.reshape(len(fake), -1).astype(np.float64)
-#
-#         mu_r, mu_f = X_real.mean(axis=0), X_fake.mean(axis=0)
-#         sigma_r    = np.cov(X_real, rowvar=False)
-#         sigma_f    = np.cov(X_fake, rowvar=False)
-#
-#         diff       = mu_r - mu_f
-#         cov_mean   = sqrtm(sigma_r @ sigma_f)
-#
-#         # sqrtm có thể trả về complex do floating-point noise nhỏ
-#         if np.iscomplexobj(cov_mean):
-#             cov_mean = cov_mean.real
-#
-#         ftd = float(diff @ diff + np.trace(sigma_r + sigma_f - 2.0 * cov_mean))
-#         return ftd
-#
-#
-# def correlation_similarity:
-#     """
-#     Reference: https://github.com/yuta-hi/pytorch_similarity
-#
-#     """
-#
-#
-#
+# ============================================================================
+# Downstream effectiveness (TSGM flow)
+# ============================================================================
 
-#%%%%%%%%%%%%%%%%
-# DIVERSITY 
-#%%%%%%%%%%%%%%%%
-    
-# # via tsgm.metrics
-# def entropy(
-#
-# ): 
-#
-# #via tsgm.metrics
-# def shannon_entropy():
-#
-# # via tsgm.metrics
-# def pairwawise_distance():
-#
-# def coverage(): 
-#
 
-# #%%%%%%%%%%%%%%%%
-# # CLINCAL  
-# #%%%%%%%%%%%%%%%%
-#  def compute_hrv_metrics(data: np.ndarray, fs: int = 500, channel: int = 0) -> Dict[str, float]:
-#     """Trích xuất SDNN, RMSSD, Mean RR và pNN50 trên toàn tập dữ liệu."""
-#     if not AVALIABLE_NK:
-#         return {}
-#
-#     sdnn_l, rmssd_l, mrr_l, pnn50_l = [], [], [], []
-#     for sample in data:
-#         sig = sample[:, channel]
-#         try:
-#             _, info = nk.ecg_peaks(sig, sampling_rate=fs)
-#             r_peaks = info["ECG_R_Peaks"]
-#             if len(r_peaks) < 3:
-#                 continue
-#             rri = np.diff(r_peaks) / fs * 1000.0  # Đổi sang ms
-#             diff_rri = np.diff(rri)
-#
-#             sdnn_l.append(float(np.std(rri, ddof=1)))
-#             rmssd_l.append(float(np.sqrt(np.mean(diff_rri ** 2))))
-#             mrr_l.append(float(np.mean(rri)))
-#             pnn50_l.append(float(np.mean(np.abs(diff_rri) > 50.0) * 100.0))
-#         except Exception:
-#             continue
-#
-#     def _mean(lst):
-#         return float(np.mean(lst)) if lst else float("nan")
-#
-#     return {
-#         "sdnn_ms": _mean(sdnn_l),
-#         "rmssd_ms": _mean(rmssd_l),
-#         "mean_rr_ms": _mean(mrr_l),
-#         "pnn50_pct": _mean(pnn50_l),
-#         "valid_hrv_ratio": len(sdnn_l) / max(1, len(data)),  # Tỉ lệ mẫu tìm được đỉnh R hợp lệ
-#     }
-#
-#
-# def compute_morphology_metrics(data: np.ndarray, fs: int = 500, channel: int = 0) -> Dict[str, float]:
-#     """
-#     Trích xuất khoảng PR, QRS, QT và QTc (Bazett).
-#     Sử dụng kiểm tra đồng bộ chỉ số (index-aligned) theo từng nhịp R để tránh lệch pha.
-#     """
-#     if not AVALIABLE_NK:
-#         return {}
-#
-#     pr_l, qrs_l, qt_l, qtc_l = [], [], [], []
-#     for sample in data:
-#         sig = sample[:, channel]
-#         try:
-#             _, rpeaks_info = nk.ecg_peaks(sig, sampling_rate=fs)
-#             r_peaks = rpeaks_info["ECG_R_Peaks"]
-#             if len(r_peaks) < 2:
-#                 continue
-#
-#             _, waves = nk.ecg_delineate(sig, rpeaks_info, sampling_rate=fs, method="dwt")
-#             p_onsets = waves.get("ECG_P_Onsets", [])
-#             q_peaks = waves.get("ECG_Q_Peaks", [])
-#             s_offsets = waves.get("ECG_S_Offsets", [])
-#             t_offsets = waves.get("ECG_T_Offsets", [])
-#
-#             # Đảm bảo độ dài danh sách điểm mốc khớp với số lượng đỉnh R
-#             n_beats = len(r_peaks)
-#             if not all(len(lst) == n_beats for lst in [p_onsets, q_peaks, s_offsets, t_offsets]):
-#                 continue
-#
-#             for b in range(n_beats):
-#                 p_on, q_pk, r_pk, s_off, t_off = (
-#                     p_onsets[b], q_peaks[b], r_peaks[b], s_offsets[b], t_offsets[b]
-#                 )
-#                 if any(np.isnan([p_on, q_pk, r_pk, s_off, t_off])):
-#                     continue
-#
-#                 # Kiểm tra thứ tự sinh lý hợp lệ: P_onset < Q_peak < R_peak < S_offset < T_offset
-#                 if not (p_on < q_pk <= r_pk <= s_off < t_off):
-#                     continue
-#
-#                 pr = (q_pk - p_on) / fs * 1000.0
-#                 qrs = (s_off - q_pk) / fs * 1000.0
-#                 qt = (t_off - q_pk) / fs * 1000.0
-#
-#                 rr_ms = (
-#                     (r_pk - r_peaks[b - 1]) / fs * 1000.0 if b > 0
-#                     else (r_peaks[b + 1] - r_pk) / fs * 1000.0
-#                 )
-#                 if rr_ms > 200.0:  # Ngưỡng RR tối thiểu hợp lý (tương ứng < 300 bpm)
-#                     qtc = qt / np.sqrt(rr_ms / 1000.0)
-#                     pr_l.append(pr)
-#                     qrs_l.append(qrs)
-#                     qt_l.append(qt)
-#                     qtc_l.append(qtc)
-#         except Exception:
-#             continue
-#
-#     def _mean(lst):
-#         return float(np.mean(lst)) if lst else float("nan")
-#
-#     return {
-#         "pr_ms": _mean(pr_l),
-#         "qrs_ms": _mean(qrs_l),
-#         "qt_ms": _mean(qt_l),
-#         "qtc_ms": _mean(qtc_l),
-#     }   
-#     # morphological intervals: PR interval, QRS duration, QT/QTc 
-#     #%%%%%%%%%%%%%%%%%%%%%%%%
-#
-# # #
-# # #     # ──────────────────────────────────────────────────────
-# # #     # Morphological Interval Deviations  (requires NeuroKit2)
-# # #     # ──────────────────────────────────────────────────────
-# # #
-# # #     def extract_morphology(self, data: np.ndarray) -> Dict[str, float]:
-# # #         """
-# # #         Đo và so sánh độ dài (ms) của các khoảng sinh lý ECG:
-# # #             - PR interval   : Từ đầu sóng P đến đầu phức bộ QRS.
-# # #             - QRS duration  : Thời gian phức bộ QRS.
-# # #             - QT interval   : Từ đầu QRS đến cuối sóng T.
-# # #             - QTc interval  : QT hiệu chỉnh theo nhịp tim (công thức Bazett:
-# # #                               QTc = QT / √(RR/1000)).
-# # #
-# # #         Sử dụng nk.ecg_delineate (wavelet method) để xác định vị trí các
-# # #         điểm sóng P, Q, R, S, T trên từng beat.
-# # #
-# # #         Parameters
-# # #         ----------
-# # #         data : (n, seq_len, features)
-# # #
-# # #         Returns
-# # #         -------
-# # #         dict với giá trị trung bình (ms) qua toàn bộ beat hợp lệ.
-# # #         """
-# # #         pr_list, qrs_list, qt_list, qtc_list = [], [], [], []
-# # #
-# # #         for sample in data:
-# # #             sig = sample[:, 0]
-# # #             try:
-# # #                 _, rpeaks = nk.ecg_peaks(sig, sampling_rate=self.fs)
-# # #                 _, waves  = nk.ecg_delineate(
-# # #                     sig,
-# # #                     rpeaks,
-# # #                     sampling_rate=self.fs,
-# # #                     method="dwt",
-# # #                 )
-# # #
-# # #                 p_onsets   = np.asarray(waves.get("ECG_P_Onsets",  []), dtype=float)
-# # #                 q_peaks    = np.asarray(waves.get("ECG_Q_Peaks",   []), dtype=float)
-# # #                 s_offsets  = np.asarray(waves.get("ECG_S_Offsets", []), dtype=float)
-# # #                 t_offsets  = np.asarray(waves.get("ECG_T_Offsets", []), dtype=float)
-# # #                 r_peaks_arr= np.asarray(rpeaks["ECG_R_Peaks"],          dtype=float)
-# # #
-# # #                 n_beats = min(
-# # #                     len(p_onsets), len(q_peaks),
-# # #                     len(s_offsets), len(t_offsets),
-# # #                     len(r_peaks_arr),
-# # #                 )
-# # #                 for b in range(n_beats):
-# # #                     p_on  = p_onsets[b]
-# # #                     q_pk  = q_peaks[b]
-# # #                     s_off = s_offsets[b]
-# # #                     t_off = t_offsets[b]
-# # #                     r_pk  = r_peaks_arr[b]
-# # #
-# # #                     if any(np.isnan([p_on, q_pk, s_off, t_off, r_pk])):
-# # #                         continue
-# # #
-# # #                     fs = self.fs
-# # #                     pr  = (q_pk  - p_on)  / fs * 1000.0
-# # #                     qrs = (s_off - q_pk)  / fs * 1000.0
-# # #                     qt  = (t_off - q_pk)  / fs * 1000.0
-# # #
-# # #                     # RR в мс для Bazett
-# # #                     if b > 0:
-# # #                         rr_ms = (r_pk - r_peaks_arr[b - 1]) / fs * 1000.0
-# # #                     elif b < n_beats - 1:
-# # #                         rr_ms = (r_peaks_arr[b + 1] - r_pk) / fs * 1000.0
-# # #                     else:
-# # #                         rr_ms = float("nan")
-# # #
-# # #                     if (
-# # #                         pr  > 0 and qrs > 0 and qt > 0
-# # #                         and not np.isnan(rr_ms) and rr_ms > 0
-# # #                     ):
-# # #                         qtc = qt / np.sqrt(rr_ms / 1000.0)   # Bazett correction
-# # #                         pr_list.append(pr)
-# # #                         qrs_list.append(qrs)
-# # #                         qt_list.append(qt)
-# # #                         qtc_list.append(qtc)
-# # #
-# # #             except Exception:
-# # #                 pass  # delineation có thể thất bại trên signal quá nhiễu
-# # #
-# # #         def _safe_mean(lst: list) -> float:
-# # #             return float(np.mean(lst)) if lst else float("nan")
-# # #
-# # #         return {
-# # #             "pr_interval_ms":  _safe_mean(pr_list),
-# # #             "qrs_duration_ms": _safe_mean(qrs_list),
-# # #             "qt_interval_ms":  _safe_mean(qt_list),
-# # #             "qtc_interval_ms": _safe_mean(qtc_list),
-# # #         }
-#     # HRV metrics: SDNN, RMSSD, mean RR, pnn50 
-#     #%%%%%%%%%%%%%%%%%%%%%%%
-#
-# # #     # ──────────────────────────────────────────────────────
-# # #     # HRV Metrics  (requires NeuroKit2)
-# # #     # ──────────────────────────────────────────────────────
-# # #
-# # #     def extract_hrv_stats(self, data: np.ndarray) -> Dict[str, float]:
-# # #         """
-# # #         Trích xuất các chỉ số HRV từ tập dữ liệu ECG.
-# # #
-# # #         Sử dụng NeuroKit2 để phát hiện đỉnh R (Pan-Tompkins), sau đó tính:
-# # #             - SDNN  : Độ lệch chuẩn các khoảng R-R (ms) — đo HRV tổng thể.
-# # #             - RMSSD : Căn bậc hai trung bình bình phương các hiệu R-R liên tiếp (ms)
-# # #                       — đo biến thiên ngắn hạn / phó giao cảm.
-# # #             - mean_rr : Khoảng R-R trung bình (ms) — tương ứng nhịp tim trung bình.
-# # #             - pnn50  : Tỉ lệ % cặp R-R liên tiếp có |ΔRR| > 50 ms.
-# # #
-# # #         Parameters
-# # #         ----------
-# # #         data : (n, seq_len, features) — kênh đầu tiên được dùng làm ECG lead.
-# # #
-# # #         Returns
-# # #         -------
-# # #         dict với giá trị trung bình qua toàn bộ n mẫu.
-# # #         """
-# # #         sdnn_list, rmssd_list, mrr_list, pnn50_list = [], [], [], []
-# # #
-# # #         for sample in data:
-# # #             sig = sample[:, 0]
-# # #             try:
-# # #                 _, info = nk.ecg_peaks(sig, sampling_rate=self.fs)
-# # #                 r_peaks = info["ECG_R_Peaks"]
-# # #                 if len(r_peaks) < 3:
-# # #                     continue
-# # #                 rri = np.diff(r_peaks) / self.fs * 1000.0  # samples → ms
-# # #
-# # #                 sdnn_list.append(float(np.std(rri, ddof=1)))
-# # #                 rmssd_list.append(float(np.sqrt(np.mean(np.diff(rri) ** 2))))
-# # #                 mrr_list.append(float(np.mean(rri)))
-# # #                 pnn50_list.append(float(np.mean(np.abs(np.diff(rri)) > 50.0) * 100.0))
-# # #             except Exception:
-# # #                 pass  # R-peak detection có thể thất bại trên signal nhiễu nhiều
-# # #
-# # #         def _safe_mean(lst: list) -> float:
-# # #             return float(np.mean(lst)) if lst else float("nan")
-# # #
-# # #         return {
-# # #             "sdnn_ms":   _safe_mean(sdnn_list),
-# # #             "rmssd_ms":  _safe_mean(rmssd_list),
-# # #             "mean_rr_ms": _safe_mean(mrr_list),
-# # #             "pnn50_pct": _safe_mean(pnn50_list),
-# # #         }
-# # def hrv_comparison(
-# #     real: np.ndarray,
-# #     fake: np.ndarray,
-# #     save_path: Path,
-# # ):
-# #     """Box-plot so sánh SDNN và RMSSD giữa real và synthetic."""
-# #     def collect_hrv(data: np.ndarray) -> Dict[str, List[float]]:
-# #         sdnn_list, rmssd_list = [], []
-# #         for sample in data:
-# #             sig = sample[:, 0]
-# #             try:
-# #                 _, info = nk.ecg_peaks(sig, sampling_rate=self.fs)
-# #                 rri = np.diff(info["ECG_R_Peaks"]) / self.fs * 1000  # ms
-# #                 if len(rri) >= 2:
-# #                     sdnn_list.append(float(np.std(rri, ddof=1)))
-# #                     rmssd_list.append(float(np.sqrt(np.mean(np.diff(rri) ** 2))))
-# #             except Exception:
-# #                 pass
-# #         return {"SDNN": sdnn_list, "RMSSD": rmssd_list}
-# #
-# #     hrv_r = collect_hrv(real)
-# #     hrv_f = collect_hrv(fake)
-# #
-# #     fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-# #     for ax, key in zip(axes, ["SDNN", "RMSSD"]):
-# #         ax.boxplot([hrv_r[key], hrv_f[key]], labels=["Real", "Synthetic"])
-# #         ax.set_title(f"HRV — {key} (ms)")
-# #
-# #     fig.suptitle("HRV Distribution — Real vs Synthetic", fontsize=13)
-# #     fig.tight_layout()
-# #     fig.savefig(save_path, dpi=120)
-# #     plt.close(fig)
-# #
-# #
-# #%%%%%%%%%%%%%%%%
-# # UTILITY 
-# #%%%%%%%%%%%%%%%%
-# def compute_downstream_tstr(
-#     real: np.ndarray,
-#     fake: np.ndarray,
-#     labels_real: np.ndarray,
-#     labels_fake: np.ndarray,
-#     classifier_type: str = "knn",
-#     n_splits: int = 5,
-# ) -> float:
-#     """
-#     Đánh giá Train-on-Synthetic, Test-on-Real (TSTR).
-#     Hoạt động độc lập qua scikit-learn hoặc tsgm.
-#     """
-#     X_real = real.reshape(len(real), -1)
-#     X_fake = fake.reshape(len(fake), -1)
-#
-#     clf_name = classifier_type.lower()
-#     if clf_name == "svm":
-#         clf = SVC(kernel="rbf", C=1.0)
-#     elif clf_name == "rf":
-#         clf = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1)
-#     else:
-#         clf = KNeighborsClassifier(n_neighbors=5, n_jobs=-1)
-#
-#     if AVALIBLE_TSGM:
-#         metric = tsgm_m.DownstreamEffectivenessMetric(clf, n_splits=n_splits)
-#         return float(metric(X_real, labels_real, X_fake, labels_fake))
-#     else:
-#         # Fallback trực tiếp bằng scikit-learn nếu không dùng tsgm
-#         from sklearn.model_selection import StratifiedKFold
-#         from sklearn.metrics import f1_score
-#         clf.fit(X_fake, labels_fake)
-#         skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
-#         scores = []
-#         for _, test_idx in skf.split(X_real, labels_real):
-#             preds = clf.predict(X_real[test_idx])
-#             scores.append(f1_score(labels_real[test_idx], preds, average="macro"))
-#         return float(np.mean(scores))
-# # # # primary : Macro-F1, AUROC, AUPRC, accuracy, precision, recall, specificity, sensitivity
-# # #
-# # # def _downstream(
-# # #     self,
-# # #     real:        np.ndarray,
-# # #     fake:        np.ndarray,
-# # #     labels_real: np.ndarray,
-# # #     labels_fake: np.ndarray,
-# # #     cfg:         DictConfig,
-# # # )-> float:
-# # #         """
-# # #         Downstream Effectiveness (Train-on-Synthetic / Test-on-Real).
-# # #
-# # #
-# # #         ─────────────────────
-# # #         DownstreamEffectivenessMetric nhận vào:
-# # #             - classifier   : sklearn estimator (KNN / SVM / RF, ...)
-# # #             - n_splits     : số fold cho StratifiedKFold CV trên real test set
-# # #
-# # #         Nó sẽ:
-# # #             1. Fit classifier trên (fake, labels_fake).
-# # #             2. Evaluate trên (real, labels_real) với n_splits-fold CV.
-# # #             3. Trả về accuracy trung bình → cao hơn là synthetic tốt hơn.
-# # #
-# # #         Parameters
-# # #         ----------
-# # #         cfg.classifier : "knn" | "svm" | "rf"  (default "knn")
-# # #         cfg.n_splits   : int                    (default 5)
-# # #
-# # #         Returns
-# # #         -------
-# # #         float — mean downstream accuracy trên real test set.
-# # #         """
-# # #         from sklearn.neighbors import KNeighborsClassifier
-# # #         from sklearn.svm import SVC
-# # #         from sklearn.ensemble import RandomForestClassifier
-# # #
-# # #         classifier_name = cfg.get("classifier", "knn").lower()
-# # #         n_splits        = int(cfg.get("n_splits", 5))
-# # #
-# # #         # Flatten time-series thành vector đặc trưng cho sklearn classifier
-# # #         # shape (n, seq_len, features) → (n, seq_len * features)
-# # #         real_2d = real.reshape(len(real), -1)
-# # #         fake_2d = fake.reshape(len(fake), -1)
-# # #
-# # #         if classifier_name == "svm":
-# # #             clf = SVC(kernel="rbf", C=1.0, probability=False)
-# # #         elif classifier_name == "rf":
-# # #             clf = RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=-1)
-# # #         else:  # default: knn
-# # #             clf = KNeighborsClassifier(n_neighbors=5, n_jobs=-1)
-# # #
-# # #         metric = DownstreamEffectivenessMetric(
-# # #             clf,
-# # #             n_splits=n_splits,
-# # #         )
-# # #         score = metric(
-# # #             real_2d,   labels_real,   # test set
-# # #             fake_2d,   labels_fake,   # training set (synthetic)
-# # #         )
-# # #         return float(score)
-# # # # Call the model make label for synthetic data 
-# # # # Example for CustomEvaluator implements an evaluation strategy 
-# # # #         to measure the performance gain of a downstream model when synthetic data are used
-# # # # from tsgm.models import zoo
-# # # # from tsgm.metrics import DownstreamPerformanceMetric
-# # # # define d_real , d_syn , d_test , and CustomEvaluator
-# # #
-# # #             # ── Downstream Effectiveness ───────────────────
-# # #             ds_cfg = getattr(self.ecfg, "downstream", None)
-# # #             if ds_cfg and ds_cfg.get("enabled", False):
-# # #                 if labels_real_sub is not None and labels_fake_sub is not None:
-# # #                     metrics["downstream_effectiveness"] = self._downstream(
-# # #                         real, fake,
-# # #                         labels_real_sub, labels_fake_sub,
-# # #                         ds_cfg,
-# # #                     )
-# # #                 else:
-# # #                     print(
-# # #                         "[evaluator] downstream_effectiveness requires labels_real "
-# # #                         "and labels_fake — skipping."
-# # #                     )
-# # #         cfg.evaluation.downstream      — sub-config cho DownstreamEffectiveness (optional)
-# # #             .enabled        : bool  (default False)
-# # #             .classifier     : str   "knn" | "svm" | "rf"  (default "knn")
-# # #             .n_splits       : int   số fold CV  (default 5)
-# # #             .labels_real    : list  nhãn tương ứng real_data  (required)
-# # #             .labels_fake    : list  nhãn tương ứng synthetic_data (required)
-# # # downstream_model = zoo["clf_cl_n"](
-# # #         seq_len , feat_dim , n_classes , n_conv_lstm_blocks=1).model
-# # #     downstream_model.compile(loss=’binary_crossentropy’, optimizer=’adam’,
-# # #     metrics =[ ’ accuracy ’ ])
-# # #
-# # # # Custom Evaluator is a user ’s class for evaluation
-# # #     evaluator = CustomEvaluator(downstream_model)
-# # # downstream_perf_metric = DownstreamPerformanceMetric(evaluator)
-# # #     print(downstream_perf_metric(d_real,d_syn,d_test))
-# # #
-#
-    
+_METRIC_ALIASES = {
+    "acc": "accuracy",
+    "accuracy": "accuracy",
+    "f1": "f1_macro",
+    "f1_macro": "f1_macro",
+    "macro_f1": "f1_macro",
+    "precision": "precision_macro",
+    "precision_macro": "precision_macro",
+    "recall": "recall_macro",
+    "sensitivity": "recall_macro",
+    "recall_macro": "recall_macro",
+    "specificity": "specificity_macro",
+    "specificity_macro": "specificity_macro",
+    "auc": "roc_auc",
+    "auroc": "roc_auc",
+    "roc_auc": "roc_auc",
+    "auprc": "average_precision",
+    "pr_auc": "average_precision",
+    "average_precision": "average_precision",
+}
+
+
+def _normalize_metric(metric: str) -> str:
+    key = str(metric).lower()
+    if key not in _METRIC_ALIASES:
+        raise ValueError(f"Metric downstream không hỗ trợ: {metric}")
+    return _METRIC_ALIASES[key]
+
+
+def make_sklearn_classifier(
+    classifier_type: str = "knn",
+    *,
+    seed: int = 42,
+    classifier_kwargs: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Tạo sklearn classifier cho downstream task."""
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.svm import SVC
+
+    kwargs = dict(classifier_kwargs or {})
+    name = str(classifier_type).lower()
+
+    if name == "svm":
+        kwargs.setdefault("kernel", "rbf")
+        kwargs.setdefault("C", 1.0)
+        kwargs.setdefault("probability", True)
+        kwargs.setdefault("random_state", seed)
+        return SVC(**kwargs)
+
+    if name == "rf":
+        kwargs.setdefault("n_estimators", 100)
+        kwargs.setdefault("random_state", seed)
+        kwargs.setdefault("n_jobs", -1)
+        return RandomForestClassifier(**kwargs)
+
+    kwargs.setdefault("n_neighbors", 5)
+    kwargs.setdefault("n_jobs", -1)
+    return KNeighborsClassifier(**kwargs)
+
+
+def _extract_xy(dataset: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    if AVAILABLE_TSGM and isinstance(dataset, tsgm.dataset.Dataset):
+        return np.asarray(dataset.X), np.asarray(dataset.y)
+
+    if isinstance(dataset, (tuple, list)):
+        if len(dataset) != 2:
+            raise ValueError("Dataset dạng tuple/list phải là (X, y).")
+        return np.asarray(dataset[0]), np.asarray(dataset[1])
+
+    if isinstance(dataset, dict):
+        for x_key, y_key in (("X", "y"), ("x", "y"), ("samples", "labels")):
+            if x_key in dataset and y_key in dataset:
+                return np.asarray(dataset[x_key]), np.asarray(dataset[y_key])
+
+    return np.asarray(dataset), None
+
+
+def _flatten_ts(X: np.ndarray) -> np.ndarray:
+    X = np.asarray(X, dtype=np.float32)
+    return X.reshape(len(X), -1)
+
+
+def _specificity_macro(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    labels = np.unique(np.concatenate([y_true, y_pred]))
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    total = cm.sum()
+    values = []
+    for i in range(len(labels)):
+        tp = cm[i, i]
+        fp = cm[:, i].sum() - tp
+        fn = cm[i, :].sum() - tp
+        tn = total - tp - fp - fn
+        values.append(tn / (tn + fp) if (tn + fp) > 0 else 0.0)
+    return float(np.mean(values))
+
+
+def _positive_scores(estimator: Any, X: np.ndarray) -> Optional[np.ndarray]:
+    if hasattr(estimator, "predict_proba"):
+        proba = estimator.predict_proba(X)
+        return np.asarray(proba)
+    if hasattr(estimator, "decision_function"):
+        scores = np.asarray(estimator.decision_function(X))
+        return scores
+    return None
+
+
+class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
+    """Evaluator cho TSGM DownstreamPerformanceMetric, dùng sklearn classifier."""
+
+    def __init__(
+        self,
+        classifier_type: str = "knn",
+        metric: str = "accuracy",
+        *,
+        seed: int = 42,
+        classifier_kwargs: Optional[Dict[str, Any]] = None,
+        classifier: Any = None,
+        n_splits: int = 5,
+    ) -> None:
+        self.classifier_type = classifier_type
+        self.metric = _normalize_metric(metric)
+        self.seed = seed
+        self.classifier_kwargs = classifier_kwargs or {}
+        self.classifier = classifier
+        self.n_splits = n_splits
+
+    def _new_classifier(self) -> Any:
+        if self.classifier is not None:
+            return clone(self.classifier)
+        return make_sklearn_classifier(
+            self.classifier_type,
+            seed=self.seed,
+            classifier_kwargs=self.classifier_kwargs,
+        )
+
+    def _scores(self, estimator: Any, X_test: np.ndarray, y_test: np.ndarray) -> Dict[str, float]:
+        X_test = _flatten_ts(X_test)
+        y_pred = estimator.predict(X_test)
+        y_true = _as_labels(y_test)
+
+        scores = {
+            "accuracy": float(accuracy_score(y_true, y_pred)),
+            "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+            "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
+            "recall_macro": float(recall_score(y_true, y_pred, average="macro", zero_division=0)),
+            "specificity_macro": _specificity_macro(y_true, y_pred),
+            "roc_auc": float("nan"),
+            "average_precision": float("nan"),
+        }
+
+        proba = _positive_scores(estimator, X_test)
+        if proba is not None:
+            try:
+                classes = np.unique(y_true)
+                if len(classes) == 2:
+                    pos = proba[:, 1] if proba.ndim == 2 and proba.shape[1] == 2 else proba.reshape(-1)
+                    scores["roc_auc"] = float(roc_auc_score(y_true, pos))
+                    scores["average_precision"] = float(average_precision_score(y_true, pos))
+                elif len(classes) > 2 and proba.ndim == 2 and proba.shape[1] == len(classes):
+                    scores["roc_auc"] = float(
+                        roc_auc_score(y_true, proba, multi_class="ovr", average="macro")
+                    )
+                    ap_scores = []
+                    for idx, cls in enumerate(classes):
+                        ap_scores.append(
+                            average_precision_score((y_true == cls).astype(int), proba[:, idx])
+                        )
+                    scores["average_precision"] = float(np.mean(ap_scores))
+            except Exception:
+                pass
+
+        return scores
+
+    def evaluate_all(self, dataset: Any, dataset_test: Optional[Any] = None) -> Dict[str, float]:
+        X, y = _extract_xy(dataset)
+        if y is None:
+            raise ValueError("Downstream evaluator cần dataset có nhãn y.")
+        X = _as_3d(X, "downstream X")
+        y = _as_labels(y)
+
+        estimator = self._new_classifier()
+
+        if dataset_test is None:
+            n_splits = min(int(self.n_splits), int(np.min(np.unique(y, return_counts=True)[1])))
+            if n_splits < 2:
+                raise ValueError("Không đủ mẫu mỗi lớp để chạy cross-validation.")
+            skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
+            fold_scores: List[Dict[str, float]] = []
+            for train_idx, test_idx in skf.split(X, y):
+                est = clone(estimator) if hasattr(estimator, "get_params") else estimator
+                est.fit(_flatten_ts(X[train_idx]), y[train_idx])
+                fold_scores.append(self._scores(est, X[test_idx], y[test_idx]))
+            return {
+                key: float(np.nanmean([s[key] for s in fold_scores]))
+                for key in fold_scores[0]
+            }
+
+        X_test, y_test = _extract_xy(dataset_test)
+        if y_test is None:
+            raise ValueError("Downstream test set cần có nhãn y.")
+        estimator.fit(_flatten_ts(X), y)
+        return self._scores(estimator, _as_3d(X_test, "downstream X_test"), _as_labels(y_test))
+
+    def evaluate(self, dataset: Any, dataset_test: Optional[Any] = None) -> float:
+        scores = self.evaluate_all(dataset, dataset_test)
+        return float(scores[self.metric])
+
+
+def _as_tsgm_dataset(X: np.ndarray, y: np.ndarray) -> Any:
+    if not AVAILABLE_TSGM:
+        return (np.asarray(X), np.asarray(y))
+    return tsgm.dataset.Dataset(_as_3d(X, "X"), _as_labels(y))
+
+
+def _concat_datasets(*datasets: Any) -> Any:
+    if AVAILABLE_TSGM and isinstance(datasets[0], tsgm.dataset.Dataset):
+        combined = datasets[0]
+        for dataset in datasets[1:]:
+            combined = combined | dataset
+        return combined
+
+    X = np.concatenate([np.asarray(d[0]) for d in datasets], axis=0)
+    y = np.concatenate([np.asarray(d[1]) for d in datasets], axis=0)
+    return X, y
+
+
+def _align_xy(X: np.ndarray, y: np.ndarray, name: str) -> Tuple[np.ndarray, np.ndarray]:
+    X = _as_3d(X, name)
+    y = _as_labels(y, f"{name} labels")
+    if len(X) != len(y):
+        raise ValueError(f"{name}: số mẫu X ({len(X)}) khác số nhãn ({len(y)}).")
+    return X, y
+
+
+def evaluate_downstream_effectiveness(
+    real_train_data: np.ndarray,
+    real_train_labels: np.ndarray,
+    real_test_data: np.ndarray,
+    real_test_labels: np.ndarray,
+    synthetic_data: np.ndarray,
+    synthetic_labels: Optional[np.ndarray] = None,
+    *,
+    label_model: Any = None,
+    label_cfg: Any = None,
+    classifier_types: Sequence[str] = ("knn", "rf"),
+    metric: str = "accuracy",
+    n_splits: int = 5,
+    seed: int = 42,
+    classifier_kwargs: Optional[Dict[str, Any]] = None,
+    include_all_metrics: bool = True,
+) -> Dict[str, Any]:
+    """Luồng downstream effectiveness hoàn chỉnh theo hướng dẫn của TSGM.
+
+    Các kịch bản được đánh giá:
+      * TRTR: train trên real train, test trên real test.
+      * TSTR: train chỉ trên synthetic, test trên real test.
+      * Real + Synthetic: train trên real train hợp nhất synthetic, test trên real test.
+      * TSGM gain: DownstreamPerformanceMetric(evaluator)(d_real, d_syn, d_test).
+
+    Nếu synthetic_labels chưa có, hàm sẽ dùng label_model/label_cfg để sinh nhãn.
+    """
+    metric_name = _normalize_metric(metric)
+    real_train_data, real_train_labels = _align_xy(
+        real_train_data, real_train_labels, "real_train"
+    )
+    real_test_data, real_test_labels = _align_xy(real_test_data, real_test_labels, "real_test")
+    synthetic_data = _as_3d(synthetic_data, "synthetic")
+
+    labels_source = "provided"
+    if synthetic_labels is None:
+        if label_model is None and not _as_cfg(label_cfg).get("labels_model_path"):
+            raise ValueError(
+                "Cần synthetic_labels hoặc label_model/label_cfg['labels_model_path'] "
+                "để sinh nhãn cho dữ liệu tổng hợp."
+            )
+        synthetic_labels = generate_labels_from_data(
+            synthetic_data, cfg=label_cfg, model=label_model
+        )
+        labels_source = "model"
+    synthetic_labels = _as_labels(synthetic_labels, "synthetic labels")
+
+    if len(synthetic_data) != len(synthetic_labels):
+        raise ValueError(
+            f"synthetic: số mẫu ({len(synthetic_data)}) khác số nhãn ({len(synthetic_labels)})."
+        )
+
+    d_real = _as_tsgm_dataset(real_train_data, real_train_labels)
+    d_syn = _as_tsgm_dataset(synthetic_data, synthetic_labels)
+    d_test = _as_tsgm_dataset(real_test_data, real_test_labels)
+
+    results: Dict[str, Any] = {
+        "metric": metric_name,
+        "labels_source": labels_source,
+        "n_real_train": int(len(real_train_data)),
+        "n_synthetic": int(len(synthetic_data)),
+        "n_real_test": int(len(real_test_data)),
+        "synthetic_label_counts": {
+            str(k): int(v) for k, v in zip(*np.unique(synthetic_labels, return_counts=True))
+        },
+        "classifiers": {},
+    }
+
+    for classifier_type in classifier_types:
+        evaluator = SklearnDownstreamEvaluator(
+            classifier_type=classifier_type,
+            metric=metric_name,
+            seed=seed,
+            classifier_kwargs=classifier_kwargs,
+            n_splits=n_splits,
+        )
+
+        trtr_all = evaluator.evaluate_all(d_real, d_test)
+        tstr_all = evaluator.evaluate_all(d_syn, d_test)
+        augmented_all = evaluator.evaluate_all(_concat_datasets(d_real, d_syn), d_test)
+
+        if AVAILABLE_TSGM and DownstreamPerformanceMetric is not None:
+            tsgm_gain = float(DownstreamPerformanceMetric(evaluator)(d_real, d_syn, d_test))
+        else:
+            tsgm_gain = float(augmented_all[metric_name] - trtr_all[metric_name])
+
+        block: Dict[str, Any] = {
+            "trtr": float(trtr_all[metric_name]),
+            "tstr": float(tstr_all[metric_name]),
+            "real_plus_synthetic": float(augmented_all[metric_name]),
+            "tsgm_gain": tsgm_gain,
+            "tstr_gain_vs_trtr": float(tstr_all[metric_name] - trtr_all[metric_name]),
+            "augmentation_gain_vs_trtr": float(
+                augmented_all[metric_name] - trtr_all[metric_name]
+            ),
+        }
+        if include_all_metrics:
+            block["all_metrics"] = {
+                "trtr": trtr_all,
+                "tstr": tstr_all,
+                "real_plus_synthetic": augmented_all,
+            }
+        results["classifiers"][classifier_type] = block
+
+    return results
+
+
+def _split_real_if_needed(
+    real: np.ndarray,
+    labels_real: np.ndarray,
+    real_train: Optional[np.ndarray],
+    labels_train: Optional[np.ndarray],
+    n_splits: int,
+    seed: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    if real_train is not None and labels_train is not None:
+        return (
+            _as_3d(real_train, "real_train"),
+            _as_labels(labels_train, "labels_train"),
+            _as_3d(real, "real_test"),
+            _as_labels(labels_real, "labels_real"),
+        )
+
+    X = _as_3d(real, "real")
+    y = _as_labels(labels_real)
+    counts = np.unique(y, return_counts=True)[1]
+    test_size = max(0.2, min(0.5, 1.0 / max(int(n_splits), 2)))
+    stratify = y if counts.min() >= 2 else None
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=seed, stratify=stratify
+    )
+    return X_train, y_train, X_test, y_test
+
+
+def compute_downstream_effectiveness_tstr(
+    real: np.ndarray,
+    fake: np.ndarray,
+    labels_real: Optional[np.ndarray] = None,
+    labels_fake: Optional[np.ndarray] = None,
+    classifier_type: str = "knn",
+    n_splits: int = 5,
+    labels_model: Any = None,
+    *,
+    label_model: Any = None,
+    real_train: Optional[np.ndarray] = None,
+    labels_train: Optional[np.ndarray] = None,
+    label_cfg: Any = None,
+    metric: str = "accuracy",
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Entrypoint tương thích cũ; mặc định trả về TSTR score (float).
+
+    Truyền return_details=True để nhận toàn bộ luồng TRTR/TSTR/augmentation/TSGM gain.
+    """
+    if labels_model is None:
+        labels_model = label_model
+    if labels_real is None:
+        raise ValueError("compute_downstream_effectiveness_tstr cần labels_real.")
+    if labels_fake is None and labels_model is None and not _as_cfg(label_cfg).get("labels_model_path"):
+        raise ValueError(
+            "Cần labels_fake hoặc labels_model/label_cfg để sinh nhãn cho dữ liệu tổng hợp."
+        )
+
+    X_train, y_train, X_test, y_test = _split_real_if_needed(
+        real, labels_real, real_train, labels_train, n_splits, seed
+    )
+
+    results = evaluate_downstream_effectiveness(
+        X_train,
+        y_train,
+        X_test,
+        y_test,
+        fake,
+        labels_fake,
+        label_model=labels_model,
+        label_cfg=label_cfg,
+        classifier_types=(classifier_type,),
+        metric=metric,
+        n_splits=n_splits,
+        seed=seed,
+    )
+
+    if return_details:
+        return results
+
+    metric_name = _normalize_metric(metric)
+    return float(results["classifiers"][classifier_type]["tstr"])
+
+
+def compute_downstream_tstr(
+    real: np.ndarray,
+    fake: np.ndarray,
+    labels_real: np.ndarray,
+    labels_fake: Optional[np.ndarray] = None,
+    classifier_type: str = "knn",
+    n_splits: int = 5,
+    labels_model: Any = None,
+    **kwargs: Any,
+) -> Union[float, Dict[str, Any]]:
+    return compute_downstream_effectiveness_tstr(
+        real,
+        fake,
+        labels_real,
+        labels_fake,
+        classifier_type=classifier_type,
+        n_splits=n_splits,
+        labels_model=labels_model,
+        **kwargs,
+    )
+
+
+# ============================================================================
+# Clinical validity
+# ============================================================================
+
+
+def compute_morphology_metrics(
+    data: np.ndarray, fs: int = 500, channel: int = 0
+) -> Dict[str, float]:
+    """Đo PR, QRS, QT và QTc (Bazett) trung bình trên các beat hợp lệ."""
+    if not AVAILABLE_NK:
+        return {}
+
+    pr_list, qrs_list, qt_list, qtc_list = [], [], [], []
+
+    for sample in data:
+        sig = sample[:, channel]
+        try:
+            _, rpeaks = nk.ecg_peaks(sig, sampling_rate=fs)
+            _, waves = nk.ecg_delineate(sig, rpeaks, sampling_rate=fs, method="dwt")
+
+            p_onsets = np.asarray(waves.get("ECG_P_Onsets", []), dtype=float)
+            q_peaks = np.asarray(waves.get("ECG_Q_Peaks", []), dtype=float)
+            s_offsets = np.asarray(waves.get("ECG_S_Offsets", []), dtype=float)
+            t_offsets = np.asarray(waves.get("ECG_T_Offsets", []), dtype=float)
+            r_peaks_arr = np.asarray(rpeaks["ECG_R_Peaks"], dtype=float)
+
+            n_beats = min(
+                len(p_onsets),
+                len(q_peaks),
+                len(s_offsets),
+                len(t_offsets),
+                len(r_peaks_arr),
+            )
+            for b in range(n_beats):
+                p_on, q_pk, s_off, t_off, r_pk = (
+                    p_onsets[b],
+                    q_peaks[b],
+                    s_offsets[b],
+                    t_offsets[b],
+                    r_peaks_arr[b],
+                )
+                if any(np.isnan([p_on, q_pk, s_off, t_off, r_pk])):
+                    continue
+
+                pr = (q_pk - p_on) / fs * 1000.0
+                qrs = (s_off - q_pk) / fs * 1000.0
+                qt = (t_off - q_pk) / fs * 1000.0
+
+                if b > 0:
+                    rr_ms = (r_pk - r_peaks_arr[b - 1]) / fs * 1000.0
+                elif b < n_beats - 1:
+                    rr_ms = (r_peaks_arr[b + 1] - r_pk) / fs * 1000.0
+                else:
+                    rr_ms = float("nan")
+
+                if pr > 0 and qrs > 0 and qt > 0 and not np.isnan(rr_ms) and rr_ms > 0:
+                    qtc = qt / np.sqrt(rr_ms / 1000.0)
+                    pr_list.append(pr)
+                    qrs_list.append(qrs)
+                    qt_list.append(qt)
+                    qtc_list.append(qtc)
+        except Exception:
+            pass
+
+    def _safe_mean(values: List[float]) -> float:
+        return float(np.mean(values)) if values else float("nan")
+
+    return {
+        "pr_interval_ms": _safe_mean(pr_list),
+        "qrs_duration_ms": _safe_mean(qrs_list),
+        "qt_interval_ms": _safe_mean(qt_list),
+        "qtc_interval_ms": _safe_mean(qtc_list),
+    }
+
+
+def compute_hrv_metrics(data: np.ndarray, fs: int = 500, channel: int = 0) -> Dict[str, float]:
+    """Tính SDNN, RMSSD, mean RR và pNN50 từ các R-peak."""
+    if not AVAILABLE_NK:
+        return {}
+
+    sdnn_list, rmssd_list, mrr_list, pnn50_list = [], [], [], []
+
+    for sample in data:
+        sig = sample[:, channel]
+        try:
+            _, info = nk.ecg_peaks(sig, sampling_rate=fs)
+            r_peaks = info["ECG_R_Peaks"]
+            if len(r_peaks) < 3:
+                continue
+            rri = np.diff(r_peaks) / fs * 1000.0
+
+            sdnn_list.append(float(np.std(rri, ddof=1)))
+            rmssd_list.append(float(np.sqrt(np.mean(np.diff(rri) ** 2))))
+            mrr_list.append(float(np.mean(rri)))
+            pnn50_list.append(float(np.mean(np.abs(np.diff(rri)) > 50.0) * 100.0))
+        except Exception:
+            pass
+
+    def _safe_mean(values: List[float]) -> float:
+        return float(np.mean(values)) if values else float("nan")
+
+    return {
+        "sdnn_ms": _safe_mean(sdnn_list),
+        "rmssd_ms": _safe_mean(rmssd_list),
+        "mean_rr_ms": _safe_mean(mrr_list),
+        "pnn50_pct": _safe_mean(pnn50_list),
+    }
+
+
+def hrv_comparison(
+    real: np.ndarray,
+    fake: np.ndarray,
+    save_path: Path,
+    fs: int = 500,
+    channel: int = 0,
+) -> None:
+    """Box-plot so sánh SDNN và RMSSD giữa real và synthetic."""
+    if not AVAILABLE_NK:
+        return
+
+    def collect_hrv(data: np.ndarray) -> Dict[str, List[float]]:
+        sdnn_list, rmssd_list = [], []
+        for sample in data:
+            sig = sample[:, channel]
+            try:
+                _, info = nk.ecg_peaks(sig, sampling_rate=fs)
+                rri = np.diff(info["ECG_R_Peaks"]) / fs * 1000
+                if len(rri) >= 2:
+                    sdnn_list.append(float(np.std(rri, ddof=1)))
+                    rmssd_list.append(float(np.sqrt(np.mean(np.diff(rri) ** 2))))
+            except Exception:
+                pass
+        return {"SDNN": sdnn_list, "RMSSD": rmssd_list}
+
+    hrv_r = collect_hrv(real)
+    hrv_f = collect_hrv(fake)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+    for ax, key in zip(axes, ["SDNN", "RMSSD"]):
+        ax.boxplot([hrv_r[key], hrv_f[key]], labels=["Real", "Synthetic"])
+        ax.set_title(f"HRV — {key} (ms)")
+
+    fig.suptitle("HRV Distribution — Real vs Synthetic", fontsize=13)
+    fig.tight_layout()
+    fig.savefig(save_path, dpi=120)
+    plt.close(fig)
+
+
+# ============================================================================
+# Evaluation endpoints
+# ============================================================================
+
 
 def evaluate_training_step(
     real_data: np.ndarray,
@@ -826,10 +1243,7 @@ def evaluate_training_step(
     max_samples: int = 250,
     writer: Any = None,
 ) -> Dict[str, float]:
-    """
-    Hàm gọn nhẹ dùng để gọi sau mỗi N epochs trong vòng lặp huấn luyện.
-    Chỉ tính các chỉ số nhanh và xuất biểu đồ kiểm tra trực quan.
-    """
+    """Đánh giá nhanh sau mỗi N epoch và lưu biểu đồ kiểm tra."""
     out_path = Path(output_dir) / f"epoch_{epoch:04d}"
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -837,7 +1251,6 @@ def evaluate_training_step(
         real_data, synthetic_data, max_samples=max_samples
     )
 
-    # 1. Tính các độ đo nhanh
     metrics = {
         "ftd": compute_frechet_distance(real, fake),
         "fft_mae": compute_fft_mae(real, fake),
@@ -845,341 +1258,107 @@ def evaluate_training_step(
         "corr_mae": compute_correlation_mae(real, fake),
     }
 
-    # 2. Vẽ và lưu hình ảnh
     fig_emb = plot_pca_tsne(real, fake, out_path / "pca_tsne.png")
     fig_wav = plot_sample_traces(real, fake, out_path / "traces.png", n_traces=3)
     fig_fft = plot_fft_spectrum(real, fake, fs=fs, save_path=out_path / "fft.png")
 
-    # 3. Ghi nhận vào TensorBoard (nếu truyền writer vào)
     if writer is not None:
-        for k, v in metrics.items():
-            writer.add_scalar(f"eval/{k}", v, epoch)
+        for key, value in metrics.items():
+            writer.add_scalar(f"eval/{key}", value, epoch)
         writer.add_figure("eval_plots/pca_tsne", fig_emb, epoch)
         writer.add_figure("eval_plots/traces", fig_wav, epoch)
         writer.add_figure("eval_plots/fft", fig_fft, epoch)
 
     plt.close("all")
 
-    with open(out_path / "metrics_step.json", "w", encoding="utf-8") as f:
-        json.dump(metrics, f, indent=2)
+    with open(out_path / "metrics_step.json", "w", encoding="utf-8") as handle:
+        json.dump(metrics, handle, indent=2)
 
     return metrics
 
 
-# def main():
-#
-#     from torch.utils.tensorboard import SummaryWriter
-#
-#     import numpy as np
-#     import functools
-#     import sklearn
-#     import os
-#     os.environ['CUDA_VISIBLE_DEVICES'] = '0'
-#     os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'
-#
-#
-#
-#     # =====================================================
-#     # CONFIG
-#     # =====================================================
-#
-#     OUTPUT_DIR = Path("artifacts/evaluation_test")
-#     LOG_DIR = OUTPUT_DIR / "tensorboard"
-#
-#     N_SAMPLES = 250
-#     SEQ_LEN = 187
-#     CHANNELS = 1
-#     FS = 360
-#     EPOCH = 10
-#
-#     np.random.seed(42)
-#
-#
-#     # =====================================================
-#     # DUMMY DATA
-#     # =====================================================
-#
-#     # Real data: (N, T, C)
-#     real_data = np.random.randn(
-#         N_SAMPLES, SEQ_LEN, CHANNELS
-#     ).astype(np.float32)
-#
-#     # Synthetic data: (N, T, C)
-#     synthetic_data = (
-#         np.random.randn(N_SAMPLES, SEQ_LEN, CHANNELS) * 0.8
-#     ).astype(np.float32)
-#
-#
-#     # =====================================================
-#     # RUN EVALUATION
-#     # =====================================================
-#
-#     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-#
-#     writer = SummaryWriter(log_dir=str(LOG_DIR))
-#
-#     try:
-#         metrics = evaluate_training_step(
-#             real_data=real_data,
-#             synthetic_data=synthetic_data,
-#             output_dir=OUTPUT_DIR,
-#             epoch=EPOCH,
-#             fs=FS,
-#             max_samples=250,
-#             writer=writer,
-#         )
-#
-#         writer.flush()
-#
-#     finally:
-#         writer.close()
-#
-#
-#     # =====================================================
-#     # CHECK RESULTS
-#     # =====================================================
-#
-#     print("\n========== EVALUATION RESULTS ==========")
-#
-#     for name, value in metrics.items():
-#         print(f"{name}: {value}")
-#
-#         assert np.isfinite(value), f"Invalid metric: {name}"
-#
-#     print("\n========== OUTPUT FILES ==========")
-#
-#     epoch_dir = OUTPUT_DIR / f"epoch_{EPOCH:04d}"
-#
-#     for file in epoch_dir.iterdir():
-#         print(file)
-#
-#     print("\nEvaluation test completed!")
-#
-#
-# if __name__ == "__main__":
-#     main()
+def evaluate_final_checkpoint(
+    real_data: np.ndarray,
+    synthetic_data: np.ndarray,
+    output_dir: str | Path,
+    labels_real: Optional[np.ndarray] = None,
+    labels_fake: Optional[np.ndarray] = None,
+    fs: int = 500,
+    max_samples: int = 1000,
+    *,
+    real_train_data: Optional[np.ndarray] = None,
+    labels_train: Optional[np.ndarray] = None,
+    label_model: Any = None,
+    label_cfg: Any = None,
+    classifier_types: Sequence[str] = ("knn", "rf"),
+    downstream_metric: str = "accuracy",
+    n_splits: int = 5,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Đánh giá toàn diện checkpoint tốt nhất: fidelity + clinical + downstream."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
 
-# def evaluate_final_checkpoint(
-#     real_data: np.ndarray,
-#     synthetic_data: np.ndarray,
-#     output_dir: str | Path,
-#     labels_real: Optional[np.ndarray] = None,
-#     labels_fake: Optional[np.ndarray] = None,
-#     fs: int = 500,
-#     max_samples: int = 1000,
-# ) -> Dict[str, Any]:
-#     """
-#     Hàm đánh giá toàn diện dành cho mô hình tốt nhất (Best Checkpoint).
-#     Bao gồm đầy đủ: Phân phối thống kê + Hình thái học lâm sàng (HRV, P-QRS-T) + TSTR.
-#     """
-#     out_path = Path(output_dir)
-#     out_path.mkdir(parents=True, exist_ok=True)
-#
-#     real, fake, l_real, l_fake = prepare_and_subsample(
-#         real_data, synthetic_data, labels_real, labels_fake, max_samples=max_samples
-#     )
-#
-#     # 1. Chạy các chỉ số cơ bản và biểu đồ
-#     metrics: Dict[str, Any] = evaluate_training_step(
-#         real, fake, out_path, epoch=0, fs=fs, max_samples=max_samples
-#     )
-#     metrics.update(compute_tsgm_statistics(real, fake))
-#
-#     # 2. Chạy đánh giá lâm sàng (HRV & Hình thái sóng)
-#     if AVALIABLE_NK:
-#         hrv_r = compute_hrv_metrics(real, fs=fs)
-#         hrv_f = compute_hrv_metrics(fake, fs=fs)
-#         for k in hrv_r:
-#             metrics[f"hrv_{k}_real"] = hrv_r[k]
-#             metrics[f"hrv_{k}_fake"] = hrv_f[k]
-#             metrics[f"hrv_{k}_abs_diff"] = abs(hrv_r[k] - hrv_f[k])
-#
-#         morph_r = compute_morphology_metrics(real, fs=fs)
-#         morph_f = compute_morphology_metrics(fake, fs=fs)
-#         for k in morph_r:
-#             metrics[f"morph_{k}_real"] = morph_r[k]
-#             metrics[f"morph_{k}_fake"] = morph_f[k]
-#             metrics[f"morph_{k}_abs_diff"] = abs(morph_r[k] - morph_f[k])
-#
-#     # 3. Chạy đánh giá TSTR (nếu có nhãn)
-#     if l_real is not None and l_fake is not None:
-#         for clf_type in ["knn", "rf"]:
-#             metrics[f"downstream_tstr_{clf_type}"] = compute_downstream_tstr(
-#                 real, fake, l_real, l_fake, classifier_type=clf_type
-#             )
-#
-#     # 4. Lưu kết quả tổng hợp
-#     with open(out_path / "final_evaluation_report.json", "w", encoding="utf-8") as f:
-#         json.dump(metrics, f, indent=2)
-#
-#     return metrics
-#
+    real, fake, l_real, l_fake = prepare_and_subsample(
+        real_data, synthetic_data, labels_real, labels_fake, max_samples=max_samples
+    )
 
+    metrics: Dict[str, Any] = evaluate_training_step(
+        real, fake, out_path, epoch=0, fs=fs, max_samples=max_samples
+    )
+    metrics.update(compute_tsgm_statistics(real, fake))
 
-   
-# # class GenerationEvaluator:
-# #     """
-# #
-# #     Parameters
-# #     ----------
-# #     cfg : DictConfig — evaluation block từ train_config.yaml
-# #         cfg.evaluation.sample_size
-# #         cfg.evaluation.autocorr_lag
-# #         cfg.evaluation.tsne_perplexity
-# #         cfg.evaluation.sampling_rate   — Hz (default 500)
-# #         cfg.evaluation.sigw1           — sub-config cho SigW1 (optional)
-# #     """
-# #
-# #     def __init__(self, cfg: DictConfig):
-# #         self.ecfg = cfg.evaluation
-# #         self.fs: int = int(getattr(self.ecfg, "sampling_rate", 500))
-# #
-# #     def evaluate(
-# #         self,
-# #         real_data:      np.ndarray,             # (N, seq_len, features)
-# #         synthetic_data: np.ndarray,             # (N, seq_len, features)
-# #         output_dir:     str | Path,
-# #         labels_real:    Optional[np.ndarray] = None,   # (N,) nhãn cho real
-# #         labels_fake:    Optional[np.ndarray] = None,   # (N,) nhãn cho synthetic
-# #     ) -> Dict[str, Any]:
-# #         output_dir = Path(output_dir)
-# #         output_dir.mkdir(parents=True, exist_ok=True)
-# #
-# #         real_data      = np.asarray(real_data)
-# #         synthetic_data = np.asarray(synthetic_data)
-# #
-# #         # căn bằng số lượng mẫu
-# #         n = min(len(real_data), len(synthetic_data), self.ecfg.sample_size)
-# #         idx_real = np.random.permutation(len(real_data))[:n]
-# #         idx_fake = np.random.permutation(len(synthetic_data))[:n]
-# #         real = real_data[idx_real]
-# #         fake = synthetic_data[idx_fake]
-# #         labels_real_sub = labels_real[idx_real] if labels_real is not None else None
-# #         labels_fake_sub = labels_fake[idx_fake] if labels_fake is not None else None
-# #
-# #
-# #
-# #         # ── correlation metrics ────────────────────────────
-# #         metrics["correlation_similarity"]     = self._correlation_sim(real, fake)
-# #         metrics["autocorrelation_similarity"] = self._autocorr_sim(real, fake)
-# #
-# #         # ── Sig-W1 metric (optional) ───────────────────────
-# #         sigw1_cfg = getattr(self.ecfg, "sigw1", None)
-# #         if sigw1_cfg and sigw1_cfg.get("enabled", False):
-# #             if _SIGNATORY_AVAILABLE:
-# #                 metrics["sigw1"] = self._sigw1(real, fake, sigw1_cfg)
-# #             else:
-# #                 print("[evaluator] signatory not installed — cannot compute SigW1 metric.")
-# #
-# #         # ── FFT Reconstruction Error ───────────────────────
-# #         metrics["fft_reconstruction_error"] = self._fft_error(real, fake)
-# #
-# #         # ── HRV metrics (requires NeuroKit2) ──────────────
-# #         if _NEUROKIT_AVAILABLE:
-# #             hrv_real = self._extract_hrv_stats(real)
-# #             hrv_fake = self._extract_hrv_stats(fake)
-# #             for key in hrv_real:
-# #                 metrics[f"hrv_{key}_real"] = hrv_real[key]
-# #                 metrics[f"hrv_{key}_fake"] = hrv_fake[key]
-# #                 metrics[f"hrv_{key}_diff"] = abs(hrv_real[key] - hrv_fake[key])
-# #         else:
-# #             print("[evaluator] neurokit2 not installed — skipping HRV metrics.")
-# #
-# #         # ── Morphological interval deviations ─────────────
-# #         if _NEUROKIT_AVAILABLE:
-# #             morph_real = self._extract_morphology(real)
-# #             morph_fake = self._extract_morphology(fake)
-# #             for key in morph_real:
-# #                 metrics[f"morph_{key}_real"] = morph_real[key]
-# #                 metrics[f"morph_{key}_fake"] = morph_fake[key]
-# #                 metrics[f"morph_{key}_diff"] = abs(morph_real[key] - morph_fake[key])
-# #         else:
-# #             print("[evaluator] neurokit2 not installed — skipping morphological metrics.")
-# #
-# #
-# #         # ── persist ────────────────────────────────────────
-# #         with open(output_dir / "metrics.json", "w") as f:
-# #             json.dump(metrics, f, indent=2)
-# #
-# #         return metrics
-# #
-# #     # ──────────────────────────────────────────────────────
-# #     # Correlation metrics
-# #     # ──────────────────────────────────────────────────────
-# #
-# #     def _correlation_sim(self, real: np.ndarray, fake: np.ndarray) -> float:
-# #         """Mean absolute difference of feature correlation matrices. Lower = better."""
-# #         flat_real = real.reshape(len(real), -1)
-# #         flat_fake = fake.reshape(len(fake), -1)
-# #         corr_real = np.corrcoef(flat_real.T)
-# #         corr_fake = np.corrcoef(flat_fake.T)
-# #         return float(np.mean(np.abs(corr_real - corr_fake)))
-# #
-# #     def _autocorr_sim(self, real: np.ndarray, fake: np.ndarray) -> float:
-# #         """Mean absolute difference of average ACF. Lower = better temporal structure."""
-# #         lag = self.ecfg.autocorr_lag
-# #
-# #         def acf_series(x: np.ndarray) -> np.ndarray:
-# #             x = x.flatten()
-# #             return np.array([pearsonr(x[:-l], x[l:])[0] for l in range(1, lag)])
-# #
-# #         real_acf = np.mean([acf_series(s) for s in real], axis=0)
-# #         fake_acf = np.mean([acf_series(s) for s in fake], axis=0)
-# #         return float(np.mean(np.abs(real_acf - fake_acf)))
-# #
-# #     # ──────────────────────────────────────────────────────
-# #     # Sig-W1 metric (optional)
-# #     # ──────────────────────────────────────────────────────
-# #
-# #     def _sigw1(self, real: np.ndarray, fake: np.ndarray, cfg: DictConfig) -> float:
-# #         """
-# #         Tính Sig-W1: RMSE giữa expected signature của real và fake.
-# #         real, fake: numpy arrays shape (n, seq_len, features)
-# #         """
-# #         import torch
-# #
-# #         real_t = torch.from_numpy(real).float()
-# #         fake_t = torch.from_numpy(fake).float()
-# #
-# #         augmentations = []
-# #         aug_names = cfg.get("augmentations", [])
-# #         if "add_time" in aug_names:
-# #             augmentations.append(AddTime())
-# #         if "scale" in aug_names:
-# #             scale_val = cfg.get("scale_value", 1.0)
-# #             augmentations.append(Scale(scale_val))
-# #
-# #         depth     = cfg.get("depth", 4)
-# #         normalise = cfg.get("normalise", True)
-# #
-# #         metric = SigW1Metric(
-# #             real_data=real_t,
-# #             depth=depth,
-# #             augmentations=tuple(augmentations),
-# #             normalise=normalise,
-# #         )
-# #         score = metric(fake_t)
-# #         return float(score.cpu().numpy())
-# #
-# #     # ──────────────────────────────────────────────────────
-# #     # FFT Reconstruction Error
-# #     # ──────────────────────────────────────────────────────
-# #
-# #     def _fft_error(self, real: np.ndarray, fake: np.ndarray) -> float:
-# #         """
-# #         Mean absolute difference between average FFT amplitude spectra.
-# #
-# #         Thực hiện biến đổi Fourier nhanh trên từng đoạn ECG, lấy biên độ phổ
-# #         tần số trung bình của tập real và tập fake rồi tính MAE.
-# #
-# #         Lower = better spectral fidelity.
-# #         """
-# #         def mean_amplitude(data: np.ndarray) -> np.ndarray:
-# #             # (n, seq_len, features) → dùng tất cả features, trung bình qua n
-# #             # shape after fft: (n, seq_len//2, features)
-# #             amps = np.abs(fft(data, axis=1))[:, : data.shape[1] // 2, :]
-# #             return np.mean(amps, axis=0)   # (seq_len//2, features)
-# #
-# #         amp_real = mean_amplitude(real)
-# #         amp_fake = mean_amplitude(fake)
-# #         return float(np.mean(np.abs(amp_real - amp_fake)))
+    if AVAILABLE_NK:
+        hrv_r = compute_hrv_metrics(real, fs=fs)
+        hrv_f = compute_hrv_metrics(fake, fs=fs)
+        for key in hrv_r:
+            metrics[f"hrv_{key}_real"] = hrv_r[key]
+            metrics[f"hrv_{key}_fake"] = hrv_f[key]
+            metrics[f"hrv_{key}_abs_diff"] = abs(hrv_r[key] - hrv_f[key])
+
+        morph_r = compute_morphology_metrics(real, fs=fs)
+        morph_f = compute_morphology_metrics(fake, fs=fs)
+        for key in morph_r:
+            metrics[f"morph_{key}_real"] = morph_r[key]
+            metrics[f"morph_{key}_fake"] = morph_f[key]
+            metrics[f"morph_{key}_abs_diff"] = abs(morph_r[key] - morph_f[key])
+
+    if l_real is not None:
+        try:
+            X_train, y_train, X_test, y_test = _split_real_if_needed(
+                real,
+                l_real,
+                real_train_data,
+                labels_train,
+                n_splits=n_splits,
+                seed=seed,
+            )
+            downstream = evaluate_downstream_effectiveness(
+                X_train,
+                y_train,
+                X_test,
+                y_test,
+                fake,
+                l_fake,
+                label_model=label_model,
+                label_cfg=label_cfg,
+                classifier_types=classifier_types,
+                metric=downstream_metric,
+                n_splits=n_splits,
+                seed=seed,
+            )
+            for classifier_type, block in downstream["classifiers"].items():
+                metrics[f"downstream_trtr_{classifier_type}"] = block["trtr"]
+                metrics[f"downstream_tstr_{classifier_type}"] = block["tstr"]
+                metrics[f"downstream_aug_{classifier_type}"] = block["real_plus_synthetic"]
+                metrics[f"downstream_gain_{classifier_type}"] = block["tsgm_gain"]
+                metrics[f"downstream_tstr_gain_{classifier_type}"] = block["tstr_gain_vs_trtr"]
+            metrics["downstream_details"] = downstream
+        except Exception as exc:
+            metrics["downstream_error"] = f"{type(exc).__name__}: {exc}"
+            print(f"[evaluator] Bỏ qua downstream effectiveness: {metrics['downstream_error']}")
+
+    with open(out_path / "final_evaluation_report.json", "w", encoding="utf-8") as handle:
+        json.dump(metrics, handle, indent=2, default=float)
+
+    return metrics
