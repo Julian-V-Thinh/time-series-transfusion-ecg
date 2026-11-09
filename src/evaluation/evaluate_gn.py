@@ -6,9 +6,12 @@ import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+from typing import cast
+
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.fft import fft, fftfreq
+import scipy.stats as st
+from scipy.fft import rfft, fftfreq
 from scipy.linalg import sqrtm
 from sklearn.base import clone
 from sklearn.decomposition import PCA
@@ -22,7 +25,6 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import StratifiedKFold, train_test_split
 
 try:
     import neurokit2 as nk
@@ -37,6 +39,17 @@ try:
     import tsgm
     import tsgm.metrics as tsgm_m
     from tsgm.metrics import BaseDownstreamEvaluator, DownstreamPerformanceMetric
+    from tsgm.metrics import EntropyMetric, ShannonEntropyMetric  
+    from tsgm.metrics import PairwiseDistanceMetric, MMDMetric 
+    from tsgm.metrics import  DiscriminativeMetric, 
+
+    # initialize metrics
+    mmd_metric = MMDMetric()        
+    spectal_entropy_metric = EntropyMetric()
+    shannon_entropy_metric = ShannonEntropyMetric()
+    pairwisedistance_metric = PairwiseDistanceMetric()
+
+    discriminative_metric = DiscriminativeMetric()
 
     AVAILABLE_TSGM = True
 except ImportError:
@@ -46,6 +59,9 @@ except ImportError:
 
 AVALIBLE_TSGM = AVAILABLE_TSGM
 AVALIBLE_NK = AVAILABLE_NK
+
+
+
 
 
 # ============================================================================
@@ -58,14 +74,20 @@ def _as_3d(data: np.ndarray, name: str = "data") -> np.ndarray:
     if arr.ndim == 2:
         arr = arr[..., np.newaxis]
     if arr.ndim != 3:
-        raise ValueError(f"{name} phải có shape (N, seq_len, features), nhận {arr.shape}")
+        raise ValueError(
+            f"{name} phải có shape (N, seq_len, features), nhận {arr.shape}"
+        )
     return arr
 
 
 def _as_labels(labels: np.ndarray, name: str = "labels") -> np.ndarray:
     arr = np.asarray(labels)
     if arr.ndim > 1:
-        arr = np.argmax(arr, axis=-1) if arr.ndim == 2 else arr.reshape(len(arr), -1)[:, 0]
+        arr = (
+            np.argmax(arr, axis=-1)
+            if arr.ndim == 2
+            else arr.reshape(len(arr), -1)[:, 0]
+        )
     return arr.astype(np.int64).reshape(-1)
 
 
@@ -108,27 +130,6 @@ def prepare_and_subsample(
     sub_lf = np.asarray(labels_fake)[idx_f] if labels_fake is not None else None
 
     return sub_r, sub_f, sub_lr, sub_lf
-
-
-def compute_tsgm_statistics(real: np.ndarray, fake: np.ndarray) -> Dict[str, float]:
-    """Tính MMD và chênh lệch spectral entropy bằng tsgm."""
-    results: Dict[str, float] = {}
-    if not AVAILABLE_TSGM:
-        return results
-
-    try:
-        results["mmd"] = float(tsgm_m.MMDMetric()(real, fake))
-    except Exception as exc:
-        print(f"[ evaluator ] Lỗi khi tính MMD: {exc}")
-
-    try:
-        results["entropy_diff"] = abs(
-            float(tsgm_m.EntropyMetric()(real)) - float(tsgm_m.EntropyMetric()(fake))
-        )
-    except Exception:
-        pass
-
-    return results
 
 
 # ============================================================================
@@ -284,7 +285,9 @@ def _probabilities_to_labels(
     return labels + int(label_offset)
 
 
-def _logits_to_labels(logits: Any, threshold: float = 0.5, label_offset: int = 0) -> np.ndarray:
+def _logits_to_labels(
+    logits: Any, threshold: float = 0.5, label_offset: int = 0
+) -> np.ndarray:
     arr = np.asarray(logits)
     if arr.ndim == 3:
         arr = arr.reshape(arr.shape[0], -1)
@@ -325,7 +328,9 @@ def _predict_torch(
 
     with torch.no_grad():
         for start in range(0, len(x), batch_size):
-            batch = torch.from_numpy(np.ascontiguousarray(x[start : start + batch_size])).float()
+            batch = torch.from_numpy(
+                np.ascontiguousarray(x[start : start + batch_size])
+            ).float()
             output = model(batch.to(device))
             if isinstance(output, (tuple, list)):
                 output = output[0]
@@ -356,11 +361,17 @@ def _predict_sklearn(
         if hasattr(model, "decision_function"):
             scores = np.asarray(model.decision_function(x))
             return _logits_to_probabilities(scores)
-        raise ValueError("Sklearn label model không hỗ trợ predict_proba/decision_function.")
+        raise ValueError(
+            "Sklearn label model không hỗ trợ predict_proba/decision_function."
+        )
 
     scores = _positive_scores(model, x)
     if scores is not None:
-        probs = scores if hasattr(model, "predict_proba") else _logits_to_probabilities(scores)
+        probs = (
+            scores
+            if hasattr(model, "predict_proba")
+            else _logits_to_probabilities(scores)
+        )
         threshold = float(cfg.get("threshold", 0.5))
         if probs.ndim == 1 or (probs.ndim == 2 and probs.shape[1] == 1):
             labels = (np.asarray(probs).reshape(-1) >= threshold).astype(np.int64)
@@ -420,15 +431,25 @@ def generate_labels_from_data(
     cfg = _as_cfg(cfg)
     data = _as_3d(data, "synthetic data")
 
-    model_path = cfg.get("labels_model_path") or cfg.get("model_path") or cfg.get("label_model_path")
+    model_path = (
+        cfg.get("labels_model_path")
+        or cfg.get("model_path")
+        or cfg.get("label_model_path")
+    )
     if model is None:
         model = _load_trained_model(model_path, cfg, device=device)
 
-    if callable(model) and not hasattr(model, "predict") and not hasattr(model, "forward"):
+    if (
+        callable(model)
+        and not hasattr(model, "predict")
+        and not hasattr(model, "forward")
+    ):
         preds = model(data)
         probabilities = _logits_to_probabilities(preds)
         labels = _probabilities_to_labels(
-            probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+            probabilities,
+            float(cfg.get("threshold", 0.5)),
+            int(cfg.get("label_offset", 0)),
         )
         return (labels, probabilities) if return_probabilities else labels
 
@@ -440,17 +461,25 @@ def generate_labels_from_data(
                 model, data, cfg, batch_size, device, return_scores=True
             )
             labels = _probabilities_to_labels(
-                probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+                probabilities,
+                float(cfg.get("threshold", 0.5)),
+                int(cfg.get("label_offset", 0)),
             )
             return labels, probabilities
         labels = _predict_torch(model, data, cfg, batch_size, device)
     elif hasattr(model, "predict") and not hasattr(model, "forward"):
-        is_keras = model.__class__.__module__.startswith("keras") or hasattr(model, "input_shape")
+        is_keras = model.__class__.__module__.startswith("keras") or hasattr(
+            model, "input_shape"
+        )
         if is_keras:
             if return_probabilities:
-                probabilities = _predict_keras(model, data, cfg, batch_size, return_scores=True)
+                probabilities = _predict_keras(
+                    model, data, cfg, batch_size, return_scores=True
+                )
                 labels = _probabilities_to_labels(
-                    probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+                    probabilities,
+                    float(cfg.get("threshold", 0.5)),
+                    int(cfg.get("label_offset", 0)),
                 )
                 return labels, probabilities
             labels = _predict_keras(model, data, cfg, batch_size)
@@ -458,7 +487,9 @@ def generate_labels_from_data(
             if return_probabilities:
                 probabilities = _predict_sklearn(model, data, cfg, return_scores=True)
                 labels = _probabilities_to_labels(
-                    probabilities, float(cfg.get("threshold", 0.5)), int(cfg.get("label_offset", 0))
+                    probabilities,
+                    float(cfg.get("threshold", 0.5)),
+                    int(cfg.get("label_offset", 0)),
                 )
                 return labels, probabilities
             labels = _predict_sklearn(model, data, cfg)
@@ -467,6 +498,8 @@ def generate_labels_from_data(
 
     return labels
 
+
+#%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 # ============================================================================
 # Fidelity: visualization
@@ -479,7 +512,7 @@ def plot_pca_tsne(
     save_path: Path,
     perplexity: int = 30,
     seed: int = 42,
-) -> plt.Figure:
+):
     """Vẽ song song PCA và t-SNE trên cùng một khung hình."""
     X_real = real.reshape(len(real), -1)
     X_fake = fake.reshape(len(fake), -1)
@@ -517,7 +550,7 @@ def plot_sample_traces(
     save_path: Path,
     n_traces: int = 3,
     channel: int = 0,
-) -> plt.Figure:
+):
     """Vẽ các cặp chuỗi thời gian ngẫu nhiên để kiểm tra hình thái sóng."""
     n_traces = min(n_traces, len(real), len(fake))
     fig, axes = plt.subplots(n_traces, 2, figsize=(12, 2.5 * n_traces), sharex=True)
@@ -542,14 +575,17 @@ def plot_fft_spectrum(
     fs: int,
     save_path: Path,
     channel: int = 0,
-) -> plt.Figure:
+):
     """So sánh phổ biên độ tần số trung bình giữa real và synthetic."""
     seq_len = real.shape[1]
-    half_len = seq_len // 2
-    freqs = fftfreq(seq_len, d=1.0 / fs)[:half_len]
+    half_len = seq_len // 2 + 1
+    freqs = fftfreq(seq_len, d=1.0 / fs)
 
-    amp_r = np.mean(np.abs(fft(real[:, :, channel], axis=1))[:, :half_len], axis=0)
-    amp_f = np.mean(np.abs(fft(fake[:, :, channel], axis=1))[:, :half_len], axis=0)
+     fft_r = cast(np.ndarray, rfft(real[:, :, channel], axis=1)) 
+     fft_f = cast(np.ndarray, rfft(fake[:, :, channel], axis=1))    
+
+    amp_r = np.mean(np.abs(fft_r)[:, :half_len], axis=0)
+    amp_f = np.mean(np.abs(fft_f)[:, :half_len], axis=0)
 
     fig, ax = plt.subplots(figsize=(9, 4))
     ax.plot(freqs, amp_r, label="Real", alpha=0.85, lw=1.5)
@@ -567,15 +603,51 @@ def plot_fft_spectrum(
 # Fidelity: distances
 # ============================================================================
 
-
 def compute_rmse(real: np.ndarray, fake: np.ndarray) -> float:
     """RMSE giữa hai tập dữ liệu đã flatten."""
     X_r = real.reshape(len(real), -1)
     X_f = fake.reshape(len(fake), -1)
     return float(np.sqrt(np.mean((X_r - X_f) ** 2)))
 
+def compute_ks_test_score(real, fake, features):
+    """
+    Prediction of Mechanical Properties of Austenitic Stainless
+    Steels with the Use of Synthetic Data via Generative
+    Adversarial Networks
+    """
 
-def compute_frechet_distance(real: np.ndarray, fake: np.ndarray, eps: float = 1e-6) -> float:
+    # stats = [ks_2samp(real[f], fake[f]).statistic for f in features]
+    # return np.mean(stats)
+    #
+    # # Inside your Optuna objective:
+    # avg_ks = compute_global_ks_score(train_set, val_set, feature_list)
+    #
+    # if avg_ks > 0.05: # Threshold for 'bad' distribution
+    #     raise optuna.TrialPruned()
+
+
+
+def compute_mmd(
+    real: np.ndarray,
+    fake: np.ndarray,
+):
+    """
+    Args:
+
+    Return:
+    """
+    
+
+    
+    Return float()
+    
+
+
+
+# context-FID = dan xuat of FID
+def compute_frechet_inception_distance(
+    real: np.ndarray, fake: np.ndarray, eps: float = 1e-6
+) -> float:
     """Fréchet distance trên không gian flatten với regularization."""
     X_r = real.reshape(len(real), -1)
     X_f = fake.reshape(len(fake), -1)
@@ -592,16 +664,44 @@ def compute_frechet_distance(real: np.ndarray, fake: np.ndarray, eps: float = 1e
     ftd = float(diff @ diff + np.trace(sigma_r + sigma_f - 2.0 * cov_mean))
     return max(0.0, ftd)
 
+def compute_context_frechet_inception_distance():
+    """
 
+    """
+
+# FTD
+def compute_frechet_timeseries_distiance():
+    """
+    """
+
+
+# FFT Reconstruction Error — spectral amplitude difference
 def compute_fft_mae(real: np.ndarray, fake: np.ndarray) -> float:
     """MAE giữa hai phổ biên độ FFT trung bình."""
+
+    # rfft dung cho pho khong am - real-valued signals
     half = real.shape[1] // 2
-    amp_r = np.mean(np.abs(fft(real, axis=1))[:, :half, :], axis=0)
-    amp_f = np.mean(np.abs(fft(fake, axis=1))[:, :half, :], axis=0)
+
+    fft_r = cast(np.ndarray, rfft(real, axis=1))
+    fft_f = cast(np.ndarray, rfft(fake, axis=1))
+
+    amp_r = np.mean(np.abs(fft_r)[:, :half, :], axis=0)
+    amp_f = np.mean(np.abs(fft_k)[:, :half, :], axis=0)
     return float(np.mean(np.abs(amp_r - amp_f)))
 
 
-def compute_autocorr_mae(real: np.ndarray, fake: np.ndarray, max_lag: int = 50) -> float:
+
+def compute_alpha_precision():
+    """
+
+    """
+
+
+def compute_autocorr_mae(
+    real: np.ndarray, 
+    fake: np.ndarray, 
+    max_lag: int = 50
+) -> float:
     """MAE của hệ số tự tương quan trung bình qua các lag."""
     max_lag = min(max_lag, real.shape[1] // 2)
 
@@ -621,7 +721,13 @@ def compute_autocorr_mae(real: np.ndarray, fake: np.ndarray, max_lag: int = 50) 
 
 
 def compute_correlation_mae(real: np.ndarray, fake: np.ndarray) -> float:
-    """MAE giữa hai ma trận tương quan cross-feature."""
+    """MAE giữa hai ma trận tương quan cross-feature
+    
+        Agrs:
+
+        Return:
+            
+    """
     X_r = real.reshape(len(real), -1)
     X_f = fake.reshape(len(fake), -1)
     corr_r = np.nan_to_num(np.corrcoef(X_r, rowvar=False), nan=0.0)
@@ -629,10 +735,249 @@ def compute_correlation_mae(real: np.ndarray, fake: np.ndarray) -> float:
     return float(np.mean(np.abs(corr_r - corr_f)))
 
 
-# ============================================================================
-# Downstream effectiveness (TSGM flow)
-# ============================================================================
+def compute_gradient_correlation():
+    """
 
+    """
+
+# correlation_similarity: https://github.com/yuta-hi/pytorch_similarity
+#
+# # NOTE: Gaussian kernel
+# def _gauss_1d(x, mu, sigma):
+#     return 1./(sigma * np.sqrt(2 * np.pi)) * np.exp( - (x - mu)**2 / (2 * sigma**2) )
+#
+# def gauss_kernel_1d(sigma, truncate=4.0):
+#     sd = float(sigma)
+#     lw = int(truncate * sd + 0.5)
+#     x = np.arange(-lw, lw+1)
+#     kernel_1d = _gauss_1d(x, 0., sigma)
+#     return kernel_1d / kernel_1d.sum()
+#
+# # NOTE: Average kernel
+# def _average_kernel_nd(ndim, kernel_size):
+#
+#     if isinstance(kernel_size, int):
+#         kernel_size = [kernel_size] * ndim
+#
+#     kernel_nd = np.ones(kernel_size)
+#     kernel_nd /= np.sum(kernel_nd)
+#
+#     return kernel_nd
+#
+# def average_kernel_1d(kernel_size):
+#     return _average_kernel_nd(1, kernel_size)
+#
+# # NOTE: Gradient kernel
+# def gradient_kernel_1d(method='default'):
+#
+#     if method == 'default':
+#         kernel_1d = np.array([-1,0,+1])
+#     else:
+#         raise ValueError('unsupported method (got {})'.format(method))
+#
+#     return kernel_1d
+#
+# func_conv_nd_table = {
+#     1: F.conv1d,
+#     2: F.conv2d,
+#     3: F.conv3d
+# }
+# def spatial_filter_nd(x, kernel, mode='replicate'):
+#     """ N-dimensional spatial filter with padding.
+#
+#     Args:
+#         x (~torch.Tensor): Input tensor.
+#         kernel (~torch.Tensor): Weight tensor (e.g., Gaussain kernel).
+#         mode (str, optional): Padding mode. Defaults to 'replicate'.
+#
+#     Returns:
+#         ~torch.Tensor: Output tensor
+#     """
+#
+#     n_dim = x.dim() - 2
+#     conv = _func_conv_nd_table[n_dim]
+#
+#     pad = [None,None]*n_dim
+#     pad[0::2] = kernel.shape[2:]
+#     pad[1::2] = kernel.shape[2:]
+#     pad = [k//2 for k in pad]
+#
+#     return conv(F.pad(x, pad=pad, mode=mode), kernel)
+#
+# def normalized_cross_correlation(x, y, return_map, reduction='mean', eps=1e-8):
+#     """ N-dimensional normalized cross correlation (NCC)
+#
+#     Args:
+#         x (~torch.Tensor): Input tensor.
+#         y (~torch.Tensor): Input tensor.
+#         return_map (bool): If True, also return the correlation map.
+#         reduction (str, optional): Specifies the reduction to apply to the output:
+#             ``'mean'`` | ``'sum'``. Defaults to ``'sum'``.
+#         eps (float, optional): Epsilon value for numerical stability. Defaults to 1e-8.
+#
+#     Returns:
+#         ~torch.Tensor: Output scalar
+#         ~torch.Tensor: Output tensor
+#     """
+#
+#     shape = x.shape
+#     b = shape[0]
+#
+#     # reshape
+#     x = x.view(b, -1)
+#     y = y.view(b, -1)
+#
+#     # mean
+#     x_mean = torch.mean(x, dim=1, keepdim=True)
+#     y_mean = torch.mean(y, dim=1, keepdim=True)
+#
+#     # deviation
+#     x = x - x_mean
+#     y = y - y_mean
+#
+#     dev_xy = torch.mul(x,y)
+#     dev_xx = torch.mul(x,x)
+#     dev_yy = torch.mul(y,y)
+#
+#     dev_xx_sum = torch.sum(dev_xx, dim=1, keepdim=True)
+#     dev_yy_sum = torch.sum(dev_yy, dim=1, keepdim=True)
+#
+#     ncc = torch.div(dev_xy + eps / dev_xy.shape[1],
+#                     torch.sqrt( torch.mul(dev_xx_sum, dev_yy_sum)) + eps)
+#     ncc_map = ncc.view(b, *shape[1:])
+#
+#     # reduce
+#     if reduction == 'mean':
+#         ncc = torch.mean(torch.sum(ncc, dim=1))
+#     elif reduction == 'sum':
+#         ncc = torch.sum(ncc)
+#     else:
+#         raise KeyError('unsupported reduction type: %s' % reduction)
+#
+#     if not return_map:
+#         return ncc
+#
+#     return ncc, ncc_map
+#
+#
+# def local_contrast_norm_nd(x, kernel, eps=1e-8):
+#     """ N-dimensional local contrast normalization (LCN).
+#
+#     Args:
+#         x (~torch.Tensor): Input tensor.
+#         kernel (~torch.Tensor): Weight tensor (e.g., Gaussain kernel).
+#         eps (float, optional): Epsilon value for numerical stability. Defaults to 1e-8.
+#
+#     Returns:
+#         ~torch.Tensor: Output tensor
+#     """
+#
+#     # reshape
+#     b, c = x.shape[:2]
+#     spatial_shape = x.shape[2:]
+#
+#     x = x.view(b*c, 1, *spatial_shape)
+#
+#     # local mean
+#     x_mean = spatial_filter_nd(x, kernel)
+#
+#     # subtractive normalization
+#     x_sub = x - x_mean
+#
+#     # local deviation
+#     x_dev = spatial_filter_nd(x_sub.pow(2), kernel)
+#     x_dev = x_dev.sqrt()
+#     x_dev_mean = x_dev.mean()
+#
+#     # divisive normalization
+#     x_dev = torch.max(x_dev_mean, x_dev)
+#     x_dev = torch.clamp(x_dev, eps)
+#
+#     ret = x_sub / x_dev
+#     ret = ret.view(b, c, *spatial_shape)
+#
+#     return ret
+
+
+def compute_dtw(
+    real: np.ndarray,
+    fake: np.ndarray,
+    dist_method: str = "euclidean",
+    step: str = "symnetric2",
+    keep_internals: bool = True,
+    window_type="sakoechiba",
+    #window_args={"window_size": window_size},
+):
+    """
+    """
+    from dtw import dtw, rabbitBeat
+
+def compute_sig_1w_dist():
+    """
+    signature Wasserstein-1 distance
+    """
+
+def compute_multivariate_hellinger_dist():
+    """
+    Multivariate Hellinger Distance (Gaussian Copula)
+    """
+
+
+def compute_consine_similarity_avg():
+    """
+
+    """
+
+
+
+
+# =============================================================================
+# Diversity
+# =============================================================================
+
+def discriminative_score(real, fake,)-> float:
+    """
+
+    """
+
+
+# check shape of data before evaluting
+
+def compute_spectral_entropy_diff(
+    real: np.ndarray,
+    fake: np.ndarray,
+)-> float:
+    """
+
+    """
+
+    r_entro = metric_entropy.evlauet(real)/ (x.shape[0] * x.shape[2]) 
+    f_entro = metric_entropy.evlauet(fake)/ (x.shape[0] * x.shape[2])
+
+
+    return float(metric_entropy.evaluate(real)) - float(metric_entropy.evaluate(fake))
+
+
+def compute_shanna_entropy_diff():
+    """
+    """
+
+def compute_pairwawise_dist():
+    """
+    """
+
+def compute_coverage():
+    """
+
+    """
+# 2206.05317 
+    
+
+
+
+# ============================================================================
+# Downstream effectiveness
+# ============================================================================
 
 _METRIC_ALIASES = {
     "acc": "accuracy",
@@ -770,16 +1115,24 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
             classifier_kwargs=self.classifier_kwargs,
         )
 
-    def _scores(self, estimator: Any, X_test: np.ndarray, y_test: np.ndarray) -> Dict[str, float]:
+    def _scores(
+        self, estimator: Any, X_test: np.ndarray, y_test: np.ndarray
+    ) -> Dict[str, float]:
         X_test = _flatten_ts(X_test)
         y_pred = estimator.predict(X_test)
         y_true = _as_labels(y_test)
 
         scores = {
             "accuracy": float(accuracy_score(y_true, y_pred)),
-            "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
-            "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
-            "recall_macro": float(recall_score(y_true, y_pred, average="macro", zero_division=0)),
+            "f1_macro": float(
+                f1_score(y_true, y_pred, average="macro", zero_division=0)
+            ),
+            "precision_macro": float(
+                precision_score(y_true, y_pred, average="macro", zero_division=0)
+            ),
+            "recall_macro": float(
+                recall_score(y_true, y_pred, average="macro", zero_division=0)
+            ),
             "specificity_macro": _specificity_macro(y_true, y_pred),
             "roc_auc": float("nan"),
             "average_precision": float("nan"),
@@ -790,17 +1143,29 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
             try:
                 classes = np.unique(y_true)
                 if len(classes) == 2:
-                    pos = proba[:, 1] if proba.ndim == 2 and proba.shape[1] == 2 else proba.reshape(-1)
+                    pos = (
+                        proba[:, 1]
+                        if proba.ndim == 2 and proba.shape[1] == 2
+                        else proba.reshape(-1)
+                    )
                     scores["roc_auc"] = float(roc_auc_score(y_true, pos))
-                    scores["average_precision"] = float(average_precision_score(y_true, pos))
-                elif len(classes) > 2 and proba.ndim == 2 and proba.shape[1] == len(classes):
+                    scores["average_precision"] = float(
+                        average_precision_score(y_true, pos)
+                    )
+                elif (
+                    len(classes) > 2
+                    and proba.ndim == 2
+                    and proba.shape[1] == len(classes)
+                ):
                     scores["roc_auc"] = float(
                         roc_auc_score(y_true, proba, multi_class="ovr", average="macro")
                     )
                     ap_scores = []
                     for idx, cls in enumerate(classes):
                         ap_scores.append(
-                            average_precision_score((y_true == cls).astype(int), proba[:, idx])
+                            average_precision_score(
+                                (y_true == cls).astype(int), proba[:, idx]
+                            )
                         )
                     scores["average_precision"] = float(np.mean(ap_scores))
             except Exception:
@@ -808,7 +1173,12 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
 
         return scores
 
-    def evaluate_all(self, dataset: Any, dataset_test: Optional[Any] = None) -> Dict[str, float]:
+    def evaluate_all(
+        self, dataset: Any, dataset_test: Optional[Any] = None
+    ) -> Dict[str, float]:
+
+        from sklearn.model_selection import StratifiedKFold, train_test_split
+
         X, y = _extract_xy(dataset)
         if y is None:
             raise ValueError("Downstream evaluator cần dataset có nhãn y.")
@@ -818,13 +1188,19 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
         estimator = self._new_classifier()
 
         if dataset_test is None:
-            n_splits = min(int(self.n_splits), int(np.min(np.unique(y, return_counts=True)[1])))
+            n_splits = min(
+                int(self.n_splits), int(np.min(np.unique(y, return_counts=True)[1]))
+            )
             if n_splits < 2:
                 raise ValueError("Không đủ mẫu mỗi lớp để chạy cross-validation.")
-            skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=self.seed)
+            skf = StratifiedKFold(
+                n_splits=n_splits, shuffle=True, random_state=self.seed
+            )
             fold_scores: List[Dict[str, float]] = []
             for train_idx, test_idx in skf.split(X, y):
-                est = clone(estimator) if hasattr(estimator, "get_params") else estimator
+                est = (
+                    clone(estimator) if hasattr(estimator, "get_params") else estimator
+                )
                 est.fit(_flatten_ts(X[train_idx]), y[train_idx])
                 fold_scores.append(self._scores(est, X[test_idx], y[test_idx]))
             return {
@@ -836,7 +1212,9 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
         if y_test is None:
             raise ValueError("Downstream test set cần có nhãn y.")
         estimator.fit(_flatten_ts(X), y)
-        return self._scores(estimator, _as_3d(X_test, "downstream X_test"), _as_labels(y_test))
+        return self._scores(
+            estimator, _as_3d(X_test, "downstream X_test"), _as_labels(y_test)
+        )
 
     def evaluate(self, dataset: Any, dataset_test: Optional[Any] = None) -> float:
         scores = self.evaluate_all(dataset, dataset_test)
@@ -900,7 +1278,9 @@ def evaluate_downstream_effectiveness(
     real_train_data, real_train_labels = _align_xy(
         real_train_data, real_train_labels, "real_train"
     )
-    real_test_data, real_test_labels = _align_xy(real_test_data, real_test_labels, "real_test")
+    real_test_data, real_test_labels = _align_xy(
+        real_test_data, real_test_labels, "real_test"
+    )
     synthetic_data = _as_3d(synthetic_data, "synthetic")
 
     labels_source = "provided"
@@ -932,7 +1312,8 @@ def evaluate_downstream_effectiveness(
         "n_synthetic": int(len(synthetic_data)),
         "n_real_test": int(len(real_test_data)),
         "synthetic_label_counts": {
-            str(k): int(v) for k, v in zip(*np.unique(synthetic_labels, return_counts=True))
+            str(k): int(v)
+            for k, v in zip(*np.unique(synthetic_labels, return_counts=True))
         },
         "classifiers": {},
     }
@@ -951,7 +1332,9 @@ def evaluate_downstream_effectiveness(
         augmented_all = evaluator.evaluate_all(_concat_datasets(d_real, d_syn), d_test)
 
         if AVAILABLE_TSGM and DownstreamPerformanceMetric is not None:
-            tsgm_gain = float(DownstreamPerformanceMetric(evaluator)(d_real, d_syn, d_test))
+            tsgm_gain = float(
+                DownstreamPerformanceMetric(evaluator)(d_real, d_syn, d_test)
+            )
         else:
             tsgm_gain = float(augmented_all[metric_name] - trtr_all[metric_name])
 
@@ -1028,7 +1411,11 @@ def compute_downstream_effectiveness_tstr(
         labels_model = label_model
     if labels_real is None:
         raise ValueError("compute_downstream_effectiveness_tstr cần labels_real.")
-    if labels_fake is None and labels_model is None and not _as_cfg(label_cfg).get("labels_model_path"):
+    if (
+        labels_fake is None
+        and labels_model is None
+        and not _as_cfg(label_cfg).get("labels_model_path")
+    ):
         raise ValueError(
             "Cần labels_fake hoặc labels_model/label_cfg để sinh nhãn cho dữ liệu tổng hợp."
         )
@@ -1084,6 +1471,10 @@ def compute_downstream_tstr(
 # ============================================================================
 # Clinical validity
 # ============================================================================
+
+# clincal contraint
+# spectral metrics như PSD (Power Spectral Density)
+# Morphology:  Overlay plots, morphological coherence cho beat-level (P/QRS/T),
 
 
 def compute_morphology_metrics(
@@ -1156,7 +1547,9 @@ def compute_morphology_metrics(
     }
 
 
-def compute_hrv_metrics(data: np.ndarray, fs: int = 500, channel: int = 0) -> Dict[str, float]:
+def compute_hrv_metrics(
+    data: np.ndarray, fs: int = 500, channel: int = 0
+) -> Dict[str, float]:
     """Tính SDNN, RMSSD, mean RR và pNN50 từ các R-peak."""
     if not AVAILABLE_NK:
         return {}
@@ -1252,6 +1645,7 @@ def evaluate_training_step(
     )
 
     metrics = {
+        "mmd": compute_mmd(real, fake),
         "ftd": compute_frechet_distance(real, fake),
         "fft_mae": compute_fft_mae(real, fake),
         "autocorr_mae": compute_autocorr_mae(real, fake, max_lag=50),
@@ -1295,7 +1689,7 @@ def evaluate_final_checkpoint(
     n_splits: int = 5,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """Đánh giá toàn diện checkpoint tốt nhất: fidelity + clinical + downstream."""
+    """Đánh giá toàn diện checkpoint tốt nhất: fidelity + diveristy + clinical + downstream."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -1306,7 +1700,6 @@ def evaluate_final_checkpoint(
     metrics: Dict[str, Any] = evaluate_training_step(
         real, fake, out_path, epoch=0, fs=fs, max_samples=max_samples
     )
-    metrics.update(compute_tsgm_statistics(real, fake))
 
     if AVAILABLE_NK:
         hrv_r = compute_hrv_metrics(real, fs=fs)
@@ -1350,15 +1743,23 @@ def evaluate_final_checkpoint(
             for classifier_type, block in downstream["classifiers"].items():
                 metrics[f"downstream_trtr_{classifier_type}"] = block["trtr"]
                 metrics[f"downstream_tstr_{classifier_type}"] = block["tstr"]
-                metrics[f"downstream_aug_{classifier_type}"] = block["real_plus_synthetic"]
+                metrics[f"downstream_aug_{classifier_type}"] = block[
+                    "real_plus_synthetic"
+                ]
                 metrics[f"downstream_gain_{classifier_type}"] = block["tsgm_gain"]
-                metrics[f"downstream_tstr_gain_{classifier_type}"] = block["tstr_gain_vs_trtr"]
+                metrics[f"downstream_tstr_gain_{classifier_type}"] = block[
+                    "tstr_gain_vs_trtr"
+                ]
             metrics["downstream_details"] = downstream
         except Exception as exc:
             metrics["downstream_error"] = f"{type(exc).__name__}: {exc}"
-            print(f"[evaluator] Bỏ qua downstream effectiveness: {metrics['downstream_error']}")
+            print(
+                f"[evaluator] Bỏ qua downstream effectiveness: {metrics['downstream_error']}"
+            )
 
-    with open(out_path / "final_evaluation_report.json", "w", encoding="utf-8") as handle:
+    with open(
+        out_path / "final_evaluation_report.json", "w", encoding="utf-8"
+    ) as handle:
         json.dump(metrics, handle, indent=2, default=float)
 
     return metrics

@@ -58,7 +58,6 @@ from configs.gn_cfgs.data import (
     add_cli_args,
 )
 
-
 class GracefulKiller:
     def __init__(self):
         self.stop_requested = False
@@ -224,7 +223,7 @@ def trainer(cfg, args):
 
     if args.opimizer == "adamW":
 
-        optimizer = torch.optim.AdamW(diffusion.parameters(), lr=args.lr, betas=(_0D.9, 0.99))
+        optimizer = torch.optim.AdamW(diffusion.parameters(), lr=args.lr, betas=((_0D.9, 0.99))
 
     else:
         optimizer = torch.optim.Adam(diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99))
@@ -386,6 +385,7 @@ def trainer(cfg, args):
         print(f"[WARN] Final sampling/eval thất bại: {e}")
 
     writer.close()
+
     try:
         wait_uploads()
     except Exception:

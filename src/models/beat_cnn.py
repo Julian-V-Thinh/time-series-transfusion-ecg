@@ -1,13 +1,12 @@
-"""
-Binary CNN: 5x Conv1D + ReLU + MaxPool -> Fully-Connected -> Dropout > Softmax
-"""
 import torch
 import torch.nn as nn
 from dataclasses import dataclass
 from typing import Tuple
 
 
-
+"""
+Binary CNN: 5x Conv1D + ReLU + MaxPool -> Fully-Connected -> Dropout > Softmax
+"""
 class ConvBlock(nn.Module):
     """Conv1D + BatchNorm + ReLU + MaxPool (one stage)."""
 
@@ -100,8 +99,7 @@ def build_cnn(cfg=None) -> BeatCNN:
 2. https://github.com/MicrosoftDocs/ml-basics/tree/master
 3. https://github.com/bentrevett/pytorch-image-classification
 
-
-https://github.com/rasbt/deeplearning-models
+     https://github.com/rasbt/deeplearning-models
 """
 
 

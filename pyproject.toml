@@ -32,6 +32,8 @@ dependencies = [
     "keras>=3.15.1",
     "tsgm>=0.1.0",
     "einops>=0.8.2",
+    "dtw-python>=1.9.0",
+    "prdc>=0.2",
 ]
 
 # ---- PyTorch GPU (CUDA 12.1) ----

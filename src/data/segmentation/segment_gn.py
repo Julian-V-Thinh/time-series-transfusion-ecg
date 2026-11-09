@@ -192,11 +192,14 @@ class BaseSegmentation:
 
         print("================== START PRE-PROCESSING ==================")
         print(f"[{cls}] Dataset: {self.ds.dataset_name} (fs={self.ds.fs} Hz)")
+        
+        train_records = self.ds.ds1_records 
+        test_records = self.ds.ds2_records
 
-        print(f"[{cls}] TRAIN — {len(self.ds.train_records)} records")
+        print(f"[{cls}] TRAIN — {len(train_records)} records")
         train, train_trace = self._build_split(self.ds.train_records, f"{cls}/train")
 
-        print(f"[{cls}] TEST  — {len(self.ds.test_records)} records")
+        print(f"[{cls}] TEST  — {len(test_records)} records")
         test, test_trace = self._build_split(self.ds.test_records, f"{cls}/test")
 
         if len(train) == 0 or len(test) == 0:
