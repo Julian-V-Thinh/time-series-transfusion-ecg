@@ -18,157 +18,18 @@ root_dir = curr_dir.parents[3]
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
-try:
-    from configs.genModel.data import ProcessDataConfig
-except Exception:
-    from configs.gn_cfgs.data import ProcessDataConfig
 
+#%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-# class ECGDataset(Dataset):
-#     def __init__(
-#         self,
-#         processed_dir: str,
-#         split: Literal["train", "test"] = "train",
-#         channel_first: bool = True,
-#     ):
-#         self.processed_dir = processed_dir
-#         self.split = split
-#         self.channel_first = channel_first
+# class ECGDatasetWithMeta(ECGDataset):
+#     """ECGDataset nhưng __getitem__ trả về (x, meta) thay vì chỉ x."""
 #
-#         npy_path = os.path.join(processed_dir, f"{split}.npy")
-#         trace_path = os.path.join(processed_dir, f"{split}_trace.csv")
-#         meta_path = os.path.join(processed_dir, "metadata.json")
-#
-#         # Load data: shape (N, seq_len, leads)
-#         self.data = np.load(npy_path).astype(np.float32)
-#
-#         self.trace = []
-#         if os.path.exists(trace_path):
-#             with open(trace_path, "r", encoding="utf-8") as f:
-#                 self.trace = list(csv.DictReader(f))
-#
-#         self.metadata = {}
-#         if os.path.exists(meta_path):
-#             with open(meta_path, "r", encoding="utf-8") as f:
-#                 self.metadata = json.load(f)
-#
-#     def __len__(self) -> int:
-#         return len(self.data)
-#
-#     def __getitem__(self, idx: int) -> torch.Tensor:
-#         # sample: (seq_len, leads)
-#         x = torch.from_numpy(self.data[idx])
-#         if self.channel_first:
-#             x = x.transpose(0, 1).contiguous()
-#         return x
-#
-#     def get_trace(self, idx: int) -> Dict[str, Any]:
-#         """ Trace back the idx sample to its original record and sample number"""
-#         return self.trace[idx]
-#
-#
-# # @dataclass(eq=False)
-# # class ECGDataset(Dataset):
-# #     """Wraps (N, seq_len, leads) tensor. __getitem__ -> (seq_len, leads)."""
-# #     samples: torch.Tensor = field(repr=False)
-# #
-# #     @classmethod
-# #     def from_numpy(cls, arr: np.ndarray) -> "ECGDataset":
-# #         return cls(torch.from_numpy(np.ascontiguousarray(arr)).float())
-# #
-# #     @property
-# #     def num_samples(self) -> int: return self.samples.shape[0]
-# #     @property
-# #     def seq_len(self)     -> int: return self.samples.shape[1]
-# #     @property
-# #     def num_leads(self)   -> int: return self.samples.shape[2]
-# #
-# #     def __len__(self) -> int:
-# #         return self.samples.shape[0]
-# #
-# #     def __getitem__(self, idx: int) -> torch.Tensor:
-# #         return self.samples[idx]
-# #
-# #     def __repr__(self) -> str:
-# #         return (f"ECGDataset(n={self.num_samples}, "
-# #                 f"seq_len={self.seq_len}, leads={self.num_leads})")
-# #
-# # def build_datasets(cfg: DataConfig) -> tuple[ECGDataset, ECGDataset]:
-# #     train_arr, test_arr = build_ecg(cfg)
-# #     train_ds = ECGDataset.from_numpy(train_arr)
-# #     test_ds  = ECGDataset.from_numpy(test_arr)
-# #     print(f"[dataset_builder] method='{cfg.ecg.windowing.method}'  "
-# #           f"train={train_ds}  test={test_ds}")
-# #     return train_ds, test_ds
-#
-#
-# def dataloader(
-#     processed_data_dir: Path | str,
-#     processing_pipeline_config: PreprocessingConfig,
-#     dataset_config: DatasetConfig,
-#     return_meta: bool = False,
-# )->Tuple[DataLoader, DataLoader, Dict[any,any]]:
-#
-#
-#     channel_first = bool(processing_pipeline_config)
-#
-#     # setup processer for dataloader 
-#     batch_size = int(dataset_config.batch_size)
-#     num_workers = int(dataset_config.num_workers)
-#     shuffle = bool(dataset_config.shuffle)
-#
-#      ECGDataset()      
-#
-#     train_dataset = ECGDataset(
-#         data_dir=processed_run_dir,
-#         split="train",
-#         channel_first=channel_first,
-#         # return_meta=return_meta,
-#     )
-#     test_dataset = ECGDataset(
-#         data_dir=processed_run_dir,
-#         split="test",
-#         channel_first=channel_first,
-#         # return_meta=return_meta,
-#     )
-#
-#     train_loader = DataLoader(
-#         train_dataset,
-#         batch_size=batch_size,
-#         shuffle=shuffle,
-#         num_workers=num_workers,
-#         pin_memory=torch.cuda.is_available(),
-#     )
-#     test_loader = DataLoader(
-#         test_dataset,
-#         batch_size=batch_size,
-#         shuffle=False,
-#         num_workers=num_workers,
-#         pin_memory=torch.cuda.is_available(),
-#     )
-#
-#     return train_loader, test_loader, train_dataset.metadata
-#
-# def load_data(
-#         dataset_name,
-#         processed_data_dir,
-#         cfg: ProcessDataConfig,
-# ):
-#     if processed_data_dir is None:
-#         raise ValueError(
-#             print("PLEASE!!!: update direction of processed data")
-#         )
-#
-#     if dataset_name == "mitdb":        
-#         print("********************LOADING MIT-BIH Datasets********************")
-#         return dataloader(processed_data_dir,cfg)
-#     else:
-#         raise ValueError(
-#             f"UNKNOWN Dataset: {dataset_name}"
-#         )
+#     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, Dict[str, Any]]:
+#         x = super().__getitem__(idx)
+#         meta = self.get_trace(idx) if self.trace else {}
+#         return x, meta
 
-
-
+# Static Batching
 
 class ECGDataset(Dataset):
     """Đọc <processed_dir>/{split}.npy, shape (N, seq_len, leads) hoặc object array
@@ -290,13 +151,7 @@ class ECGDataset(Dataset):
         """Truy ngược sample idx về record gốc và vị trí sample."""
         return self.trace[idx]
 
-# class ECGDatasetWithMeta(ECGDataset):
-#     """ECGDataset nhưng __getitem__ trả về (x, meta) thay vì chỉ x."""
-#
-#     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, Dict[str, Any]]:
-#         x = super().__getitem__(idx)
-#         meta = self.get_trace(idx) if self.trace else {}
-#         return x, meta
+# Dynamic Batching
 
 class ECGDynamicBatchSampler(Sampler):
     """Batch sampler cho adaptive segmentation.
@@ -400,12 +255,16 @@ def ecg_collate_fn(
     return torch.stack(padded, dim=0)
 
 
-def dataloader(
-    processed_data_dir: str | Path,
-    cfg: ProcessDataConfig,
-) -> Tuple[DataLoader, DataLoader, Dict[str, Any]]:
-    """Tạo train/test loader.
 
+#==============================================================================
+# END-POINT
+#==============================================================================
+
+def dataloader(
+    processed_data_dir,
+    cfg,
+) -> Tuple[DataLoader, DataLoader, Dict[str, Any]]:
+    """
     - Fixed segmentation: batch_size cố định, shuffle thông thường.
     - Adaptive segmentation: dynamic batching theo độ dài segment, batch size
       thay đổi giữa các epoch và collate tự padding.
@@ -470,17 +329,17 @@ def dataloader(
     )
     return train_loader, test_loader, metadata
 
-
 def load_data(
-    dataset_name: str,
-    processed_data_dir: str | Path | None,
-    cfg: ProcessDataConfig | None = None,
+    dataset_name,
+    processed_data_dir,
+    cfg,
 ) -> Tuple[DataLoader, DataLoader, Dict[str, Any]]:
+    
     if processed_data_dir is None:
-        raise ValueError("PLEASE!!!: update direction of processed data")
-    cfg = cfg or ProcessDataConfig()
-
+        raise ValueError(f" [LOAD_DATA] Not found processed data at: {processed_data_dir}")
     if dataset_name == "mitdb":
         print("******************** LOADING MIT-BIH Dataset ********************")
         return dataloader(processed_data_dir, cfg)
-    raise ValueError(f"UNKNOWN Dataset: {dataset_name}") 
+    raise ValueError(f"[LOAD_DATA] Unknown dataset: {dataset_name}") 
+
+

@@ -45,18 +45,12 @@ except Exception:
     wandb = None
 
 from src.models.transfusion import TransEncoder, GaussianDiffusion1D
+
 from src.data.datasets.loader_gn import load_data
 from src.data.segmentation.segment_gn import segment
 from src.evaluation.evaluate_gn import evaluate_training_step
 from src.utils.utils import load_checkpoint, save_checkpoint
-from configs.gn_cfgs.data import (
-    MITBIHDataset,
-    BandpassFilterConfig,
-    FixedWindowingConfig,
-    SegmentationConfig,
-    ProcessingPipeline,
-    add_cli_args,
-)
+
 
 class GracefulKiller:
     def __init__(self):
@@ -73,6 +67,21 @@ class GracefulKiller:
         sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
         print(f"\n[signal] Nhận tín hiệu {sig_name}! Sẽ lưu checkpoint và thoát ngay sau bước hiện tại...")
         self.stop_requested = True
+
+
+# class _Hyperparameters:
+#     seed: int = 42
+#     learning_rate: float = 1e-4
+#     batch_size: int = 32
+#     epochs: int = 1000 
+#     latent_dim: int = 128
+#     num_layers: int = 4
+#     n_heads: int = 8
+#     seq_len: int = 1000
+#     timesteps: int = 1000
+#     beta_schedule: str = "linear"
+#     objective: str = "mse"
+
 
 
 def parse_args():
@@ -93,6 +102,7 @@ def parse_args():
     parser.add_argument('--lr', default=1e-4, type=float)
     parser.add_argument('--log_every', default=10, type=int)
     parser.add_argument('--eval_every', default=50, type=int)
+    parser.add_argument('--checkpoint', default='./checkpoints', type=str)
     parser.add_argument('--save_dir', default='./artifacts/experiments', type=str)
     parser.add_argument('--resume_ckpt', default=None, type=str)
     parser.add_argument('--data_dir', default='./datasets/mitdb/1.0.0', type=str)
@@ -221,12 +231,11 @@ def trainer(cfg, args):
         beta_schedule=args.beta_schedule,
     ).to(device)
 
-    if args.opimizer == "adamW":
-
-        optimizer = torch.optim.AdamW(diffusion.parameters(), lr=args.lr, betas=((_0D.9, 0.99))
-
-    else:
-        optimizer = torch.optim.Adam(diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99))
+    # if args.opimizer == "adamW":
+    #     optimizer  = torch.optim.AdamW()(diffusion.parameters(), lr=args.lr, betas= (_0D.9,0.99))
+    #
+    # else:
+    #     optimizer = torch.optim.Adam(diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99))
 
 
     if HAS_WANDB and os.environ.get("WANDB_WATCH_GRAD", "0") == "1":

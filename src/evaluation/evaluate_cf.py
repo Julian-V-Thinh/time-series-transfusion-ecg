@@ -1,7 +1,7 @@
-"""Đánh giá vị trí critical point so với annotation (Table 3/4 của bài báo)."""
 import numpy as np
 
 
+"""Đánh giá vị trí critical point so với annotation (Table 3/4 của bài báo)."""
 def match_cps(detected, annotated, tol: int):
     """Ghép tham lam hai dãy đã sắp xếp: một annotation khớp tối đa một cp trong ±tol mẫu.
     Trả về TP; theo Table 3: FP = số cp phát hiện - TP."""
