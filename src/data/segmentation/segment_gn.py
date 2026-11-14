@@ -14,12 +14,8 @@ root_dir = curr_dir.parents[3]          # <root>/src/data/preprocessing/<file>
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
-from configs.gn_cfgs.data import (
-    BaseWindowingConfig,
-    FixedWindowingConfig,
-    ProcessingPipeline,
-)
-from src.data.preprocessing.preprocess_gn import preprocess_record
+from src.data.ecg_preprocessing import preprocess_record
+
 from src.utils.utils import (
     load_raw_record,
     shuffle_with_trace,
@@ -82,6 +78,23 @@ class HardFixedWindowing(BaseWindower):
             wins.append(signals[start:end])
             spans.append((start, end))
         return np.asarray(wins, dtype=np.float32), spans
+
+class FixedRpeakWindowing(BaseWindower):
+    def __init__(self, left: int, right: int):
+        self.left = left
+        self.right = right
+
+    def apply(self, signals: np.ndarray) -> Tuple[np.ndarray, List[Tuple[int,int]]]:
+
+        wins, spans = [], []
+
+        return np.asarray(wins, dtype=np.float32), spans
+
+    def _detect_r_peak(self, ):
+        # Pan_Tompkins 
+
+
+
 
 # class AdaptiveRpeakWindowing(BaseWindower):
 #     def __init__(self,):

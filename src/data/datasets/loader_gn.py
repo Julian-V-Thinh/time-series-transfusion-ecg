@@ -21,14 +21,6 @@ if str(root_dir) not in sys.path:
 
 #%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-# class ECGDatasetWithMeta(ECGDataset):
-#     """ECGDataset nhưng __getitem__ trả về (x, meta) thay vì chỉ x."""
-#
-#     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, Dict[str, Any]]:
-#         x = super().__getitem__(idx)
-#         meta = self.get_trace(idx) if self.trace else {}
-#         return x, meta
-
 # Static Batching
 
 class ECGDataset(Dataset):

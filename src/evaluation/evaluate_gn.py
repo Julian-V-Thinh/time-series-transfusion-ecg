@@ -4,7 +4,7 @@ import importlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, 
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 from typing import cast
 
 import matplotlib.pyplot as plt
@@ -548,17 +548,354 @@ def plot_fft_spectrum(
 # Fidelity: distances
 # ============================================================================
 
+def _covariance_with_regularisation(
+    features: np.ndarray, eps: float = 1e-6
+) -> np.ndarray:
+    """Covariance matrix with diagonal regularisation for singular features."""
+    n_samples, n_features = features.shape
+    if n_samples < 2:
+        return np.eye(n_features, dtype=np.float64) * eps
+    covariance = np.atleast_2d(np.cov(features, rowvar=False))
+    return covariance + np.eye(n_features, dtype=np.float64) * eps
+
+
+def _frechet_distance_from_features(
+    real_features: np.ndarray,
+    fake_features: np.ndarray,
+    eps: float = 1e-6,
+) -> float:
+    """Squared Fréchet distance between two Gaussian feature distributions.
+
+    ``FD = ||mu_r - mu_f||^2 + Tr(Sigma_r + Sigma_f - 2 (Sigma_r Sigma_f)^(1/2))``.
+
+    References
+    ----------
+    Dowson, D. C., & Landau, B. V. (1982). The Fréchet distance between
+        multivariate normal distributions. Journal of Multivariate Analysis,
+        12(3), 450-455. https://doi.org/10.1016/0047-259X(82)90077-X
+
+    Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+        (2017). GANs trained by a two time-scale update rule converge to a
+        local Nash equilibrium. Advances in Neural Information Processing
+        Systems 30 (NeurIPS 2017), 6626-6637.
+        https://papers.nips.cc/paper/7240
+    """
+    X_r = np.asarray(real_features, dtype=np.float64)
+    X_f = np.asarray(fake_features, dtype=np.float64)
+
+    if X_r.ndim == 1:
+        X_r = X_r[:, np.newaxis]
+    if X_f.ndim == 1:
+        X_f = X_f[:, np.newaxis]
+    if X_r.ndim != 2 or X_f.ndim != 2:
+        raise ValueError("Features phải có shape (N, D) sau khi flatten.")
+    if X_r.shape[1] != X_f.shape[1]:
+        raise ValueError(
+            "real_features và fake_features phải có cùng số chiều, "
+            f"nhận {X_r.shape[1]} và {X_f.shape[1]}."
+        )
+    if len(X_r) == 0 or len(X_f) == 0:
+        return float("nan")
+
+    n_features = X_r.shape[1]
+    mu_r = X_r.mean(axis=0)
+    mu_f = X_f.mean(axis=0)
+    diff = mu_r - mu_f
+
+    if n_features == 1:
+        var_r = float(np.var(X_r[:, 0], ddof=1) if len(X_r) > 1 else eps) + eps
+        var_f = float(np.var(X_f[:, 0], ddof=1) if len(X_f) > 1 else eps) + eps
+        value = diff[0] ** 2 + var_r + var_f - 2.0 * np.sqrt(var_r * var_f)
+        return float(max(0.0, value))
+
+    sigma_r = _covariance_with_regularisation(X_r, eps)
+    sigma_f = _covariance_with_regularisation(X_f, eps)
+
+    cov_mean, _ = sqrtm(sigma_r @ sigma_f, disp=False)
+    if np.iscomplexobj(cov_mean):
+        cov_mean = cov_mean.real
+
+    value = float(diff @ diff + np.trace(sigma_r + sigma_f - 2.0 * cov_mean))
+    return float(max(0.0, value))
+
+
+def _encode_context_features(
+    encoder: Any, data: np.ndarray, batch_size: int = 64
+) -> np.ndarray:
+    """Encode time series with a TS2Vec-like or generic sequence encoder."""
+    data = _as_3d(data, "data")
+    if encoder is None:
+        raise ValueError("Cần cung cấp encoder để sinh context embedding.")
+
+    if hasattr(encoder, "encode"):
+        try:
+            encoded = encoder.encode(data, encoding_window="full_series")
+        except TypeError:
+            encoded = encoder.encode(data)
+        return np.asarray(encoded, dtype=np.float64)
+
+    if hasattr(encoder, "transform") and not hasattr(encoder, "forward"):
+        return np.asarray(
+            encoder.transform(data.reshape(len(data), -1)), dtype=np.float64
+        )
+
+    import torch
+
+    if isinstance(encoder, torch.nn.Module):
+        parameters = list(encoder.parameters())
+        device = parameters[0].device if parameters else torch.device("cpu")
+        encoder.eval()
+        outputs: List[np.ndarray] = []
+        with torch.no_grad():
+            for start in range(0, len(data), batch_size):
+                batch = torch.from_numpy(
+                    np.ascontiguousarray(data[start : start + batch_size])
+                ).float().to(device)
+                output = encoder(batch)
+                if isinstance(output, (tuple, list)):
+                    output = output[0]
+                output = output.detach().cpu().numpy()
+                if output.ndim == 3:
+                    output = output.mean(axis=1)
+                elif output.ndim > 3:
+                    output = output.reshape(output.shape[0], -1)
+                outputs.append(output)
+        if not outputs:
+            return np.empty((0, 0), dtype=np.float64)
+        return np.concatenate(outputs, axis=0).astype(np.float64)
+
+    if callable(encoder):
+        return np.asarray(encoder(data), dtype=np.float64)
+
+    raise TypeError(f"Không hỗ trợ encoder kiểu {type(encoder)!r}.")
+
+
 def compute_rmse(real: np.ndarray, fake: np.ndarray) -> float:
     """RMSE giữa hai tập dữ liệu đã flatten."""
     X_r = real.reshape(len(real), -1)
     X_f = fake.reshape(len(fake), -1)
     return float(np.sqrt(np.mean((X_r - X_f) ** 2)))
 
-#TODO:  Ks-test
-def compute_ks_test_score(real, fake, features):
+
+def compute_frechet_distance(
+    real: np.ndarray, fake: np.ndarray, eps: float = 1e-6
+) -> float:
+    """Fréchet Inception Distance (FID) trên không gian feature flatten.
+
+    Đây là phiên bản FID không qua neural feature extractor: mỗi chuỗi được
+    flatten thành một vector và hai phân phối Gaussian được so sánh bằng
+    khoảng cách Fréchet bình phương.
+
+    References
+    ----------
+    Dowson, D. C., & Landau, B. V. (1982). The Fréchet distance between
+        multivariate normal distributions. Journal of Multivariate Analysis,
+        12(3), 450-455. https://doi.org/10.1016/0047-259X(82)90077-X
+
+    Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+        (2017). GANs trained by a two time-scale update rule converge to a
+        local Nash equilibrium. NeurIPS 2017, 6626-6637.
     """
-    Following: https://github.com/schneiderkamplab/syntheval/blob/main/src/syntheval/metrics/utility/metric_kolmogorov_smirnov.py
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+    return _frechet_distance_from_features(
+        real.reshape(len(real), -1),
+        fake.reshape(len(fake), -1),
+        eps=eps,
+    )
+
+
+def compute_ks_test_score(
+    real: Any,
+    fake: Any,
+    features: Optional[Sequence[Union[int, str]]] = None,
+    *,
+    categorical_features: Optional[Sequence[Union[int, str]]] = None,
+    n_permutations: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Two-sample Kolmogorov-Smirnov (KS) statistic between real and synthetic.
+
+    For continuous features the statistic is computed with
+    :func:`scipy.stats.ks_2samp`. For categorical/discrete features the
+    Syntheval convention is followed: the total-variation distance is used as
+    the test statistic and its null distribution is obtained by a permutation
+    test. The returned scalar is the average statistic over all selected
+    features; use ``return_details=True`` for per-feature statistics and
+    p-values.
+
+    Parameters
+    ----------
+    real, fake:
+        Either pandas ``DataFrame`` objects or arrays with shape
+        ``(N, T, C)``. ``features`` selects DataFrame columns or channel
+        indices for array inputs (all features when ``None``).
+    categorical_features:
+        Columns (DataFrame) or channel indices (array) treated as discrete.
+    n_permutations:
+        Number of permutations for discrete features.
+    alpha:
+        Significance level used to count significant tests.
+    return_details:
+        Return a dictionary with average statistic, standard error, average
+        p-value and per-feature results instead of a single float.
+
+    References
+    ----------
+    Kolmogorov, A. N. (1933). Sulla determinazione empirica di una legge di
+        distribuzione. Giornale dell'Istituto Italiano degli Attuari, 4, 83-91.
+
+    Smirnov, N. V. (1948). Table for estimating the goodness of fit of
+        empirical distributions. The Annals of Mathematical Statistics,
+        19(2), 279-281. https://doi.org/10.1214/aoms/1177730256
+
+    Lautrup, A. D., Hyrup, T., Zimek, A., & Schneider-Kamp, P. (2024).
+        Syntheval: a framework for detailed utility and privacy evaluation of
+        tabular synthetic data. Data Mining and Knowledge Discovery, 39(1).
+        https://doi.org/10.1007/s10618-024-01081-4
+
+    Implementation follows Syntheval's
+    ``metric_kolmogorov_smirnov.py`` (MIT license):
+        https://github.com/schneiderkamplab/syntheval
     """
+    from collections import Counter
+
+    import pandas as pd
+    from scipy.stats import ks_2samp, permutation_test
+
+    def _total_variation_distance(x: Sequence[Any], y: Sequence[Any]) -> float:
+        counts_x, counts_y = Counter(x), Counter(y)
+        keys = counts_x.keys() | counts_y.keys()
+        return float(
+            0.5
+            * sum(
+                abs(counts_x[key] / len(x) - counts_y[key] / len(y))
+                for key in keys
+            )
+        )
+
+    def _discrete_ks(
+        x: Sequence[Any], y: Sequence[Any], rng: np.random.Generator
+    ) -> Tuple[float, float]:
+        result = permutation_test(
+            (x, y),
+            _total_variation_distance,
+            n_resamples=n_permutations,
+            vectorized=False,
+            permutation_type="independent",
+            alternative="greater",
+            rng=rng,
+        )
+        return float(result.statistic), float(result.pvalue)
+
+    rng = np.random.default_rng(seed)
+    categorical = set(categorical_features or [])
+    per_feature: Dict[str, Dict[str, Any]] = {}
+    statistics: List[float] = []
+    pvalues: List[float] = []
+    continuous_statistics: List[float] = []
+    discrete_statistics: List[float] = []
+
+    if isinstance(real, pd.DataFrame) and isinstance(fake, pd.DataFrame):
+        columns = (
+            list(features)
+            if features is not None
+            else [column for column in real.columns if column in fake.columns]
+        )
+        for column in columns:
+            if column not in real.columns or column not in fake.columns:
+                raise KeyError(f"Không tìm thấy cột {column!r} trong cả hai DataFrame.")
+            x = real[column].to_numpy()
+            y = fake[column].to_numpy()
+            is_categorical = column in categorical or not (
+                pd.api.types.is_numeric_dtype(real[column])
+                and pd.api.types.is_numeric_dtype(fake[column])
+            )
+            if is_categorical:
+                statistic, pvalue = _discrete_ks(x, y, rng)
+                discrete_statistics.append(statistic)
+                kind = "discrete"
+            else:
+                result = ks_2samp(x, y)
+                statistic, pvalue = float(result.statistic), float(result.pvalue)
+                continuous_statistics.append(statistic)
+                kind = "continuous"
+            statistics.append(statistic)
+            pvalues.append(pvalue)
+            per_feature[str(column)] = {
+                "statistic": float(statistic),
+                "pvalue": float(pvalue),
+                "type": kind,
+                "significant": bool(pvalue < alpha),
+            }
+    else:
+        real_arr = _as_3d(np.asarray(real), "real")
+        fake_arr = _as_3d(np.asarray(fake), "fake")
+        if real_arr.shape[1:] != fake_arr.shape[1:]:
+            raise ValueError(
+                "real và fake phải có cùng shape (T, C), nhận "
+                f"{real_arr.shape[1:]} và {fake_arr.shape[1:]}."
+            )
+        n_channels = real_arr.shape[2]
+        channel_indices = (
+            [int(index) for index in features]
+            if features is not None
+            else list(range(n_channels))
+        )
+        for channel in channel_indices:
+            if not 0 <= channel < n_channels:
+                raise IndexError(f"Channel index {channel} nằm ngoài phạm vi.")
+            x = real_arr[:, :, channel].reshape(-1)
+            y = fake_arr[:, :, channel].reshape(-1)
+            if channel in categorical:
+                statistic, pvalue = _discrete_ks(x, y, rng)
+                discrete_statistics.append(statistic)
+                kind = "discrete"
+            else:
+                result = ks_2samp(x, y)
+                statistic, pvalue = float(result.statistic), float(result.pvalue)
+                continuous_statistics.append(statistic)
+                kind = "continuous"
+            statistics.append(statistic)
+            pvalues.append(pvalue)
+            per_feature[str(channel)] = {
+                "statistic": float(statistic),
+                "pvalue": float(pvalue),
+                "type": kind,
+                "significant": bool(pvalue < alpha),
+            }
+
+    def _mean_and_se(values: Sequence[float]) -> Tuple[float, float]:
+        if not values:
+            return float("nan"), float("nan")
+        mean_value = float(np.mean(values))
+        if len(values) < 2:
+            return mean_value, float("nan")
+        se_value = float(np.std(values, ddof=1) / np.sqrt(len(values)))
+        return mean_value, se_value
+
+    average_statistic, statistic_error = _mean_and_se(statistics)
+    details = {
+        "avg_stat": average_statistic,
+        "stat_err": statistic_error,
+        "avg_ks": _mean_and_se(continuous_statistics)[0],
+        "ks_err": _mean_and_se(continuous_statistics)[1],
+        "avg_tvd": _mean_and_se(discrete_statistics)[0],
+        "tvd_err": _mean_and_se(discrete_statistics)[1],
+        "avg_pval": _mean_and_se(pvalues)[0],
+        "pval_err": _mean_and_se(pvalues)[1],
+        "num_significant": int(sum(value < alpha for value in pvalues)),
+        "fraction_significant": (
+            float(sum(value < alpha for value in pvalues) / len(pvalues))
+            if pvalues
+            else float("nan")
+        ),
+        "per_feature": per_feature,
+    }
+    return details if return_details else float(average_statistic)
+
 
 def compute_mmd(
     real: np.ndarray,
@@ -568,6 +905,12 @@ def compute_mmd(
 
     Dùng RBF (exp-quadratic) kernel mặc định của TSGM. Giá trị càng nhỏ thì
     hai phân phối càng giống nhau.
+
+    References
+    ----------
+    Gretton, A., Borgwardt, K. M., Rasch, M. J., Schölkopf, B., & Smola, A.
+        (2012). A kernel two-sample test. Journal of Machine Learning
+        Research, 13, 723-773.
     """
     if not AVAILABLE_TSGM:
         raise ImportError("Cần cài đặt tsgm để tính MMD.")
@@ -578,54 +921,169 @@ def compute_mmd(
 
 
 def compute_context_fid(
-    real,
-    fake,
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    encoder: Any = None,
+    output_dims: int = 320,
+    hidden_dims: int = 64,
+    depth: int = 10,
+    n_epochs: Optional[int] = None,
+    n_iters: Optional[int] = None,
+    batch_size: int = 16,
+    lr: float = 1e-3,
+    temporal_unit: int = 0,
+    device: Optional[str] = None,
     eps: float = 1e-6,
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Context-FID: Fréchet distance between learned context embeddings.
 
-)-> float:
+    Following Diffusion-TS, a TS2Vec encoder is fitted on the real series and
+    then used to embed both real and synthetic series. The Context-FID is the
+    squared Fréchet distance between the two embedding distributions.
+
+    If a pretrained ``encoder`` is supplied, it is used directly instead of
+    fitting TS2Vec. Supported encoders are objects exposing ``encode`` (TS2Vec
+    convention), ``transform`` (scikit-learn convention), ``torch.nn.Module``
+    instances or plain callables. This is useful for evaluating with an
+    ECG-specific encoder trained on the downstream task.
+
+    Parameters
+    ----------
+    encoder:
+        Optional pretrained context encoder. When ``None``, TS2Vec is fitted
+        on ``real``.
+    output_dims, hidden_dims, depth, n_epochs, n_iters, batch_size, lr,
+    temporal_unit, device:
+        TS2Vec hyper-parameters (ignored when ``encoder`` is provided).
+    return_details:
+        Return embedding metadata alongside the score.
+
+    References
+    ----------
+    Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable Diffusion for
+        General Time Series Generation. ICLR 2024.
+        https://openreview.net/forum?id=4h1apFjO99
+
+    Yue, Z., Wang, Y., Duan, J., Yang, T., Huang, C., Tong, Y., & Xu, B.
+        (2022). TS2Vec: Towards Universal Representation of Time Series.
+        Proceedings of the AAAI Conference on Artificial Intelligence, 36(8),
+        8980-8987. https://doi.org/10.1609/aaai.v36i8.20881
+
+    Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+        (2017). GANs trained by a two time-scale update rule converge to a
+        local Nash equilibrium. NeurIPS 2017, 6626-6637.
+
+    Implementation follows the MIT-licensed Diffusion-TS implementation:
+        https://github.com/Y-debug-sys/Diffusion-TS
     """
-    Following: https://github.com/Y-debug-sys/Diffusion-TS/tree/main    
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
 
-    """        
+    np.random.seed(seed)
+    import torch
 
-        # def compute_frechet_inception_distance(
-        #     real: np.ndarray, fake: np.ndarray, eps: float = 1e-6
-        # ) -> float:
-        #     """Fréchet distance trên không gian flatten với regularization."""
-        #     X_r = real.reshape(len(real), -1)
-        #     X_f = fake.reshape(len(fake), -1)
-        #
-        #     mu_r, mu_f = np.mean(X_r, axis=0), np.mean(X_f, axis=0)
-        #     sigma_r = np.cov(X_r, rowvar=False) + np.eye(X_r.shape[1]) * eps
-        #     sigma_f = np.cov(X_f, rowvar=False) + np.eye(X_f.shape[1]) * eps
-        #
-        #     diff = mu_r - mu_f
-        #     cov_mean, _ = sqrtm(sigma_r @ sigma_f, disp=False)
-        #     if np.iscomplexobj(cov_mean):
-        #         cov_mean = cov_mean.real
-        #
-        #     ftd = float(diff @ diff + np.trace(sigma_r + sigma_f - 2.0 * cov_mean))
-        #     return max(0.0, ftd)
-       
-        ftd
-        return float(max(0.0, ftd))
+    torch.manual_seed(seed)
+
+    if encoder is None:
+        from src.models.ts2vec import TS2Vec
+
+        encoder = TS2Vec(
+            input_dims=int(real.shape[-1]),
+            output_dims=int(output_dims),
+            hidden_dims=int(hidden_dims),
+            depth=int(depth),
+            device=device,
+            lr=float(lr),
+            batch_size=int(batch_size),
+            temporal_unit=int(temporal_unit),
+        )
+        encoder.fit(real, n_epochs=n_epochs, n_iters=n_iters, verbose=False)
+
+    real_embeddings = _encode_context_features(encoder, real, batch_size=batch_size)
+    fake_embeddings = _encode_context_features(encoder, fake, batch_size=batch_size)
+    score = _frechet_distance_from_features(
+        real_embeddings, fake_embeddings, eps=eps
+    )
+
+    if return_details:
+        return {
+            "context_fid": float(score),
+            "embedding_dim": int(real_embeddings.shape[1]),
+            "n_real": int(len(real_embeddings)),
+            "n_synthetic": int(len(fake_embeddings)),
+        }
+    return float(score)
 
 
+def compute_frechet_timeseries_distiance(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    encoder: Any = None,
+    batch_size: int = 64,
+    eps: float = 1e-6,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Fréchet Time-series Distance (FTD) in an encoder feature space.
 
-def compute_frechet_timeseries_distiance():
+    FTD follows the Fréchet Inception Distance recipe for time series: a
+    pretrained (typically ECG-specific) encoder maps each series to a feature
+    vector and the squared Fréchet distance is computed between the real and
+    synthetic feature distributions. When no encoder is supplied, the raw
+    flattened series are used, which reduces FTD to the standard FID on
+    flattened windows.
+
+    References
+    ----------
+    Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+        (2017). GANs trained by a two time-scale update rule converge to a
+        local Nash equilibrium. NeurIPS 2017, 6626-6637.
+
+    Dowson, D. C., & Landau, B. V. (1982). The Fréchet distance between
+        multivariate normal distributions. Journal of Multivariate Analysis,
+        12(3), 450-455. https://doi.org/10.1016/0047-259X(82)90077-X
+
+    Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable Diffusion for
+        General Time Series Generation. ICLR 2024.
     """
-    Using the encoder pre-training with the ECG signals
-    """
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+
+    if encoder is not None:
+        real_features = _encode_context_features(
+            encoder, real, batch_size=batch_size
+        )
+        fake_features = _encode_context_features(
+            encoder, fake, batch_size=batch_size
+        )
+        feature_source = "encoder"
+    else:
+        real_features = real.reshape(len(real), -1)
+        fake_features = fake.reshape(len(fake), -1)
+        feature_source = "flatten"
+
+    score = _frechet_distance_from_features(real_features, fake_features, eps=eps)
+    if return_details:
+        return {
+            "ftd": float(score),
+            "feature_source": feature_source,
+            "feature_dim": int(real_features.shape[1]),
+        }
+    return float(score)
+
+
+compute_ftd = compute_frechet_timeseries_distiance
 
 
 # FFT Reconstruction Error — spectral amplitude difference
 def compute_fft_mae(real: np.ndarray, fake: np.ndarray) -> float:
     """MAE giữa hai phổ biên độ FFT trung bình."""
-
-    # rfft dung cho pho khong am - real-valued signals
     half = real.shape[1] // 2
 
-    fft_r = Cast(np.ndarray, rfft(real, axis=1))
+    fft_r = cast(np.ndarray, rfft(real, axis=1))
     fft_f = cast(np.ndarray, rfft(fake, axis=1))
 
     amp_r = np.mean(np.abs(fft_r)[:, :half, :], axis=0)
@@ -633,11 +1091,161 @@ def compute_fft_mae(real: np.ndarray, fake: np.ndarray) -> float:
     return float(np.mean(np.abs(amp_r - amp_f)))
 
 
+def compute_alpha_precision(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    n_steps: int = 30,
+    n_neighbors: int = 2,
+    emb_center: Optional[np.ndarray] = None,
+    alphas: Optional[np.ndarray] = None,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Alpha-precision (and beta-recall) for sample-level fidelity auditing.
 
-def compute_alpha_precision():
+    Alpha-precision measures the fraction of synthetic samples lying inside the
+    alpha-quantile balls of the real distribution, integrated over the
+    quantile grid. Beta-recall is the analogous coverage of the real data by
+    synthetic samples. The returned scalar is the integrated alpha-precision
+    ``Delta_precision_alpha`` (higher is better; it equals 1 when the curve
+    coincides with the diagonal and can become negative when synthetic samples
+    fall outside the real quantile balls).
+
+    The implementation follows the sample-level metric of Alaa et al. (2022).
+    The attached PRDC repository defines the related manifold-based
+    precision/recall/density/coverage family, which is cited below for the
+    shared k-nearest-neighbour construction.
+
+    Parameters
+    ----------
+    n_steps:
+        Number of quantile thresholds (at least 2).
+    n_neighbors:
+        Neighbourhood size used for the real-to-real distance (2 keeps the
+        nearest non-self neighbour).
+    emb_center:
+        Optional centre of the one-class embedding. When omitted, the mean
+        real embedding is used.
+    alphas:
+        Optional custom quantile grid in ``[0, 1]``.
+    return_details:
+        Return alpha/beta curves, authenticity and the integrated scores.
+
+    References
+    ----------
+    Alaa, A., van Breugel, B., Saveliev, E. S., & van der Schaar, M. (2022).
+        How Faithful is your Synthetic Data? Sample-level Metrics for
+        Evaluating and Auditing Generative Models. Proceedings of the 39th
+        International Conference on Machine Learning (ICML 2022),
+        PMLR 162, 290-306. https://proceedings.mlr.press/v162/alaa22a.html
+
+    Naeem, M. F., Oh, S. J., Uh, Y., Choi, Y., & Yoo, J. (2020). Reliable
+        Fidelity and Diversity Metrics for Generative Models. Proceedings of
+        the 37th International Conference on Machine Learning (ICML 2020),
+        PMLR 119, 7176-7185. https://proceedings.mlr.press/v119/naeem20a.html
+
+    Implementation adapted from the authors' reference code (MIT/BSD):
+        https://github.com/vanderschaarlab/evaluating-generative-models
+    The PRDC metric family is available at:
+        https://github.com/clovaai/generative-evaluation-prdc
     """
-    Following: https://github.com/clovaai/generative-evaluation-prdc/tree/master
-    """
+    from sklearn.neighbors import NearestNeighbors
+
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+    X = real.reshape(len(real), -1).astype(np.float64)
+    Y = fake.reshape(len(fake), -1).astype(np.float64)
+    if len(X) < 2:
+        raise ValueError("Alpha-precision cần ít nhất 2 mẫu real.")
+    if len(Y) < 1:
+        raise ValueError("Alpha-precision cần ít nhất 1 mẫu synthetic.")
+    if X.shape[1] != Y.shape[1]:
+        raise ValueError(
+            "real và fake phải có cùng số chiều flatten, "
+            f"nhận {X.shape[1]} và {Y.shape[1]}."
+        )
+
+    if alphas is None:
+        if n_steps < 2:
+            raise ValueError("n_steps phải >= 2 để tính tích phân alpha.")
+        alphas = np.linspace(0.0, 1.0, int(n_steps))
+    alphas = np.asarray(alphas, dtype=np.float64)
+    if alphas.ndim != 1 or len(alphas) < 2:
+        raise ValueError("alphas phải là vector 1-D có ít nhất 2 phần tử.")
+    if alphas[0] < 0.0 or alphas[-1] > 1.0:
+        raise ValueError("alphas phải nằm trong [0, 1].")
+
+    center = (
+        np.asarray(emb_center, dtype=np.float64).reshape(-1)
+        if emb_center is not None
+        else X.mean(axis=0)
+    )
+    synth_center = Y.mean(axis=0)
+
+    real_to_center = np.sqrt(np.sum((X - center) ** 2, axis=1))
+    synth_to_center = np.sqrt(np.sum((Y - center) ** 2, axis=1))
+    radii = np.quantile(real_to_center, alphas)
+
+    k_real = min(max(int(n_neighbors), 2), len(X))
+    real_neighbors = NearestNeighbors(
+        n_neighbors=k_real, n_jobs=-1, p=2
+    ).fit(X)
+    real_to_real, _ = real_neighbors.kneighbors(X)
+    real_to_real = real_to_real[:, 1]
+
+    synth_neighbors = NearestNeighbors(
+        n_neighbors=1, n_jobs=-1, p=2
+    ).fit(Y)
+    real_to_synth, real_to_synth_args = synth_neighbors.kneighbors(X)
+    real_to_synth = real_to_synth[:, 0]
+    real_to_synth_args = real_to_synth_args[:, 0]
+
+    real_synth_closest = Y[real_to_synth_args]
+    real_synth_closest_distance = np.sqrt(
+        np.sum((real_synth_closest - synth_center) ** 2, axis=1)
+    )
+    closest_synth_radii = np.quantile(real_synth_closest_distance, alphas)
+
+    alpha_precision_curve = np.empty(len(alphas), dtype=np.float64)
+    beta_recall_curve = np.empty(len(alphas), dtype=np.float64)
+    for index in range(len(alphas)):
+        alpha_precision_curve[index] = float(
+            np.mean(synth_to_center <= radii[index])
+        )
+        beta_recall_curve[index] = float(
+            np.mean(
+                (real_to_synth <= real_to_real)
+                & (real_synth_closest_distance <= closest_synth_radii[index])
+            )
+        )
+
+    delta_alpha = float(alphas[1] - alphas[0])
+    delta_precision_alpha = float(
+        1.0
+        - 2.0
+        * np.sum(np.abs(alphas - alpha_precision_curve))
+        * delta_alpha
+    )
+    delta_coverage_beta = float(
+        1.0
+        - 2.0
+        * np.sum(np.abs(alphas - beta_recall_curve))
+        * delta_alpha
+    )
+    authenticity = float(
+        np.mean(real_to_real[real_to_synth_args] < real_to_synth)
+    )
+
+    if return_details:
+        return {
+            "alpha_precision": delta_precision_alpha,
+            "beta_recall": delta_coverage_beta,
+            "authenticity": authenticity,
+            "alphas": alphas.tolist(),
+            "alpha_precision_curve": alpha_precision_curve.tolist(),
+            "beta_recall_curve": beta_recall_curve.tolist(),
+        }
+    return delta_precision_alpha
 
 
 def compute_autocorr_mae(
@@ -673,198 +1281,705 @@ def compute_correlation_mae(real: np.ndarray, fake: np.ndarray) -> float:
     return float(np.mean(np.abs(corr_r - corr_f)))
 
 
-def compute_gradient_correlation():
-    """
-    Following: https://github.com/yuta-hi/pytorch_similarity
-    """
+def compute_gradient_correlation(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    gauss_sigma: Optional[float] = None,
+    gauss_truncate: float = 4.0,
+    eps: float = 1e-8,
+    return_map: bool = False,
+) -> Union[float, Tuple[float, np.ndarray]]:
+    """Gradient correlation (GC) between paired real and synthetic series.
 
-# # NOTE: Gaussian kernel
-# def _gauss_1d(x, mu, sigma):
-#     return 1./(sigma * np.sqrt(2 * np.pi)) * np.exp( - (x - mu)**2 / (2 * sigma**2) )
-#
-# def gauss_kernel_1d(sigma, truncate=4.0):
-#     sd = float(sigma)
-#     lw = int(truncate * sd + 0.5)
-#     x = np.arange(-lw, lw+1)
-#     kernel_1d = _gauss_1d(x, 0., sigma)
-#     return kernel_1d / kernel_1d.sum()
-#
-# # NOTE: Average kernel
-# def _average_kernel_nd(ndim, kernel_size):
-#
-#     if isinstance(kernel_size, int):
-#         kernel_size = [kernel_size] * ndim
-#
-#     kernel_nd = np.ones(kernel_size)
-#     kernel_nd /= np.sum(kernel_nd)
-#
-#     return kernel_nd
-#
-# def average_kernel_1d(kernel_size):
-#     return _average_kernel_nd(1, kernel_size)
-#
-# # NOTE: Gradient kernel
-# def gradient_kernel_1d(method='default'):
-#
-#     if method == 'default':
-#         kernel_1d = np.array([-1,0,+1])
-#     else:
-#         raise ValueError('unsupported method (got {})'.format(method))
-#
-#     return kernel_1d
-#
-# func_conv_nd_table = {
-#     1: F.conv1d,
-#     2: F.conv2d,
-#     3: F.conv3d
-# }
-# def spatial_filter_nd(x, kernel, mode='replicate'):
-#     """ N-dimensional spatial filter with padding.
-#
-#     Args:
-#         x (~torch.Tensor): Input tensor.
-#         kernel (~torch.Tensor): Weight tensor (e.g., Gaussain kernel).
-#         mode (str, optional): Padding mode. Defaults to 'replicate'.
-#
-#     Returns:
-#         ~torch.Tensor: Output tensor
-#     """
-#
-#     n_dim = x.dim() - 2
-#     conv = _func_conv_nd_table[n_dim]
-#
-#     pad = [None,None]*n_dim
-#     pad[0::2] = kernel.shape[2:]
-#     pad[1::2] = kernel.shape[2:]
-#     pad = [k//2 for k in pad]
-#
-#     return conv(F.pad(x, pad=pad, mode=mode), kernel)
-#
-# def normalized_cross_correlation(x, y, return_map, reduction='mean', eps=1e-8):
-#     """ N-dimensional normalized cross correlation (NCC)
-#
-#     Args:
-#         x (~torch.Tensor): Input tensor.
-#         y (~torch.Tensor): Input tensor.
-#         return_map (bool): If True, also return the correlation map.
-#         reduction (str, optional): Specifies the reduction to apply to the output:
-#             ``'mean'`` | ``'sum'``. Defaults to ``'sum'``.
-#         eps (float, optional): Epsilon value for numerical stability. Defaults to 1e-8.
-#
-#     Returns:
-#         ~torch.Tensor: Output scalar
-#         ~torch.Tensor: Output tensor
-#     """
-#
-#     shape = x.shape
-#     b = shape[0]
-#
-#     # reshape
-#     x = x.view(b, -1)
-#     y = y.view(b, -1)
-#
-#     # mean
-#     x_mean = torch.mean(x, dim=1, keepdim=True)
-#     y_mean = torch.mean(y, dim=1, keepdim=True)
-#
-#     # deviation
-#     x = x - x_mean
-#     y = y - y_mean
-#
-#     dev_xy = torch.mul(x,y)
-#     dev_xx = torch.mul(x,x)
-#     dev_yy = torch.mul(y,y)
-#
-#     dev_xx_sum = torch.sum(dev_xx, dim=1, keepdim=True)
-#     dev_yy_sum = torch.sum(dev_yy, dim=1, keepdim=True)
-#
-#     ncc = torch.div(dev_xy + eps / dev_xy.shape[1],
-#                     torch.sqrt( torch.mul(dev_xx_sum, dev_yy_sum)) + eps)
-#     ncc_map = ncc.view(b, *shape[1:])
-#
-#     # reduce
-#     if reduction == 'mean':
-#         ncc = torch.mean(torch.sum(ncc, dim=1))
-#     elif reduction == 'sum':
-#         ncc = torch.sum(ncc)
-#     else:
-#         raise KeyError('unsupported reduction type: %s' % reduction)
-#
-#     if not return_map:
-#         return ncc
-#
-#     return ncc, ncc_map
-#
-#
-# def local_contrast_norm_nd(x, kernel, eps=1e-8):
-#     """ N-dimensional local contrast normalization (LCN).
-#
-#     Args:
-#         x (~torch.Tensor): Input tensor.
-#         kernel (~torch.Tensor): Weight tensor (e.g., Gaussain kernel).
-#         eps (float, optional): Epsilon value for numerical stability. Defaults to 1e-8.
-#
-#     Returns:
-#         ~torch.Tensor: Output tensor
-#     """
-#
-#     # reshape
-#     b, c = x.shape[:2]
-#     spatial_shape = x.shape[2:]
-#
-#     x = x.view(b*c, 1, *spatial_shape)
-#
-#     # local mean
-#     x_mean = spatial_filter_nd(x, kernel)
-#
-#     # subtractive normalization
-#     x_sub = x - x_mean
-#
-#     # local deviation
-#     x_dev = spatial_filter_nd(x_sub.pow(2), kernel)
-#     x_dev = x_dev.sqrt()
-#     x_dev_mean = x_dev.mean()
-#
-#     # divisive normalization
-#     x_dev = torch.max(x_dev_mean, x_dev)
-#     x_dev = torch.clamp(x_dev, eps)
-#
-#     ret = x_sub / x_dev
-#     ret = ret.view(b, c, *spatial_shape)
-#
-#     return ret
+    GC is the normalised cross-correlation of the image/series gradients:
 
-#TODO: dtw
+    ``GC(A, B) = mean_{i,c} sum_t NCC(|grad_t A_{i,c}|, |grad_t B_{i,c}|)``.
+
+    For 1-D series the gradient kernel is ``[-1, 0, +1]`` and an optional
+    Gaussian smoothing kernel follows the reference implementation. Real and
+    synthetic samples are paired by index, truncated to the common number of
+    samples, sequence length and channels.
+
+    References
+    ----------
+    Penney, G. P., Weese, J., Buzug, T. M., Hill, D. L. G., & Hawkes, D. J.
+        (1998). A comparison of similarity measures for use in 2-D CT-MR image
+        registration. IEEE Transactions on Medical Imaging, 17(4), 586-595.
+        https://doi.org/10.1109/42.730403
+
+    Hiasa, Y., Otake, Y., Takao, M., Matsuoka, T., Takashima, K., Carass, A.,
+        Prince, J. L., Sugano, N., & Sato, Y. (2018). Cross-modality image
+        synthesis from unpaired data using CycleGAN. In Simulation and
+        Synthesis in Medical Imaging (SASHIMI 2018), LNCS 11037, 31-41.
+        https://doi.org/10.1007/978-3-030-00536-8_4
+
+    Implementation adapted from the MIT-licensed repository:
+        https://github.com/yuta-hi/pytorch_similarity
+    """
+    from scipy.ndimage import convolve1d
+
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+
+    n_samples = min(len(real), len(fake))
+    seq_len = min(real.shape[1], fake.shape[1])
+    n_channels = min(real.shape[2], fake.shape[2])
+    if n_samples == 0 or seq_len == 0 or n_channels == 0:
+        value = float("nan")
+        return (value, np.empty((0, 0, 0))) if return_map else value
+
+    x = real[:n_samples, :seq_len, :n_channels].astype(np.float64)
+    y = fake[:n_samples, :seq_len, :n_channels].astype(np.float64)
+
+    if gauss_sigma is not None and gauss_sigma > 0:
+        sigma = float(gauss_sigma)
+        half_width = int(gauss_truncate * sigma + 0.5)
+        grid = np.arange(-half_width, half_width + 1, dtype=np.float64)
+        gaussian = np.exp(-(grid**2) / (2.0 * sigma**2))
+        gaussian /= gaussian.sum()
+        x = convolve1d(x, gaussian, axis=1, mode="nearest")
+        y = convolve1d(y, gaussian, axis=1, mode="nearest")
+
+    gradient_kernel = np.array([-1.0, 0.0, 1.0])
+    x = np.abs(convolve1d(x, gradient_kernel, axis=1, mode="nearest"))
+    y = np.abs(convolve1d(y, gradient_kernel, axis=1, mode="nearest"))
+
+    x_centered = x - x.mean(axis=1, keepdims=True)
+    y_centered = y - y.mean(axis=1, keepdims=True)
+
+    numerator = x_centered * y_centered + eps / float(seq_len)
+    denominator = (
+        np.sqrt(
+            np.sum(x_centered**2, axis=1, keepdims=True)
+            * np.sum(y_centered**2, axis=1, keepdims=True)
+        )
+        + eps
+    )
+    ncc_map = numerator / denominator
+    per_sample = ncc_map.sum(axis=2)
+    score = float(np.mean(per_sample))
+
+    if return_map:
+        return score, ncc_map
+    return score
+
+
 def compute_dtw(
     real: np.ndarray,
     fake: np.ndarray,
     dist_method: str = "euclidean",
-    step: str = "symnetric2",
-    keep_internals: bool = True,
-    window_type="sakoechiba",
-    #window_args={"window_size": window_size},
-):
-    """
-    Following: 
-    """
-    from dtw import dtw, rabbitBeat
+    step: str = "symmetric2",
+    keep_internals: bool = False,
+    window_type: Optional[str] = None,
+    window_args: Optional[Dict[str, Any]] = None,
+    *,
+    mode: str = "nearest",
+    normalize: bool = True,
+    max_samples: Optional[int] = 50,
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Dynamic Time Warping (DTW) distance between real and synthetic series.
 
-#TODO: Sig-1W
-def compute_sig_1w_dist():
-    """
-    
-    """
-#TODO: multivariate hellinger dist - gaussian copula
-def compute_multivariate_hellinger_dist():
-    """
+    DTW aligns two sequences that may be shifted or stretched in time. Three
+    dataset-level aggregation modes are supported:
 
-    """
+    * ``"nearest"`` (default): mean of the nearest-neighbour DTW distances in
+      both directions (real -> synthetic and synthetic -> real).
+    * ``"index"``: mean DTW over index-aligned pairs.
+    * ``"all_pairs"``: mean DTW over the full pairwise distance matrix.
 
-#TODO: average consine similarity
-def compute_consine_similarity_avg():
-    """
+    Distances are normalised by the step-pattern path length when available,
+    which avoids a length-dependent bias.
 
+    Parameters
+    ----------
+    step:
+        dtw-python step pattern name (default ``"symmetric2"``).
+    window_type, window_args:
+        Optional Sakoe-Chiba or other window constraints.
+    max_samples:
+        Cap on the number of series per set for tractability (``None`` keeps
+        all samples).
+
+    References
+    ----------
+    Sakoe, H., & Chiba, S. (1978). Dynamic programming algorithm optimization
+        for spoken word recognition. IEEE Transactions on Acoustics, Speech,
+        and Signal Processing, 26(1), 43-49.
+        https://doi.org/10.1109/TASSP.1978.1163055
+
+    Berndt, D. J., & Clifford, J. (1994). Using dynamic time warping to find
+        patterns in time series. In Proceedings of the AAAI-94 Workshop on
+        Knowledge Discovery in Databases (KDD-94), 359-370.
+
+    Giorgino, T. (2009). Computing and visualizing dynamic time warping
+        alignments in R: The dtw package. Journal of Statistical Software,
+        31(7), 1-24. https://doi.org/10.18637/jss.v031.i07
+
+    Implementation uses the ``dtw-python`` package:
+        https://github.com/DynamicTimeWarping/dtw-python
     """
+    from dtw import dtw
+
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+    if real.shape[2] != fake.shape[2]:
+        raise ValueError(
+            "real và fake phải có cùng số channels, "
+            f"nhận {real.shape[2]} và {fake.shape[2]}."
+        )
+
+    rng = np.random.default_rng(seed)
+    if max_samples is not None:
+        if len(real) > max_samples:
+            real = real[rng.permutation(len(real))[: int(max_samples)]]
+        if len(fake) > max_samples:
+            fake = fake[rng.permutation(len(fake))[: int(max_samples)]]
+    if len(real) == 0 or len(fake) == 0:
+        return float("nan")
+
+    kwargs: Dict[str, Any] = {
+        "dist_method": dist_method,
+        "step_pattern": step,
+        "window_type": window_type,
+        "window_args": dict(window_args or {}),
+        "keep_internals": bool(keep_internals),
+    }
+    if not keep_internals:
+        kwargs["distance_only"] = True
+
+    def _distance(a: np.ndarray, b: np.ndarray) -> float:
+        alignment = dtw(a, b, **kwargs)
+        if normalize and hasattr(alignment, "normalizedDistance"):
+            return float(alignment.normalizedDistance)
+        return float(alignment.distance)
+
+    mode = str(mode).lower()
+    if mode == "index":
+        n = min(len(real), len(fake))
+        distances = np.array(
+            [_distance(real[i], fake[i]) for i in range(n)], dtype=np.float64
+        )
+    elif mode == "all_pairs":
+        distances = np.array(
+            [[_distance(r, f) for f in fake] for r in real],
+            dtype=np.float64,
+        ).reshape(-1)
+    elif mode == "nearest":
+        distance_matrix = np.array(
+            [[_distance(r, f) for f in fake] for r in real],
+            dtype=np.float64,
+        )
+        forward = distance_matrix.min(axis=1)
+        backward = distance_matrix.min(axis=0)
+        distances = np.concatenate([forward, backward])
+    else:
+        raise ValueError(
+            "mode phải là 'nearest', 'index' hoặc 'all_pairs', "
+            f"nhận {mode!r}."
+        )
+
+    value = float(np.mean(distances)) if len(distances) else float("nan")
+    if return_details:
+        return {
+            "dtw": value,
+            "mode": mode,
+            "n_real": int(len(real)),
+            "n_synthetic": int(len(fake)),
+            "std": float(np.std(distances)) if len(distances) else float("nan"),
+            "normalized": bool(normalize),
+        }
+    return value
+
+
+def _path_signature(
+    path: np.ndarray, depth: int, normalise: bool = True
+) -> np.ndarray:
+    """Truncated signature of a piecewise-linear path via Chen's identity.
+
+    References
+    ----------
+    Chen, K.-T. (1958). Integration of paths—a faithful representation of
+        paths by non-commutative formal power series. Transactions of the
+        American Mathematical Society, 89(2), 395-407.
+        https://doi.org/10.1090/S0002-9947-1958-0106258-0
+
+    Lyons, T. J. (1998). Differential equations driven by rough signals.
+        Revista Matemática Iberoamericana, 14(2), 215-310.
+        https://doi.org/10.4171/RMI/240
+    """
+    import math
+
+    path = np.asarray(path, dtype=np.float64)
+    if path.ndim != 2:
+        raise ValueError("Path phải có shape (T, C).")
+    n_points, n_channels = path.shape
+    if n_points < 2 or depth < 1:
+        return np.empty(0, dtype=np.float64)
+
+    signature = [np.ones(1, dtype=np.float64)]
+    signature.extend(
+        np.zeros(n_channels**level, dtype=np.float64)
+        for level in range(1, depth + 1)
+    )
+
+    for index in range(1, n_points):
+        increment = path[index] - path[index - 1]
+        increment_powers = [np.ones(1, dtype=np.float64)]
+        for level in range(1, depth + 1):
+            increment_powers.append(
+                np.outer(increment_powers[-1], increment).reshape(-1) / level
+            )
+
+        updated: List[np.ndarray] = []
+        for level in range(depth + 1):
+            value = np.zeros(n_channels**level, dtype=np.float64)
+            for lower in range(level + 1):
+                value += np.outer(
+                    signature[lower], increment_powers[level - lower]
+                ).reshape(-1)
+            updated.append(value)
+        signature = updated
+
+    parts: List[np.ndarray] = []
+    for level in range(1, depth + 1):
+        level_values = signature[level]
+        if normalise:
+            level_values = level_values * math.factorial(level)
+        parts.append(level_values)
+    return np.concatenate(parts)
+
+
+def compute_sig_1w_dist(
+    real: np.ndarray,
+    fake: np.ndarray,
+    depth: int = 3,
+    *,
+    normalise: bool = True,
+    augment_time: bool = False,
+    scale: Optional[float] = None,
+    cumsum: bool = False,
+    max_samples: Optional[int] = None,
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Sig-W1: RMSE between expected path signatures of real and synthetic.
+
+    The expected truncated signature is a characteristic function of a path
+    distribution. Sig-W1 compares the expected signatures of the real and
+    synthetic sets with a root-mean-square error, giving a lower-is-better
+    distributional path metric.
+
+    Optional augmentations mirror the Sig-Wasserstein reference code:
+    appending a normalised time channel (``augment_time``), scaling the path
+    (``scale``) and/or taking the cumulative sum over time (``cumsum``).
+
+    References
+    ----------
+    Ni, H., Szpruch, L., Wiese, M., Liao, S., & Xiao, B. (2020).
+        Sig-Wasserstein GANs for Time Series Generation.
+        arXiv:2006.05421. https://arxiv.org/abs/2006.05421
+
+    Chen, K.-T. (1958). Integration of paths—a faithful representation of
+        paths by non-commutative formal power series. Transactions of the
+        American Mathematical Society, 89(2), 395-407.
+        https://doi.org/10.1090/S0002-9947-1958-0106258-0
+
+    Lyons, T. J. (1998). Differential equations driven by rough signals.
+        Revista Matemática Iberoamericana, 14(2), 215-310.
+        https://doi.org/10.4171/RMI/240
+
+    Implementation follows the project's previous ``sigw1_metrics.py`` which
+    used the ``signatory`` library; this version is a dependency-free
+    piecewise-linear implementation.
+    """
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+    if real.shape[1:] != fake.shape[1:]:
+        raise ValueError(
+            "real và fake phải có cùng shape (T, C), "
+            f"nhận {real.shape[1:]} và {fake.shape[1:]}."
+        )
+    if depth < 1:
+        raise ValueError("depth phải >= 1.")
+
+    rng = np.random.default_rng(seed)
+    if max_samples is not None:
+        if len(real) > max_samples:
+            real = real[rng.permutation(len(real))[: int(max_samples)]]
+        if len(fake) > max_samples:
+            fake = fake[rng.permutation(len(fake))[: int(max_samples)]]
+
+    def _augment(data: np.ndarray) -> np.ndarray:
+        values = np.asarray(data, dtype=np.float64)
+        if augment_time:
+            time = np.linspace(0.0, 1.0, values.shape[1])[None, :, None]
+            time = np.broadcast_to(time, values.shape[:-1] + (1,))
+            values = np.concatenate([time, values], axis=-1)
+        if scale is not None:
+            values = values * float(scale)
+        if cumsum:
+            values = np.cumsum(values, axis=1)
+        return values
+
+    real_aug = _augment(real)
+    fake_aug = _augment(fake)
+
+    real_signatures = np.stack(
+        [_path_signature(path, depth, normalise) for path in real_aug], axis=0
+    )
+    fake_signatures = np.stack(
+        [_path_signature(path, depth, normalise) for path in fake_aug], axis=0
+    )
+    real_expected = real_signatures.mean(axis=0)
+    fake_expected = fake_signatures.mean(axis=0)
+    value = float(np.sqrt(np.mean((real_expected - fake_expected) ** 2)))
+
+    if return_details:
+        return {
+            "sig_w1": value,
+            "depth": int(depth),
+            "signature_dim": int(len(real_expected)),
+            "n_real": int(len(real)),
+            "n_synthetic": int(len(fake)),
+        }
+    return value
+
+
+def _copula_normal_scores(features: np.ndarray) -> np.ndarray:
+    """Map each marginal to N(0, 1) with the rank-based Gaussian copula."""
+    from scipy.stats import norm, rankdata
+
+    values = np.asarray(features, dtype=np.float64)
+    n_samples, n_features = values.shape
+    scores = np.empty_like(values)
+    for column in range(n_features):
+        ranks = rankdata(values[:, column], method="average")
+        probabilities = (ranks - 0.5) / n_samples
+        probabilities = np.clip(probabilities, 1e-6, 1.0 - 1e-6)
+        scores[:, column] = norm.ppf(probabilities)
+    return scores
+
+
+def _shrunk_covariance(
+    features: np.ndarray, shrinkage: Optional[float]
+) -> np.ndarray:
+    """Estimate a covariance matrix with Ledoit-Wolf or fixed shrinkage.
+
+    ``shrinkage=None`` applies the Ledoit-Wolf (2004) optimal linear shrinkage
+    towards a scaled identity target; a float in ``[0, 1]`` applies that fixed
+    shrinkage intensity instead.
+
+    Ledoit, O., & Wolf, M. (2004). A well-conditioned estimator for
+    large-dimensional covariance matrices. Journal of Multivariate Analysis,
+    88(2), 365-411. https://doi.org/10.1016/S0047-259X(03)00096-4
+    """
+    from sklearn.covariance import ledoit_wolf
+
+    values = np.asarray(features, dtype=np.float64)
+    n_features = values.shape[1]
+    if shrinkage is None:
+        covariance, _ = ledoit_wolf(values, assume_centered=False)
+        return np.atleast_2d(covariance)
+
+    intensity = float(shrinkage)
+    if not 0.0 <= intensity <= 1.0:
+        raise ValueError("shrinkage phải nằm trong [0, 1] hoặc None.")
+    sample = np.atleast_2d(np.cov(values, rowvar=False))
+    target_scale = float(np.trace(sample)) / max(n_features, 1)
+    return (1.0 - intensity) * sample + intensity * target_scale * np.eye(
+        n_features, dtype=np.float64
+    )
+
+
+def _regularised_logdet(
+    matrix: np.ndarray, ridge: float = 1e-6, max_tries: int = 10
+) -> Tuple[np.ndarray, float]:
+    """Add jitter until the matrix is positive definite and return logdet."""
+    matrix = 0.5 * (matrix + matrix.T)
+    n_features = matrix.shape[0]
+    scale = float(np.trace(matrix)) / max(n_features, 1)
+    jitter = max(float(ridge) * max(scale, 1.0), 1e-10)
+    for _ in range(max_tries):
+        candidate = matrix + jitter * np.eye(n_features, dtype=np.float64)
+        sign, logdet = np.linalg.slogdet(candidate)
+        if sign > 0 and np.isfinite(logdet):
+            return candidate, float(logdet)
+        jitter *= 10.0
+    raise np.linalg.LinAlgError(
+        "Không thể regularise ma trận hiệp phương sai để tính Hellinger."
+    )
+
+
+def compute_multivariate_hellinger_dist(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    copula: bool = True,
+    ridge: float = 1e-6,
+    eps: float = 1e-8,
+    shrinkage: Optional[float] = 0.4,
+    max_features: Optional[int] = 16,
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Multivariate Hellinger distance with a Gaussian-copula model.
+
+    The joint density is factorised with Sklar's theorem into its marginals and
+    a Gaussian copula. Each marginal is mapped to a standard normal score with
+    the rank-based Gaussian copula, and the dependence structure is modelled by
+    a shrunk correlation matrix. The squared Hellinger distance is obtained
+    from the Bhattacharyya affinity ``BC``:
+
+    ``H^2 = 1 - BC_joint``, with
+    ``BC_joint = BC_copula * prod_j BC_marginal_j``.
+
+    The multivariate Gaussian copula affinity is closed form:
+
+    ``BC_copula = det(Sigma_r)^(1/4) det(Sigma_f)^(1/4)
+                  / det((Sigma_r + Sigma_f)/2)^(1/2)
+                  * exp(-1/8 delta^T Sigma_bar^{-1} delta)``
+
+    with ``delta = mu_r - mu_f`` (zero for the standardised copula). The
+    univariate Gaussian marginal affinity is
+
+    ``BC_j = sqrt(2 sigma_rj sigma_fj / (sigma_rj^2 + sigma_fj^2))
+              * exp(-(mu_rj - mu_fj)^2 / (4 (sigma_rj^2 + sigma_fj^2)))``.
+
+    Factoring out the marginals keeps the metric sensitive to mean/variance
+    shifts while the copula term captures dependence, and avoids the
+    saturation that a full high-dimensional Gaussian distance exhibits.
+    For one-dimensional inputs (or when ``copula=False``) the raw multivariate
+    Gaussian Hellinger distance is used, because a one-dimensional copula
+    carries no dependence information.
+
+    Parameters
+    ----------
+    copula:
+        Use the Gaussian-copula representation (default). Set to ``False`` for
+        the raw multivariate Gaussian Hellinger distance.
+    shrinkage:
+        Covariance shrinkage intensity in ``[0, 1]`` towards a scaled identity
+        (default 0.4). ``None`` uses the Ledoit-Wolf optimal estimator.
+    max_features:
+        If the flattened feature dimension exceeds this value, PCA is applied
+        jointly before estimating the copula/raw covariance (default 16;
+        ``None`` disables the reduction). High-dimensional sample covariance
+        matrices otherwise saturate the distance.
+
+    References
+    ----------
+    Hellinger, E. (1909). Neue Begründung der Theorie quadratischer Formen von
+        unendlichvielen Veränderlichen. Journal für die reine und angewandte
+        Mathematik, 136, 210-271. https://doi.org/10.1515/crll.1909.136.210
+
+    Sklar, A. (1959). Fonctions de répartition à n dimensions et leurs marges.
+        Publications de l'Institut de Statistique de l'Université de Paris,
+        8, 229-231.
+
+    Nelsen, R. B. (2006). An Introduction to Copulas (2nd ed.). Springer.
+        https://doi.org/10.1007/0-387-28678-0
+
+    Pardo, L. (2006). Statistical Inference Based on Divergence Measures.
+        Chapman & Hall/CRC.
+
+    Ledoit, O., & Wolf, M. (2004). A well-conditioned estimator for
+        large-dimensional covariance matrices. Journal of Multivariate
+        Analysis, 88(2), 365-411.
+        https://doi.org/10.1016/S0047-259X(03)00096-4
+    """
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+    X_original = real.reshape(len(real), -1).astype(np.float64)
+    Y_original = fake.reshape(len(fake), -1).astype(np.float64)
+    if X_original.shape[1] != Y_original.shape[1]:
+        raise ValueError(
+            "real và fake phải có cùng số chiều flatten, "
+            f"nhận {X_original.shape[1]} và {Y_original.shape[1]}."
+        )
+    if len(X_original) < 2 or len(Y_original) < 2:
+        raise ValueError("Hellinger cần ít nhất 2 mẫu mỗi tập.")
+
+    n_original_features = X_original.shape[1]
+    use_copula = bool(copula) and n_original_features > 1
+
+    if use_copula:
+        X = _copula_normal_scores(X_original)
+        Y = _copula_normal_scores(Y_original)
+    else:
+        X = X_original
+        Y = Y_original
+
+    if max_features is not None and X.shape[1] > int(max_features):
+        pca = PCA(n_components=int(max_features), random_state=seed)
+        pca.fit(np.concatenate([X, Y], axis=0))
+        X = pca.transform(X)
+        Y = pca.transform(Y)
+
+    n_features = X.shape[1]
+
+    if use_copula:
+        mu_r = np.zeros(n_features, dtype=np.float64)
+        mu_f = np.zeros(n_features, dtype=np.float64)
+        covariance_r = _shrunk_covariance(X, shrinkage)
+        covariance_f = _shrunk_covariance(Y, shrinkage)
+        scale_r = np.sqrt(np.diag(covariance_r))
+        scale_f = np.sqrt(np.diag(covariance_f))
+        sigma_r = covariance_r / np.outer(scale_r, scale_r)
+        sigma_f = covariance_f / np.outer(scale_f, scale_f)
+        sigma_r = np.atleast_2d(sigma_r)
+        sigma_f = np.atleast_2d(sigma_f)
+        np.fill_diagonal(sigma_r, 1.0)
+        np.fill_diagonal(sigma_f, 1.0)
+    else:
+        mu_r = X.mean(axis=0)
+        mu_f = Y.mean(axis=0)
+        sigma_r = _shrunk_covariance(X, shrinkage)
+        sigma_f = _shrunk_covariance(Y, shrinkage)
+
+    sigma_bar = 0.5 * (sigma_r + sigma_f)
+    _, logdet_r = _regularised_logdet(sigma_r, ridge)
+    _, logdet_f = _regularised_logdet(sigma_f, ridge)
+    sigma_bar_reg, logdet_bar = _regularised_logdet(sigma_bar, ridge)
+
+    delta = mu_r - mu_f
+    try:
+        quadratic = float(delta @ np.linalg.solve(sigma_bar_reg, delta))
+    except np.linalg.LinAlgError:
+        quadratic = float(delta @ np.linalg.pinv(sigma_bar_reg) @ delta)
+
+    log_affinity_copula = (
+        0.25 * logdet_r
+        + 0.25 * logdet_f
+        - 0.5 * logdet_bar
+        - 0.125 * max(quadratic, 0.0)
+    )
+
+    if use_copula:
+        mean_r = X_original.mean(axis=0)
+        mean_f = Y_original.mean(axis=0)
+        variance_r = X_original.var(axis=0, ddof=1) + eps
+        variance_f = Y_original.var(axis=0, ddof=1) + eps
+        variance_sum = variance_r + variance_f
+        log_affinity_marginals = float(
+            np.sum(
+                0.5
+                * np.log(2.0 * np.sqrt(variance_r * variance_f) / variance_sum)
+                - (mean_r - mean_f) ** 2 / (4.0 * variance_sum)
+            )
+        )
+        log_affinity = log_affinity_copula + log_affinity_marginals
+    else:
+        log_affinity_marginals = 0.0
+        log_affinity = log_affinity_copula
+
+    affinity = float(np.exp(np.clip(log_affinity, -745.0, 0.0)))
+    value = float(np.sqrt(max(0.0, 1.0 - affinity)))
+
+    if return_details:
+        return {
+            "hellinger": value,
+            "squared_hellinger": value**2,
+            "copula": use_copula,
+            "feature_dim": int(n_features),
+            "original_feature_dim": int(n_original_features),
+            "shrinkage": shrinkage,
+            "log_affinity": log_affinity,
+            "log_affinity_copula": log_affinity_copula,
+            "log_affinity_marginals": log_affinity_marginals,
+            "logdet_real": logdet_r,
+            "logdet_fake": logdet_f,
+        }
+    return value
+
+
+def compute_consine_similarity_avg(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    mode: str = "all_pairs",
+    symmetric: bool = True,
+    max_samples: Optional[int] = 1000,
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Average cosine similarity between flattened real and synthetic samples.
+
+    Cosine similarity is scale-invariant and measures the alignment of the
+    sample vectors in feature space. Supported aggregations are:
+
+    * ``"all_pairs"`` (default): mean over the full real-by-synthetic matrix.
+    * ``"paired"``: mean over index-aligned pairs.
+    * ``"nearest"``: mean over each real sample's closest synthetic sample and,
+      when ``symmetric`` is true, the reverse direction as well.
+
+    References
+    ----------
+    Salton, G., & McGill, M. J. (1983). Introduction to Modern Information
+        Retrieval. McGraw-Hill.
+
+    Tan, P.-N., Steinbach, M., & Kumar, V. (2005). Introduction to Data
+        Mining. Addison-Wesley.
+    """
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+    X = real.reshape(len(real), -1).astype(np.float64)
+    Y = fake.reshape(len(fake), -1).astype(np.float64)
+    if X.shape[1] != Y.shape[1]:
+        raise ValueError(
+            "real và fake phải có cùng số chiều flatten, "
+            f"nhận {X.shape[1]} và {Y.shape[1]}."
+        )
+    if len(X) == 0 or len(Y) == 0:
+        return float("nan")
+
+    rng = np.random.default_rng(seed)
+    if max_samples is not None:
+        if len(X) > max_samples:
+            X = X[rng.permutation(len(X))[: int(max_samples)]]
+        if len(Y) > max_samples:
+            Y = Y[rng.permutation(len(Y))[: int(max_samples)]]
+
+    def _normalise(data: np.ndarray) -> np.ndarray:
+        norms = np.linalg.norm(data, axis=1, keepdims=True)
+        norms[norms == 0.0] = 1.0
+        return data / norms
+
+    X = _normalise(X)
+    Y = _normalise(Y)
+
+    mode = str(mode).lower()
+    if mode == "paired":
+        n = min(len(X), len(Y))
+        similarities = np.sum(X[:n] * Y[:n], axis=1)
+    elif mode == "all_pairs":
+        similarities = (X @ Y.T).reshape(-1)
+    elif mode == "nearest":
+        similarity_matrix = X @ Y.T
+        forward = similarity_matrix.max(axis=1)
+        if symmetric:
+            backward = similarity_matrix.max(axis=0)
+            similarities = np.concatenate([forward, backward])
+        else:
+            similarities = forward
+    else:
+        raise ValueError(
+            "mode phải là 'all_pairs', 'paired' hoặc 'nearest', "
+            f"nhận {mode!r}."
+        )
+
+    value = float(np.mean(similarities)) if len(similarities) else float("nan")
+    if return_details:
+        return {
+            "cosine_similarity": value,
+            "mode": mode,
+            "n_real": int(len(X)),
+            "n_synthetic": int(len(Y)),
+            "std": float(np.std(similarities)) if len(similarities) else float("nan"),
+        }
+    return value
 
 # =============================================================================
 # Diversity
@@ -955,12 +2070,197 @@ def compute_pairwawise_dist(
     return float(abs(_mean_offdiag(d_real) - _mean_offdiag(d_fake)))
 
 
-#TODO: coverage
-def compute_coverage():
+def _coverage_null_distribution(
+    n_synthetic: int,
+    n_real: int,
+    k: int,
+) -> np.ndarray:
+    """Null distribution of coverage under uniform synthetic placement.
+
+    Port of ``ClippedDensityCoverage._f_coverage`` using log-gamma
+    factorials to avoid overflow. The returned array has length
+    ``n_synthetic + 1`` and is used to calibrate the empirical coverage
+    against chance.
     """
-    Following: https://github.com/nicolassalvy/ClippedDensityCoverage/tree/main  
+    from scipy.special import gammaln
+
+    results = np.zeros(max(n_synthetic - k + 1, 0), dtype=np.float64)
+    if n_synthetic < k:
+        return np.concatenate([np.zeros(k), results])
+
+    max_total = n_synthetic + n_real
+    gamma_ln_all = np.cumsum(np.log(np.arange(1, max_total + 1)))
+    gamma_ln_all = np.concatenate(([0.0], gamma_ln_all))
+
+    log_denominator = (
+        gamma_ln_all[k - 1]
+        + gamma_ln_all[n_real - k - 1]
+        - gamma_ln_all[n_real - 1]
+    )
+
+    def log_binomial(n: int, r: np.ndarray) -> np.ndarray:
+        return gamma_ln_all[n] - gamma_ln_all[r] - gamma_ln_all[n - r]
+
+    for index, m_value in enumerate(range(k, n_synthetic + 1)):
+        j_values = np.arange(m_value + 1)
+        with np.errstate(divide="ignore"):
+            log_min = np.log(np.minimum(j_values, k))
+
+        log_beta_numerators = (
+            gamma_ln_all[k + j_values - 1]
+            + gamma_ln_all[n_real + m_value - k - j_values - 1]
+            - gamma_ln_all[n_real + m_value - 1]
+        )
+        log_terms = (
+            log_min
+            + log_binomial(m_value, j_values)
+            + log_beta_numerators
+            - log_denominator
+        )
+        results[index] = np.exp(np.logaddexp.reduce(log_terms)) / k
+
+    return np.concatenate([np.zeros(k), results])
+
+
+def compute_coverage(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    clipped: bool = True,
+    nearest_k: int = 5,
+    n_jobs: int = -1,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Coverage of the real manifold by the synthetic samples.
+
+    With ``clipped=True`` (default) this is the clipped coverage of Salvy et
+    al. (2026): each real sample defines a ball whose radius is clipped at the
+    median real k-NN radius, the synthetic occupancy of all balls is averaged,
+    normalised by the occupancy achieved by the real data, and finally mapped
+    through the analytic null distribution so that chance-level coverage
+    becomes zero.
+
+    With ``clipped=False`` the classic PRDC coverage is returned: the fraction
+    of real samples whose nearest synthetic sample is closer than their k-th
+    nearest real neighbour.
+
+    References
+    ----------
+    Naeem, M. F., Oh, S. J., Uh, Y., Choi, Y., & Yoo, J. (2020). Reliable
+        Fidelity and Diversity Metrics for Generative Models. Proceedings of
+        the 37th International Conference on Machine Learning (ICML 2020),
+        PMLR 119, 7176-7185. https://proceedings.mlr.press/v119/naeem20a.html
+
+    Salvy, N., et al. (2026). Clipped Density and Coverage: Robust
+        Manifold-Based Evaluation of Generative Models. International
+        Conference on Learning Representations (ICLR 2026).
+        arXiv:2507.01761. https://arxiv.org/abs/2507.01761
+
+    Implementation adapted from the reference code:
+        https://github.com/nicolassalvy/ClippedDensityCoverage
     """
-    
+    from sklearn.neighbors import NearestNeighbors
+
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+    real_flat = real.reshape(len(real), -1).astype(np.float64)
+    fake_flat = fake.reshape(len(fake), -1).astype(np.float64)
+    if real_flat.shape[1] != fake_flat.shape[1]:
+        raise ValueError(
+            "real và fake phải có cùng số chiều flatten, "
+            f"nhận {real_flat.shape[1]} và {fake_flat.shape[1]}."
+        )
+    n_real = len(real_flat)
+    n_synthetic = len(fake_flat)
+    if n_real < 2 or n_synthetic < 1:
+        raise ValueError("Coverage cần ít nhất 2 mẫu real và 1 mẫu synthetic.")
+
+    k = int(nearest_k)
+    if k < 1:
+        raise ValueError("nearest_k phải >= 1.")
+    k = min(k, n_synthetic, n_real - 1)
+
+    real_neighbors = NearestNeighbors(
+        n_neighbors=k + 1, n_jobs=n_jobs, p=2
+    ).fit(real_flat)
+    distances_real, indices_real = real_neighbors.kneighbors(real_flat)
+    radius_real = distances_real[:, -1]
+
+    if not clipped:
+        synthetic_neighbors = NearestNeighbors(
+            n_neighbors=1, n_jobs=n_jobs, p=2
+        ).fit(fake_flat)
+        distance_real_synthetic, _ = synthetic_neighbors.kneighbors(real_flat)
+        value = float(np.mean(distance_real_synthetic[:, 0] < radius_real))
+        if return_details:
+            return {
+                "coverage": value,
+                "clipped": False,
+                "nearest_k": k,
+                "n_real": n_real,
+                "n_synthetic": n_synthetic,
+            }
+        return value
+
+    radius_clipped = np.clip(radius_real, 0.0, np.median(radius_real))
+    ball_indices = indices_real[:, 1:]
+    ball_mask = distances_real[:, 1:] <= radius_clipped[:, np.newaxis]
+    real_ball_indices = ball_indices[ball_mask]
+
+    synthetic_neighbors = NearestNeighbors(
+        algorithm="ball_tree", metric="euclidean", n_jobs=n_jobs
+    ).fit(fake_flat)
+    distances_to_synthetic, indices_to_synthetic = (
+        synthetic_neighbors.radius_neighbors(
+            X=real_flat,
+            radius=float(np.max(radius_clipped)),
+            return_distance=True,
+            sort_results=False,
+        )
+    )
+
+    synthetic_in_balls = [
+        indices_to_synthetic[i][
+            distances_to_synthetic[i] <= radius_clipped[i]
+        ]
+        for i in range(len(distances_to_synthetic))
+    ]
+    synthetic_in_balls = np.concatenate(synthetic_in_balls) if synthetic_in_balls else np.empty(0, dtype=int)
+
+    appearance_count = np.zeros(n_synthetic, dtype=np.float64)
+    bincount = np.bincount(synthetic_in_balls, minlength=n_synthetic)
+    appearance_count[: len(bincount)] = bincount
+    appearance_ratio = np.clip(appearance_count / k, 0.0, 1.0)
+    synthetic_occupancy = float(np.mean(appearance_ratio))
+
+    real_appearance_count = np.bincount(
+        real_ball_indices, minlength=n_real
+    )
+    real_appearance_ratio = np.clip(real_appearance_count / k, 0.0, 1.0)
+    real_occupancy = float(np.mean(real_appearance_ratio))
+
+    if real_occupancy <= 0.0:
+        raw_coverage = float("nan")
+    else:
+        raw_coverage = synthetic_occupancy / real_occupancy
+
+    null_distribution = _coverage_null_distribution(n_synthetic, n_real, k)
+    calibrated = float(
+        np.searchsorted(null_distribution, raw_coverage) / len(null_distribution)
+    )
+
+    if return_details:
+        return {
+            "coverage": calibrated,
+            "clipped": True,
+            "nearest_k": k,
+            "n_real": n_real,
+            "n_synthetic": n_synthetic,
+            "raw_coverage": raw_coverage,
+            "synthetic_occupancy": synthetic_occupancy,
+            "real_occupancy": real_occupancy,
+        }
+    return calibrated
 
 # ============================================================================
 # Downstream effectiveness
