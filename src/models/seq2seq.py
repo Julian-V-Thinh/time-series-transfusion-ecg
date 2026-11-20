@@ -289,7 +289,7 @@ class BeatSeq2Seq(nn.Module):
         for _ in range(int(max_steps)):
             embedded = self.embedding(token.unsqueeze(1))
             decoder_output, state = self.decoder(embedded, state)
-            logits = self.output_layer(decoder_output[:, -1])
+            logits = self.output_layer(decoder_output[:, -1])[..., : self.n_classes]
             step_logits.append(logits)
             token = logits.argmax(dim=-1)
 
@@ -318,11 +318,13 @@ class BeatSeq2Seq(nn.Module):
         logits: torch.Tensor,
         targets: torch.Tensor,
         l2_beta: float = 1e-3,
+        class_weights: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Cross-entropy loss plus the reference L2 penalty (``beta=1e-3``)."""
         loss = F.cross_entropy(
             logits.reshape(-1, self.vocab_size),
             targets.reshape(-1).long(),
+            weight=class_weights,
         )
         if l2_beta > 0:
             l2 = sum(

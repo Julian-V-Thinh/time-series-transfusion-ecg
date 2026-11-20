@@ -7,14 +7,18 @@ from typing import Any, Dict, Optional
 
 try:
     import wandb
+
     WANDB_AVAILABLE = True
 except Exception:
     wandb = None
     WANDB_AVAILABLE = False
 
 
-def setup_wandb(cfg: Any, args: Any, wandb_run_id: str, exp_dir: Path, params_record: Dict[str, Any]):
+def setup_wandb(
+    cfg: Any, args: Any, wandb_run_id: str, exp_dir: Path, params_record: Dict[str, Any]
+):
     if not WANDB_AVAILABLE:
+
         class DummyRun:
             def finish(self, exit_code=0):
                 pass
@@ -30,13 +34,14 @@ def setup_wandb(cfg: Any, args: Any, wandb_run_id: str, exp_dir: Path, params_re
 
     try:
         run = wandb.init(
-            project=os.environ.get("WANDB_PROJECT", "blitzkrieg-gn"),
+            project=os.environ.get("WANDB_PROJECT", "ecg_transfusion"),
             id=wandb_run_id,
             config={**params_record, **vars(args)},
             resume="allow",
         )
         return run
     except Exception:
+
         class DummyRun:
             def finish(self, exit_code=0):
                 pass
@@ -49,6 +54,7 @@ def setup_wandb(cfg: Any, args: Any, wandb_run_id: str, exp_dir: Path, params_re
                 class S(dict):
                     def update(self, other):
                         dict.update(self, other)
+
                 return S()
 
         return DummyRun()

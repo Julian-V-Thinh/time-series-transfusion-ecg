@@ -78,7 +78,10 @@ def build_run_folder_name(cfg_dict: Dict[str, Any], timestamp: str) -> str:
     elif method == "rpeak":
         win_tag = f"rpeak_pre{int(w['pre_peak_ms'])}_post{int(w['post_peak_ms'])}"
     elif method == "adaptive":
-        win_tag = f"adaptive_len{w['target_len']}_{w.get('formula', 'default')}"
+        win_tag = (
+            f"adaptive_pb{w.get('pb', 0.9)}_bnd{w.get('boundary_method', 'II')}"
+            f"_{w.get('arch', 'paper')}"
+        )
     else:
         win_tag = str(method)
 
@@ -131,7 +134,13 @@ def save_segmentation_artifacts(
         "config": cfg_dict,
     }
     with open(os.path.join(save_dir, "metadata.json"), "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=4, ensure_ascii=False)
+        json.dump(
+            metadata,
+            f,
+            indent=4,
+            ensure_ascii=False,
+            default=lambda obj: sorted(obj) if isinstance(obj, (set, frozenset)) else str(obj),
+        )
 
 def save_checkpoint(
     ckpt_path: Path,
@@ -205,44 +214,47 @@ def load_checkpoint(
     print(f"[checkpoint] Tiếp tục từ epoch {start_epoch} (best_ftd = {best_metric:.4f})")
     return start_epoch, best_metric
 
-# # def load_checkpoint(path, model, optimizer, scheduler, scaler, device):
-# #     ckpt = torch.load(path, map_location=device)
-# #     model.load_state_dict(ckpt["model_state_dict"])
-# #     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-# #     scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-# #     if scaler and ckpt.get("scaler_state_dict"):
-# #         scaler.load_state_dict(ckpt["scaler_state_dict"])
-# #     torch.set_rng_state(ckpt["torch_rng_state"])
-# #     if torch.cuda.is_available():
-# #         torch.cuda.set_rng_state_all(ckpt["cuda_rng_state"])
-# #     np.random.set_state(ckpt["numpy_rng_state"])
-# #     random.setstate(ckpt["python_rng_state"])
-# #     return ckpt["epoch"], ckpt["global_step"], ckpt["best_metric"]
-# #
-# # start_epoch, global_step, best_metric = 0, 0, -1.0
-# # resume_path = "ckpt/last.pt"
-# #
-# # if os.path.exists(resume_path):
-# #     start_epoch, global_step, best_metric = load_checkpoint(
-# #         resume_path, model, optimizer, scheduler, scaler, device
-# #     )
-# #     print(f"Resumed from epoch {start_epoch}")
-# #
-# # for epoch in range(start_epoch, TOTAL_EPOCHS):   # ví dụ TOTAL_EPOCHS=12000
-# #     train_one_epoch(...)
-# #     val_metric = validate(...)
-# #     scheduler.step()
-# #
-# #     # Lưu "last" mỗi epoch (hoặc mỗi N step)
-# #     save_checkpoint("ckpt/last.pt", model, optimizer, scheduler,
-# #                     scaler, epoch + 1, global_step, best_metric)
-# #
-# #     # Lưu "best" khi cải thiện
-# #     if val_metric > best_metric:
-# #         best_metric = val_metric
-# #         save_checkpoint("ckpt/best.pt", model, optimizer, scheduler,
-# #                         scaler, epoch + 1, global_step, best_metric)
-# #
-# #     # Lưu milestone định kỳ (ví dụ mỗi 1000 epoch)
-# #     if (epoch + 1) % 1000 == 0:
-# #         save_checkpoint(f"ckpt/epoch_{epoch+1}.pt", ...)
+# def load_checkpoint(path, model, optimizer, scheduler, scaler, device):
+#     ckpt = torch.load(path, map_location=device)
+#     model.load_state_dict(ckpt["model_state_dict"])
+#     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+#     scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+#     if scaler and ckpt.get("scaler_state_dict"):
+#         scaler.load_state_dict(ckpt["scaler_state_dict"])
+#     torch.set_rng_state(ckpt["torch_rng_state"])
+#     if torch.cuda.is_available():
+#         torch.cuda.set_rng_state_all(ckpt["cuda_rng_state"])
+#     np.random.set_state(ckpt["numpy_rng_state"])
+#     random.setstate(ckpt["python_rng_state"])
+#     return ckpt["epoch"], ckpt["global_step"], ckpt["best_metric"]
+#
+# start_epoch, global_step, best_metric = 0, 0, -1.0
+# resume_path = "ckpt/last.pt"
+#
+# if os.path.exists(resume_path):
+#     start_epoch, global_step, best_metric = load_checkpoint(
+#         resume_path, model, optimizer, scheduler, scaler, device
+#     )
+#     print(f"Resumed from epoch {start_epoch}")
+#
+# for epoch in range(start_epoch, TOTAL_EPOCHS):   # ví dụ TOTAL_EPOCHS=12000
+#     train_one_epoch(...)
+#     val_metric = validate(...)
+#     scheduler.step()
+#
+#     # Lưu "last" mỗi epoch (hoặc mỗi N step)
+#     save_checkpoint("ckpt/last.pt", model, optimizer, scheduler,
+#                     scaler, epoch + 1, global_step, best_metric)
+#
+#     # Lưu "best" khi cải thiện
+#     if val_metric > best_metric:
+#         best_metric = val_metric
+#         save_checkpoint("ckpt/best.pt", model, optimizer, scheduler,
+#                         scaler, epoch + 1, global_step, best_metric)
+#
+#     # Lưu milestone định kỳ (ví dụ mỗi 1000 epoch)
+#     if (epoch + 1) % 1000 == 0:
+#         save_checkpoint(f"ckpt/epoch_{epoch+1}.pt", ...)
+
+def read_aami():
+    """"""

@@ -10,15 +10,18 @@ import warnings
 from pathlib import Path
 
 import numpy as np
-from numpy._core.fromnumeric import _0D
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 import argparse
 
 warnings.filterwarnings('ignore')
+
+# W&B is intentionally disabled for this pipeline.
+os.environ.setdefault("WANDB_MODE", "disabled")
+os.environ.setdefault("WANDB_DISABLED", "true")
+HAS_WANDB = False
+wandb = None
 
 curr_dir = Path(__file__).resolve()
 root_dir = curr_dir.parents[2]
@@ -26,29 +29,17 @@ root_dir = curr_dir.parents[2]
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
-try:
-    import wandb
-    from src.utils.wandb import (
-        setup_wandb,
-        log_metrics,
-        upload_checkpoint_async,
-        wait_uploads,
-        alert,
-        watch_model,
-        check_nan,
-        save_run_state,
-        restore_run_id,
-    )
-    HAS_WANDB = True
-except Exception:
-    HAS_WANDB = False
-    wandb = None
-
+from configs.data import DataLoaderConfig, MITBIHDataset
+from configs.preprocessing import (
+    BandpassFilterConfig,
+    FixedWindowingConfig,
+    ProcessingPipeline,
+    SegmentationConfig,
+)
 from src.models.transfusion import TransEncoder, GaussianDiffusion1D
-
-from src.data.datasets.loader_gn import load_data
-from src.data.segmentation.segment_gn import segment
-from src.evaluation.evaluate_gn import evaluate_training_step
+from src.data.loader.loader_gn import load_data
+from src.data.segmentation.sg_gen import segment
+from src.evaluation.evl_gen import evaluate_training_step
 from src.utils.utils import load_checkpoint, save_checkpoint
 
 
@@ -69,24 +60,12 @@ class GracefulKiller:
         self.stop_requested = True
 
 
-# class _Hyperparameters:
-#     seed: int = 42
-#     learning_rate: float = 1e-4
-#     batch_size: int = 32
-#     epochs: int = 1000 
-#     latent_dim: int = 128
-#     num_layers: int = 4
-#     n_heads: int = 8
-#     seq_len: int = 1000
-#     timesteps: int = 1000
-#     beta_schedule: str = "linear"
-#     objective: str = "mse"
-
-
-
 def parse_args():
     parser = argparse.ArgumentParser()
+
     parser.add_argument('--dataset_name', choices=['mitdb', 'ptbxl', 'cinc'], default='mitdb', type=str)
+
+    # model
     parser.add_argument('--beta_schedule', choices=['cosine', 'linear', 'quadratic', 'sigmoid'], default='cosine', type=str)
     parser.add_argument('--objective', choices=['pred_x0', 'pred_v', 'pred_noise'], default='pred_v', type=str)
     parser.add_argument('--loss_type', choices=['l1', 'l2'], default='l1', type=str)
@@ -95,6 +74,8 @@ def parse_args():
     parser.add_argument('--n_head', default=8, type=int)
     parser.add_argument('--hidden_dim', default=256, type=int)
     parser.add_argument('--num_of_layers', default=6, type=int)
+
+    # hyperparams
     parser.add_argument('--training_epoch', default=5, type=int)
     parser.add_argument('--timesteps', default=1000, type=int)
     parser.add_argument('--seq_len', default=512, type=int)
@@ -102,6 +83,8 @@ def parse_args():
     parser.add_argument('--lr', default=1e-4, type=float)
     parser.add_argument('--log_every', default=10, type=int)
     parser.add_argument('--eval_every', default=50, type=int)
+
+    # training
     parser.add_argument('--checkpoint', default='./checkpoints', type=str)
     parser.add_argument('--save_dir', default='./artifacts/experiments', type=str)
     parser.add_argument('--resume_ckpt', default=None, type=str)
@@ -109,7 +92,11 @@ def parse_args():
     parser.add_argument('--processed_dir', default=None, type=str)
     parser.add_argument('--segment', action='store_true', default=True)
     parser.add_argument('--no_segment', action='store_true', default=False)
-    add_cli_args(parser)
+    parser.add_argument('--max_train_batches', default=0, type=int,
+                        help='giới hạn số batch mỗi epoch (0 = không giới hạn)')
+    parser.add_argument('--max_eval_samples', default=250, type=int,
+                        help='số mẫu tối đa dùng cho eval/sampling cuối')
+
     return parser.parse_args()
 
 
@@ -145,7 +132,11 @@ def trainer(cfg, args):
     if processed_path is None:
         raise ValueError("Không tìm thấy đường dẫn dữ liệu đã xử lý. Vui lòng cung cấp --processed_dir hoặc chạy với segmentation.")
 
-    train_loader, test_loader, metadata = load_data(args.dataset_name, processed_path, cfg=None)
+    train_loader, test_loader, metadata = load_data(
+        args.dataset_name,
+        processed_path,
+        cfg=DataLoaderConfig(batch_size=args.batch_size),
+    )
     
     # For evaluation during training, use test set as real eval data
     real_eval_list = []
@@ -179,12 +170,7 @@ def trainer(cfg, args):
     for d in (ckpt_dir, eval_dir, synth_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    wandb_run_id = (
-        os.environ.get("WANDB_RUN_ID")
-        or restore_run_id(exp_dir)
-        or run_id
-    )
-    save_run_state(exp_dir, wandb_run_id)
+    wandb_run_id = os.environ.get("WANDB_RUN_ID") or run_id
 
     params_record = {
         "train_args": vars(args),
@@ -231,11 +217,14 @@ def trainer(cfg, args):
         beta_schedule=args.beta_schedule,
     ).to(device)
 
-    # if args.opimizer == "adamW":
-    #     optimizer  = torch.optim.AdamW()(diffusion.parameters(), lr=args.lr, betas= (_0D.9,0.99))
-    #
-    # else:
-    #     optimizer = torch.optim.Adam(diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99))
+    if args.opimizer.lower() in ("adamw", "adam_w"):
+        optimizer = torch.optim.AdamW(
+            diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99)
+        )
+    else:
+        optimizer = torch.optim.Adam(
+            diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99)
+        )
 
 
     if HAS_WANDB and os.environ.get("WANDB_WATCH_GRAD", "0") == "1":
@@ -276,6 +265,9 @@ def trainer(cfg, args):
                 num_batches += 1
                 global_step += 1
 
+                if args.max_train_batches and num_batches >= args.max_train_batches:
+                    break
+
                 if global_step % 50 == 0:
                     writer.add_scalar("train/loss_step", loss.item(), global_step)
                     if HAS_WANDB:
@@ -298,22 +290,27 @@ def trainer(cfg, args):
             if current_epoch % args.eval_every == 0 or current_epoch == args.training_epoch:
                 diffusion.eval()
                 with torch.no_grad():
-                    n_eval = min(len(real_eval_data), 250)
+                    n_eval = min(len(real_eval_data), max(1, args.max_eval_samples))
                     if n_eval == 0:
                         continue
                     synth_tensor = diffusion.sample(batch_size=n_eval)
                     synth_np = synth_tensor.cpu().numpy()
 
-                    # Ensure shape (N, seq_len, features) for evaluation
-                    if synth_np.ndim == 3:
-                        if synth_np.shape[1] == args.seq_len and synth_np.shape[2] != args.seq_len:
-                            synth_np_eval = np.transpose(synth_np, (0, 2, 1))  # (N, C, L) -> (N, L, C)
-                        elif synth_np.shape[2] == args.seq_len:
-                            synth_np_eval = synth_np  # (N, L, C)
-                        elif synth_np.shape[1] == features and features != args.seq_len:
-                            synth_np_eval = np.transpose(synth_np, (0, 2, 1))
-                        else:
-                            synth_np_eval = synth_np
+                    # Canonical evaluation layout is (N, seq_len, features).
+                    if (
+                        synth_np.ndim == 3
+                        and synth_np.shape[1] == features
+                        and synth_np.shape[2] == args.seq_len
+                    ):
+                        synth_np_eval = np.transpose(synth_np, (0, 2, 1))
+                    elif (
+                        synth_np.ndim == 3
+                        and synth_np.shape[2] == features
+                        and synth_np.shape[1] == args.seq_len
+                    ):
+                        synth_np_eval = synth_np
+                    elif synth_np.ndim == 2:
+                        synth_np_eval = synth_np[:, :, np.newaxis]
                     else:
                         synth_np_eval = synth_np
 
@@ -355,22 +352,9 @@ def trainer(cfg, args):
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-    except Exception as e:
-        if HAS_WANDB and wb_run is not None:
-            try:
-                alert("Training crashed", f"run={wandb_run_id}, exp_dir={exp_dir}, err={repr(e)}", level=getattr(wandb.AlertLevel, 'ERROR', None))
-            except Exception:
-                pass
-        try:
-            if (ckpt_dir / "last.pt").exists():
-                upload_checkpoint_async(ckpt_dir / "last.pt", global_step, alias="crash-last")
-        except Exception:
-            pass
-        if HAS_WANDB and wb_run is not None:
-            try:
-                wb_run.finish(exit_code=1)
-            except Exception:
-                pass
+    except Exception:
+        if (ckpt_dir / "last.pt").exists():
+            print(f"[checkpoint] Đã có checkpoint gần nhất tại {ckpt_dir / 'last.pt'}")
         raise
 
     save_checkpoint(ckpt_dir / f"{run_id}-final.pt", diffusion, optimizer, args.training_epoch, best_metric=best_ftd)
@@ -381,7 +365,7 @@ def trainer(cfg, args):
     diffusion.eval()
     try:
         with torch.no_grad():
-            final_n = min(len(real_eval_data), len(real_eval_data)) if len(real_eval_data) > 0 else 100
+            final_n = min(len(real_eval_data), max(1, args.max_eval_samples)) if len(real_eval_data) > 0 else 100
             final_samples = diffusion.sample(batch_size=final_n).cpu().numpy()
             if final_samples.ndim == 3 and final_samples.shape[1] == features and final_samples.shape[2] == args.seq_len:
                 final_samples_out = np.transpose(final_samples, (0, 2, 1))
@@ -395,23 +379,12 @@ def trainer(cfg, args):
 
     writer.close()
 
-    try:
-        wait_uploads()
-    except Exception:
-        pass
-    if HAS_WANDB and wb_run is not None:
-        try:
-            wb_run.finish(exit_code=0)
-        except Exception:
-            pass
     print(f"[Hoàn tất] Toàn bộ kết quả và trọng số được lưu tại: {exp_dir}")
 
 
-def main():
-    train_args = parse_args()
-    cfg = load_config(train_args)
-    trainer(cfg, train_args)
 
 
 if __name__ == "__main__":
-    main()
+    train_args = parse_args()
+    cfg = load_config(train_args)
+    trainer(cfg, train_args)

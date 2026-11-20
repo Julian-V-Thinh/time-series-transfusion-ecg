@@ -30,7 +30,7 @@ artifacts/
 notebooks/
 wandb/
 datasets/
-data/
+/data/
 *.pt
 *.pth
 *.ckpt
