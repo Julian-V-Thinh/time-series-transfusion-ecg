@@ -7,14 +7,10 @@ from typing import Any, Dict, Optional, Sequence
 import matplotlib.pyplot as plt
 import numpy as np
 
-from evaluation.metrics.fidelity import compute_alpha_precision, compute_context_fid
 from src.utils.evaluation import prepare_and_subsample
 
 from .metrics import (
-    compute_autocorr_mae,
-    compute_correlation_mae,
-    compute_fft_mae,
-    compute_frechet_distance,
+    compute_context_fid,
     compute_hrv_metrics,
     compute_mmd,
     compute_morphology_metrics,
@@ -52,13 +48,9 @@ def evaluate_training_step(
         real_data, synthetic_data, max_samples=max_samples
     )
     
-    # bổ sung thêm metric loss function
     metrics = {
         "mmd": compute_mmd(real, fake),
-        "context_fid":compute_context_fid(real,fake), 
-        "alpha_prediction": compute_alpha_precision(real,fake),
-        "fft_mae": compute_fft_mae(real, fake),
-        "autocorr_mae": compute_autocorr_mae(real, fake, max_lag=50),
+        "context_fid": compute_context_fid(real, fake),
     }
 
 

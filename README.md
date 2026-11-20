@@ -10,9 +10,10 @@ adaptive windowing.
 | `configs/` | cấu hình dataset, tiền xử lý/windowing, augmentation |
 | `src/data/loader/` | loader cho luồng CF (`loader_cf`) và GN (`loader_gn`) |
 | `src/data/preprocessing/` | lọc, chuẩn hoá, tạo mẫu VB/NVB (`augmentation`) |
-| `src/data/segmentation/` | segmentation (`sg_gen`) + windowing (`windowing/`) |
+| `src/data/segmentation/` | segmentation (`segment_gen`) + windowing (`windowing/`) |
 | `src/data/labeling/` | dữ liệu & inference cho seq2seq label model |
-| `src/models/beatcnn/` | BeatCNN tách theo phiên bản: `v0_paper`, `v1_paper_bn`, `v2_resnet`; `base.py` (I/O chung), `config.py` (registry + tham số) |
+| `configs/model.py` | registry + tham số của 3 phiên bản BeatCNN (`ARCH_SPECS`) |
+| `src/models/beatcnn/` | BeatCNN tách theo phiên bản: `v0_paper`, `v1_paper_bn`, `v2_resnet`; `base.py` (I/O chung) |
 | `src/models/` | `seq2seq`, `transfusion`, `downstream`, `ts2vec` |
 | `src/train/` | entrypoint train theo từng model |
 | `src/evaluation/` | `evl_clf` (BeatCNN), `evl_gen` (GN) + `metrics/` |
@@ -65,19 +66,64 @@ python scripts/check_pipeline.py
 State giữa các stage: `artifacts/beatcnn_pipeline_state.json` (CF) và
 `artifacts/pipeline_state.json` (GN).
 
+## Adaptive RR-interval segmentation (giả lập bằng Hamilton-Tompkins)
 
-# **PLAN**
+Vì checkpoint BeatCNN chưa dùng được để làm `f^p()/f^c()`, đỉnh R được phát
+hiện bằng Hamilton-Tompkins rồi đưa vào segmenter. So với bản Niroshana 2023
+trong `adwin.py` (cắt **quanh một R**), bản mới cắt **toàn bộ đoạn RR**:
 
-- TS2vec 
-- Training Fixed Segment: 512 Sibling
-                          197 R 186 
-- Labeling seq2seq
+```
+legacy:  [R - ceil(C̄·η_delta·η_ar), R + ceil(C̄·η_delta·(1-η_ar))]
+RR:      [R_i - ceil(η_l·C̄), R_{i+1} + ceil(η_r·C̄)]
+```
 
-- Adaptive Segment (Giả lập nhân dự đoán với Hamliton-Pantokins)
-  - CNN: 3 architecture
+Cơ chế thích ứng giữ nguyên: C̄ = trung bình trượt `K`RR hợp lệ, khoảng chấp
+nhận `[η_cmin·C̄, η_cmax·C̄]`, RR quá dài thì cắt bằng C̄ cũ và **không** cập
+nhật C̄ (xử lý trường hợp sót R). `segments_I` dùng C̄ sau cập nhật,
+`segments_II` dùng C̄ trước cập nhật.
+
+| File | Vai trò |
+|---|---|
+| `src/data/segmentation/windowing/rpeak_detector.py` | `HamiltonTompkinsDetector`: band-pass 5-15 Hz → derivative → square → integration 150 ms → ngưỡng SPKI/NPKI + refractory + search-back |
+| `src/data/segmentation/windowing/adwin_rr.py` | `AdaptiveRRIntervalSegmenter`, `AdaptiveRRWindower`, `legacy_rpeak_bounds` |
+| `scripts/run_rr_adaptive.py` | chạy thử + so sánh với bản R-centered + evaluation theo annotation |
+
+```bash
+# Chạy trên 6 record, lưu JSON + ảnh minh hoạ
+python scripts/run_rr_adaptive.py --records 100 101 103 105 111 113 \
+  --plot_dir artifacts/rr_adaptive/plots
+
+# Chỉ dùng RR, đổi biên trái/phải (η_l, η_r), cắt bớt tín hiệu
+python scripts/run_rr_adaptive.py --records 100 --no_legacy \
+  --eta_l 0.25 --eta_r 0.25 --max_samples 360000
+```
+
+Kết quả: `artifacts/rr_adaptive/rr_adaptive_eval.json` (số liệu từng record +
+summary) và `artifacts/rr_adaptive/plots/<record>_rr_adaptive.png` (nếu truyền
+`--plot_dir`). Script in ra độ chính xác phát hiện R, số cửa sổ, độ dài trung
+bình, tỷ lệ annotation R nằm trong cửa sổ và IoU với RR reference từ annotation.
+
+```python
+from src.data.segmentation.windowing import (
+    AdaptiveRRIntervalSegmenter, AdaptiveRRWindower,
+)
+
+seg = AdaptiveRRIntervalSegmenter(fs=360, eta_l=0.25, eta_r=0.25)
+res = seg.segment_signal(ecg_1d)          # hoặc seg.segment_rpeaks(peaks, len(ecg))
+spans = res.segments_I                    # [(start, end), ...] theo đoạn RR
+windows, spans = AdaptiveRRWindower(seg, method="I").apply(ecg_2d)
+```
 
 
+## Trạng thái
 
+- Fixed segment (512 mẫu), training + labeling seq2seq: đã có trong pipeline.
+- Adaptive segment (Hamilton-Tompkins thay `f^p()/f^c()`): xem mục ở trên.
+- BeatCNN: 3 kiến trúc (`v0` paper, `v1` +BatchNorm, `v2` ResNet/SE).
+- TS2vec: chưa hiện thực.
 
+Kiểm tra tính nhất quán cấu trúc sau mỗi lần đổi file/import:
 
-
+```bash
+python scripts/check_pipeline.py
+```

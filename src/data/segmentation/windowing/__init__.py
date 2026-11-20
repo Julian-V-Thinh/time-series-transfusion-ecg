@@ -6,7 +6,15 @@ from configs.preprocessing import (
     FixedWindowingConfig,
 )
 from .adwin import AdaptiveBeatWindower, AdaptiveWindowSegmenter
+from .adwin_rr import (
+    AdaptiveRRIntervalSegmenter,
+    AdaptiveRRWindower,
+    RRDetection,
+    RRSegmentationResult,
+    legacy_rpeak_bounds,
+)
 from .fiwin import BaseWindower, FixedRpeakWindowing, FixedWindower, HardFixedWindowing
+from .rpeak_detector import HamiltonTompkinsConfig, HamiltonTompkinsDetector
 
 __all__ = [
     "BaseWindower",
@@ -15,6 +23,13 @@ __all__ = [
     "HardFixedWindowing",
     "AdaptiveWindowSegmenter",
     "AdaptiveBeatWindower",
+    "AdaptiveRRIntervalSegmenter",
+    "AdaptiveRRWindower",
+    "HamiltonTompkinsConfig",
+    "HamiltonTompkinsDetector",
+    "RRDetection",
+    "RRSegmentationResult",
+    "legacy_rpeak_bounds",
     "windowing",
 ]
 

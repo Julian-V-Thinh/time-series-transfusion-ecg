@@ -11,6 +11,8 @@ from src.data.preprocessing.augmentation import M, prepare_segment
 
 FS = int(MITBIHDataset().fs)
 
+# windowing -> standardize -> segments
+# loader = dynamic batching
 
 # ----------------------------------------------------------------------------
 # f^c(): điểm critical (cp) cục bộ trong đoạn ζ_tmp  (Fig. 7)

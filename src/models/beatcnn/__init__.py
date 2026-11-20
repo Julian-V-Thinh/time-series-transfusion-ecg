@@ -7,7 +7,7 @@
 API công khai (``build_model``, ``save_checkpoint``, ``load_checkpoint``, ...)
 được giữ nguyên so với file ``beatcnn.py`` cũ để không phải đổi pipeline.
 
-Tham số của từng phiên bản nằm tập trung trong ``config.py`` (``ARCH_SPECS``).
+Tham số của từng phiên bản nằm tập trung trong ``configs/model.py`` (``ARCH_SPECS``).
 Gọi ``save_architecture_params(path)`` khi train để ghi file JSON dùng cho
 việc so sánh giữa các kiến trúc.
 """
@@ -20,8 +20,7 @@ from typing import Any
 
 import torch
 
-from .base import INPUT_LEN, NUM_CLASSES, NVB, VB, BeatNet, _BeatNet, _init_weights
-from .config import (
+from configs.model import (
     ARCH_ALIASES,
     ARCH_CHOICES,
     ARCH_SPECS,
@@ -30,6 +29,8 @@ from .config import (
     arch_specs_to_dict,
     resolve_spec,
 )
+
+from .base import INPUT_LEN, NUM_CLASSES, NVB, VB, BeatNet, _BeatNet, _init_weights
 from .v0_paper import ECGBeatCNN
 from .v1_paper_bn import ECGBeatCNNBatchNorm
 from .v2_resnet import ECGBeatResNet

@@ -38,7 +38,7 @@ from configs.preprocessing import (
 )
 from src.models.transfusion import TransEncoder, GaussianDiffusion1D
 from src.data.loader.loader_gn import load_data
-from src.data.segmentation.sg_gen import segment
+from src.data.segmentation.segment_gen import segment
 from src.evaluation.evl_gen import evaluate_training_step
 from src.utils.utils import load_checkpoint, save_checkpoint
 

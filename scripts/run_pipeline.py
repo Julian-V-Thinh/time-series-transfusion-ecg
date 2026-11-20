@@ -133,7 +133,7 @@ def stage_segment(args: argparse.Namespace, state: Dict[str, Any]) -> None:
         return
 
     cfg = build_config(args, state)
-    from src.data.segmentation.sg_gen import run_segmentation
+    from src.data.segmentation.segment_gen import run_segmentation
 
     _, _, save_dir = run_segmentation(cfg)
     state["processed_dir"] = str(Path(save_dir).resolve())
@@ -244,7 +244,7 @@ def stage_train_label(args: argparse.Namespace, state: Dict[str, Any]) -> None:
 
     command = [
         sys.executable,
-        str(ROOT / "src/train/labeling_beat_seq2seq.py"),
+        str(ROOT / "src/train/label_beat_seq2seq.py"),
         "--mat_path",
         str(mat_path),
         "--output_dir",

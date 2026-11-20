@@ -89,7 +89,7 @@ def compute_shannon_entropy_diff(
     return float(abs(shannon_entropy_metric(d_real) - shannon_entropy_metric(d_fake)))
 
 
-def compute_pairwawise_dist(
+def compute_pairwise_dist(
     real: np.ndarray,
     fake: np.ndarray,
 ) -> float:

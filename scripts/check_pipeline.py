@@ -47,8 +47,8 @@ REQUIRED_FILES = [
     "src/data/loader/standardize.py",
     "src/data/preprocessing/augmentation.py",
     "src/data/preprocessing/processing.py",
-    "src/data/segmentation/sg_clf.py",
-    "src/data/segmentation/sg_gen.py",
+    "src/data/segmentation/segment_clf.py",
+    "src/data/segmentation/segment_gen.py",
     "src/data/segmentation/windowing/__init__.py",
     "src/data/segmentation/windowing/adwin.py",
     "src/data/segmentation/windowing/fiwin.py",
@@ -56,7 +56,6 @@ REQUIRED_FILES = [
     "src/evaluation/evl_gen.py",
     "src/models/beatcnn/__init__.py",
     "src/models/beatcnn/base.py",
-    "src/models/beatcnn/config.py",
     "src/models/beatcnn/v0_paper.py",
     "src/models/beatcnn/v1_paper_bn.py",
     "src/models/beatcnn/v2_resnet.py",
@@ -66,7 +65,7 @@ REQUIRED_FILES = [
     "src/models/ts2vec.py",
     "src/train/classify_beat_cnn.py",
     "src/train/generate_transfusion.py",
-    "src/train/labeling_beat_seq2seq.py",
+    "src/train/label_beat_seq2seq.py",
     "src/utils/evaluation.py",
     "src/utils/scores.py",
     "src/utils/utils.py",
@@ -84,8 +83,8 @@ PIPELINE_MODULES = [
     ("src.data.loader.loader_cf", "loader CF"),
     ("src.data.loader.loader_gn", "loader GN"),
     ("src.data.preprocessing.augmentation", "augmentation CF"),
-    ("src.data.segmentation.sg_clf", "segment CF"),
-    ("src.data.segmentation.sg_gen", "segment GN"),
+    ("src.data.segmentation.segment_clf", "segment CF"),
+    ("src.data.segmentation.segment_gen", "segment GN"),
     ("src.data.segmentation.windowing", "windowing"),
     ("src.evaluation.evl_clf", "evaluate CF"),
     ("src.evaluation.evl_gen", "evaluate GN"),
@@ -765,8 +764,8 @@ def check_augmentation_contract(report: Report) -> None:
         report.fail("contract", "augmentation.py thiếu prepare_segment")
 
 
-def check_sg_gen_contract(report: Report) -> None:
-    tree = parse_tree(ROOT / "src/data/segmentation/sg_gen.py", report)
+def check_segment_gen_contract(report: Report) -> None:
+    tree = parse_tree(ROOT / "src/data/segmentation/segment_gen.py", report)
     if tree is None:
         return
 
@@ -776,12 +775,12 @@ def check_sg_gen_contract(report: Report) -> None:
     if missing:
         report.fail(
             "contract",
-            "sg_gen.py thiếu import windower",
+            "segment_gen.py thiếu import windower",
             "thiếu " + ", ".join(missing)
             + " (đang dùng trong annotation/_expected_windower -> NameError)",
         )
     else:
-        report.ok("contract", "sg_gen.py import FixedWindower/AdaptiveBeatWindower")
+        report.ok("contract", "segment_gen.py import FixedWindower/AdaptiveBeatWindower")
 
     registered = dict_assignment_keys(tree, "_SEGMENTERS_BY_CONFIG")
     configs_required = {"FixedWindowingConfig", "AdaptiveWindowingConfig"}
@@ -789,26 +788,26 @@ def check_sg_gen_contract(report: Report) -> None:
     if missing_cfg:
         report.fail(
             "contract",
-            "sg_gen.py chưa đăng ký đủ windowing config",
+            "segment_gen.py chưa đăng ký đủ windowing config",
             "thiếu trong _SEGMENTERS_BY_CONFIG: " + ", ".join(missing_cfg),
         )
     else:
-        report.ok("contract", "sg_gen.py đăng ký Fixed+Adaptive config")
+        report.ok("contract", "segment_gen.py đăng ký Fixed+Adaptive config")
 
     calls = calls_to(tree, "windowing")
     if not calls:
-        report.fail("contract", "sg_gen.py không gọi windowing()")
+        report.fail("contract", "segment_gen.py không gọi windowing()")
         return
     has_scorer = any(
         any(kw.arg == "scorer" for kw in call.keywords) or len(call.args) >= 2
         for call in calls
     )
     if has_scorer:
-        report.ok("contract", "sg_gen.py truyền scorer vào windowing()")
+        report.ok("contract", "segment_gen.py truyền scorer vào windowing()")
     else:
         report.fail(
             "contract",
-            "sg_gen.py gọi windowing() thiếu scorer",
+            "segment_gen.py gọi windowing() thiếu scorer",
             "AdaptiveWindowingConfig yêu cầu scorer; nếu không truyền sẽ ValueError",
         )
 
@@ -1019,7 +1018,7 @@ def check_generation_runner(report: Report) -> None:
         "scripts/run_pipeline.py",
         (
             "src/train/generate_transfusion.py",
-            "src/train/labeling_beat_seq2seq.py",
+            "src/train/label_beat_seq2seq.py",
         ),
         require_labeling=True,
     )
@@ -1151,7 +1150,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         check_preprocessing_config,
         check_beatcnn_contract,
         check_augmentation_contract,
-        check_sg_gen_contract,
+        check_segment_gen_contract,
         check_windowing_factory,
         check_scorer_contract,
         check_classify_contract,

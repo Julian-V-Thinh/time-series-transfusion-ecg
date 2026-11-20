@@ -5,11 +5,10 @@ from typing import List, Tuple
 
 import numpy as np
 
+from scipy.fft import rfft
+from sklearn.decomposition import PCA
 
-# from scipy.fft import rfft
-# from sklearn.decomposition import PCA
-#
-# from src.utils.evaluation import _as_3d
+from src.utils.evaluation import _as_3d
 
 try:
     os.environ.setdefault("KERAS_BACKEND", "torch")
@@ -48,12 +47,165 @@ def compute_mmd(
     return float(mmd_metric(real, fake))
 
 
+def compute_context_fid(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    encoder: Any = None,
+    output_dims: int = 320,
+    hidden_dims: int = 64,
+    depth: int = 10,
+    n_epochs: Optional[int] = None,
+    n_iters: Optional[int] = None,
+    batch_size: int = 16,
+    lr: float = 1e-3,
+    temporal_unit: int = 0,
+    device: Optional[str] = None,
+    eps: float = 1e-6,
+    seed: int = 42,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Context-FID: Fréchet distance between learned context embeddings.
+
+    Following Diffusion-TS, a TS2Vec encoder is fitted on the real series and
+    then used to embed both real and synthetic series. The Context-FID is the
+    squared Fréchet distance between the two embedding distributions.
+
+    If a pretrained ``encoder`` is supplied, it is used directly instead of
+    fitting TS2Vec. Supported encoders are objects exposing ``encode`` (TS2Vec
+    convention), ``transform`` (scikit-learn convention), ``torch.nn.Module``
+    instances or plain callables. This is useful for evaluating with an
+    ECG-specific encoder trained on the downstream task.
+
+    Parameters
+    ----------
+    encoder:
+        Optional pretrained context encoder. When ``None``, TS2Vec is fitted
+        on ``real``.
+    output_dims, hidden_dims, depth, n_epochs, n_iters, batch_size, lr,
+    temporal_unit, device:
+        TS2Vec hyper-parameters (ignored when ``encoder`` is provided).
+    return_details:
+        Return embedding metadata alongside the score.
+
+    References
+    ----------
+    Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable Diffusion for
+        General Time Series Generation. ICLR 2024.
+        https://openreview.net/forum?id=4h1apFjO99
+
+    Yue, Z., Wang, Y., Duan, J., Yang, T., Huang, C., Tong, Y., & Xu, B.
+        (2022). TS2Vec: Towards Universal Representation of Time Series.
+        Proceedings of the AAAI Conference on Artificial Intelligence, 36(8),
+        8980-8987. https://doi.org/10.1609/aaai.v36i8.20881
+
+    Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+        (2017). GANs trained by a two time-scale update rule converge to a
+        local Nash equilibrium. NeurIPS 2017, 6626-6637.
+
+    Implementation follows the MIT-licensed Diffusion-TS implementation:
+        https://github.com/Y-debug-sys/Diffusion-TS
+    """
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+
+    np.random.seed(seed)
+    import torch
+
+    torch.manual_seed(seed)
+
+    if encoder is None:
+        from src.models.ts2vec import TS2Vec
+
+        encoder = TS2Vec(
+            input_dims=int(real.shape[-1]),
+            output_dims=int(output_dims),
+            hidden_dims=int(hidden_dims),
+            depth=int(depth),
+            device=device,
+            lr=float(lr),
+            batch_size=int(batch_size),
+            temporal_unit=int(temporal_unit),
+        )
+        encoder.fit(real, n_epochs=n_epochs, n_iters=n_iters, verbose=False)
+
+    real_embeddings = _encode_context_features(encoder, real, batch_size=batch_size)
+    fake_embeddings = _encode_context_features(encoder, fake, batch_size=batch_size)
+    score = _frechet_distance_from_features(
+        real_embeddings, fake_embeddings, eps=eps
+    )
+
+    if return_details:
+        return {
+            "context_fid": float(score),
+            "embedding_dim": int(real_embeddings.shape[1]),
+            "n_real": int(len(real_embeddings)),
+            "n_synthetic": int(len(fake_embeddings)),
+        }
+    return float(score)
+
+
+def compute_frechet_timeseries_distiance(
+    real: np.ndarray,
+    fake: np.ndarray,
+    *,
+    encoder: Any = None,
+    batch_size: int = 64,
+    eps: float = 1e-6,
+    return_details: bool = False,
+) -> Union[float, Dict[str, Any]]:
+    """Fréchet Time-series Distance (FTD) in an encoder feature space.
+
+    FTD follows the Fréchet Inception Distance recipe for time series: a
+    pretrained (typically ECG-specific) encoder maps each series to a feature
+    vector and the squared Fréchet distance is computed between the real and
+    synthetic feature distributions. When no encoder is supplied, the raw
+    flattened series are used, which reduces FTD to the standard FID on
+    flattened windows.
+
+    References
+    ----------
+    Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+        (2017). GANs trained by a two time-scale update rule converge to a
+        local Nash equilibrium. NeurIPS 2017, 6626-6637.
+
+    Dowson, D. C., & Landau, B. V. (1982). The Fréchet distance between
+        multivariate normal distributions. Journal of Multivariate Analysis,
+        12(3), 450-455. https://doi.org/10.1016/0047-259X(82)90077-X
+
+    Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable Diffusion for
+        General Time Series Generation. ICLR 2024.
+    """
+    real = _as_3d(real, "real")
+    fake = _as_3d(fake, "fake")
+
+    if encoder is not None:
+        real_features = _encode_context_features(
+            encoder, real, batch_size=batch_size
+        )
+        fake_features = _encode_context_features(
+            encoder, fake, batch_size=batch_size
+        )
+        feature_source = "encoder"
+    else:
+        real_features = real.reshape(len(real), -1)
+        fake_features = fake.reshape(len(fake), -1)
+        feature_source = "flatten"
+
+    score = _frechet_distance_from_features(real_features, fake_features, eps=eps)
+    if return_details:
+        return {
+            "ftd": float(score),
+            "feature_source": feature_source,
+            "feature_dim": int(real_features.shape[1]),
+        }
+    return float(score)
+
+
+compute_ftd = compute_frechet_timeseries_distiance
 
 
 
-
-# # distributional temporal and spectral
-#
 # def _covariance_with_regularisation(features: np.ndarray, eps: float = 1e-6) -> np.ndarray:
 #     n_samples, n_features = features.shape
 #     if n_samples < 2:
@@ -119,164 +271,6 @@ def compute_mmd(
 #
 #     return float(np.mean(np.abs(_mean_acf(real) - _mean_acf(fake))))
 #
-#
-#
-# def compute_context_fid(
-#     real: np.ndarray,
-#     fake: np.ndarray,
-#     *,
-#     encoder: Any = None,
-#     output_dims: int = 320,
-#     hidden_dims: int = 64,
-#     depth: int = 10,
-#     n_epochs: Optional[int] = None,
-#     n_iters: Optional[int] = None,
-#     batch_size: int = 16,
-#     lr: float = 1e-3,
-#     temporal_unit: int = 0,
-#     device: Optional[str] = None,
-#     eps: float = 1e-6,
-#     seed: int = 42,
-#     return_details: bool = False,
-# ) -> Union[float, Dict[str, Any]]:
-#     """Context-FID: Fréchet distance between learned context embeddings.
-#
-#     Following Diffusion-TS, a TS2Vec encoder is fitted on the real series and
-#     then used to embed both real and synthetic series. The Context-FID is the
-#     squared Fréchet distance between the two embedding distributions.
-#
-#     If a pretrained ``encoder`` is supplied, it is used directly instead of
-#     fitting TS2Vec. Supported encoders are objects exposing ``encode`` (TS2Vec
-#     convention), ``transform`` (scikit-learn convention), ``torch.nn.Module``
-#     instances or plain callables. This is useful for evaluating with an
-#     ECG-specific encoder trained on the downstream task.
-#
-#     Parameters
-#     ----------
-#     encoder:
-#         Optional pretrained context encoder. When ``None``, TS2Vec is fitted
-#         on ``real``.
-#     output_dims, hidden_dims, depth, n_epochs, n_iters, batch_size, lr,
-#     temporal_unit, device:
-#         TS2Vec hyper-parameters (ignored when ``encoder`` is provided).
-#     return_details:
-#         Return embedding metadata alongside the score.
-#
-#     References
-#     ----------
-#     Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable Diffusion for
-#         General Time Series Generation. ICLR 2024.
-#         https://openreview.net/forum?id=4h1apFjO99
-#
-#     Yue, Z., Wang, Y., Duan, J., Yang, T., Huang, C., Tong, Y., & Xu, B.
-#         (2022). TS2Vec: Towards Universal Representation of Time Series.
-#         Proceedings of the AAAI Conference on Artificial Intelligence, 36(8),
-#         8980-8987. https://doi.org/10.1609/aaai.v36i8.20881
-#
-#     Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
-#         (2017). GANs trained by a two time-scale update rule converge to a
-#         local Nash equilibrium. NeurIPS 2017, 6626-6637.
-#
-#     Implementation follows the MIT-licensed Diffusion-TS implementation:
-#         https://github.com/Y-debug-sys/Diffusion-TS
-#     """
-#     real = _as_3d(real, "real")
-#     fake = _as_3d(fake, "fake")
-#
-#     np.random.seed(seed)
-#     import torch
-#
-#     torch.manual_seed(seed)
-#
-#     if encoder is None:
-#         from src.models.ts2vec import TS2Vec
-#
-#         encoder = TS2Vec(
-#             input_dims=int(real.shape[-1]),
-#             output_dims=int(output_dims),
-#             hidden_dims=int(hidden_dims),
-#             depth=int(depth),
-#             device=device,
-#             lr=float(lr),
-#             batch_size=int(batch_size),
-#             temporal_unit=int(temporal_unit),
-#         )
-#         encoder.fit(real, n_epochs=n_epochs, n_iters=n_iters, verbose=False)
-#
-#     real_embeddings = _encode_context_features(encoder, real, batch_size=batch_size)
-#     fake_embeddings = _encode_context_features(encoder, fake, batch_size=batch_size)
-#     score = _frechet_distance_from_features(
-#         real_embeddings, fake_embeddings, eps=eps
-#     )
-#
-#     if return_details:
-#         return {
-#             "context_fid": float(score),
-#             "embedding_dim": int(real_embeddings.shape[1]),
-#             "n_real": int(len(real_embeddings)),
-#             "n_synthetic": int(len(fake_embeddings)),
-#         }
-#     return float(score)
-#
-#
-# def compute_frechet_timeseries_distiance(
-#     real: np.ndarray,
-#     fake: np.ndarray,
-#     *,
-#     encoder: Any = None,
-#     batch_size: int = 64,
-#     eps: float = 1e-6,
-#     return_details: bool = False,
-# ) -> Union[float, Dict[str, Any]]:
-#     """Fréchet Time-series Distance (FTD) in an encoder feature space.
-#
-#     FTD follows the Fréchet Inception Distance recipe for time series: a
-#     pretrained (typically ECG-specific) encoder maps each series to a feature
-#     vector and the squared Fréchet distance is computed between the real and
-#     synthetic feature distributions. When no encoder is supplied, the raw
-#     flattened series are used, which reduces FTD to the standard FID on
-#     flattened windows.
-#
-#     References
-#     ----------
-#     Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
-#         (2017). GANs trained by a two time-scale update rule converge to a
-#         local Nash equilibrium. NeurIPS 2017, 6626-6637.
-#
-#     Dowson, D. C., & Landau, B. V. (1982). The Fréchet distance between
-#         multivariate normal distributions. Journal of Multivariate Analysis,
-#         12(3), 450-455. https://doi.org/10.1016/0047-259X(82)90077-X
-#
-#     Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable Diffusion for
-#         General Time Series Generation. ICLR 2024.
-#     """
-#     real = _as_3d(real, "real")
-#     fake = _as_3d(fake, "fake")
-#
-#     if encoder is not None:
-#         real_features = _encode_context_features(
-#             encoder, real, batch_size=batch_size
-#         )
-#         fake_features = _encode_context_features(
-#             encoder, fake, batch_size=batch_size
-#         )
-#         feature_source = "encoder"
-#     else:
-#         real_features = real.reshape(len(real), -1)
-#         fake_features = fake.reshape(len(fake), -1)
-#         feature_source = "flatten"
-#
-#     score = _frechet_distance_from_features(real_features, fake_features, eps=eps)
-#     if return_details:
-#         return {
-#             "ftd": float(score),
-#             "feature_source": feature_source,
-#             "feature_dim": int(real_features.shape[1]),
-#         }
-#     return float(score)
-#
-#
-# compute_ftd = compute_frechet_timeseries_distiance
 #
 #
 # # FFT Reconstruction Error — spectral amplitude difference
