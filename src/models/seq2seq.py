@@ -47,7 +47,20 @@ import torch.nn.functional as F
 
 @dataclass
 class BeatSeq2SeqConfig:
-    """Hyper-parameters matching the reference implementation."""
+    """Hyper-parameters matching the reference implementation.
+
+    Args:
+        n_channels: Number of channels in the flattened beat representation.
+        input_depth: Flattened beat length; must be divisible by ``n_channels``.
+        n_classes: Number of heartbeat labels, excluding the ``<GO>`` token.
+        num_units: LSTM hidden size per direction.
+        embed_size: Dimension of the decoder label embedding.
+        bidirectional: Whether the encoder LSTM runs in both directions.
+        dropout: Dropout applied to the convolutional beat embedding.
+        conv_channels: Output channels of the three convolutional stages.
+        kernel_size: Kernel width of each convolution.
+        pool_size: Kernel and stride of the two max-pooling stages.
+    """
 
     n_channels: int = 10
     input_depth: int = 280
@@ -70,6 +83,9 @@ class _SamePadConv1d(nn.Module):
         out_channels: int,
         kernel_size: int,
     ) -> None:
+        """Construct a _SamePadConv1d instance.
+
+        """
         super().__init__()
         self.kernel_size = int(kernel_size)
         self.conv = nn.Conv1d(
@@ -81,6 +97,14 @@ class _SamePadConv1d(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the padded convolution to a 1D signal.
+
+        Args:
+            x: Tensor with shape ``(N, C, L)``.
+
+        Returns:
+            Tensor with shape ``(N, out_channels, L)`` for stride one.
+        """
         total_padding = self.kernel_size - 1
         left = total_padding // 2
         right = total_padding - left
@@ -92,27 +116,20 @@ class _SamePadConv1d(nn.Module):
 class BeatSeq2Seq(nn.Module):
     """Convolutional encoder-decoder for beat-level ECG labelling.
 
-    Parameters
-    ----------
-    n_channels:
-        Number of channels in the flattened beat representation.
-    input_depth:
-        Flattened beat length (``n_channels * beat_length``).
-    n_classes:
-        Number of heartbeat classes. The vocabulary contains one extra ``<GO>``
-        token at index ``n_classes``.
-    num_units:
-        LSTM hidden size per direction.
-    embed_size:
-        Dimension of the decoder label embedding.
-    bidirectional:
-        Use a bidirectional encoder LSTM, as in the paper's experiments.
-    dropout:
-        Dropout applied to the convolutional beat embedding (0 disables it).
-    conv_channels:
-        Output channels of the three convolutional stages.
-    kernel_size, pool_size:
-        Kernel size of each convolution and the two max-pooling stages.
+    Args:
+        n_channels: Number of channels in the flattened beat representation.
+        input_depth: Flattened beat length (``n_channels * beat_length``).
+        n_classes: Number of heartbeat classes. The vocabulary contains one
+            extra ``<GO>`` token at index ``n_classes``.
+        num_units: LSTM hidden size per direction.
+        embed_size: Dimension of the decoder label embedding.
+        bidirectional: Whether to use a bidirectional encoder LSTM, as in the
+            paper's experiments.
+        dropout: Dropout applied to the convolutional beat embedding; zero
+            disables it.
+        conv_channels: Output channels of the three convolutional stages.
+        kernel_size: Kernel width of each convolution.
+        pool_size: Kernel and stride of the two max-pooling stages.
     """
 
     def __init__(
@@ -128,18 +145,35 @@ class BeatSeq2Seq(nn.Module):
         kernel_size: int = 2,
         pool_size: int = 2,
     ) -> None:
+        """Construct a BeatSeq2Seq instance.
+
+        Args:
+            n_channels: Number of channels in the flattened beat representation.
+            input_depth: Flattened beat length (``n_channels * beat_length``).
+            n_classes: Number of heartbeat classes. The vocabulary contains one
+            extra ``<GO>`` token at index ``n_classes``.
+            num_units: LSTM hidden size per direction.
+            embed_size: Dimension of the decoder label embedding.
+            bidirectional: Whether to use a bidirectional encoder LSTM, as in the
+            paper's experiments.
+            dropout: Dropout applied to the convolutional beat embedding; zero
+            disables it.
+            conv_channels: Output channels of the three convolutional stages.
+            kernel_size: Kernel width of each convolution.
+            pool_size: Kernel and stride of the two max-pooling stages.
+        """
         super().__init__()
         if n_channels < 1 or input_depth < 1:
-            raise ValueError("n_channels và input_depth phải dương.")
+            raise ValueError("n_channels and input_depth must be positive.")
         if input_depth % n_channels != 0:
             raise ValueError(
-                "input_depth phải chia hết cho n_channels, "
-                f"nhận {input_depth} và {n_channels}."
+                "input_depth must be divisible by n_channels; "
+                f"got {input_depth} and {n_channels}."
             )
         if n_classes < 1:
-            raise ValueError("n_classes phải >= 1.")
+            raise ValueError("n_classes must be >= 1.")
         if len(conv_channels) != 3:
-            raise ValueError("conv_channels phải có đúng 3 phần tử.")
+            raise ValueError("conv_channels must contain exactly 3 elements.")
 
         self.n_channels = int(n_channels)
         self.input_depth = int(input_depth)
@@ -197,12 +231,25 @@ class BeatSeq2Seq(nn.Module):
         self.output_layer = nn.Linear(self.decoder_units, self.vocab_size)
 
     def _reshape_beats(self, inputs: torch.Tensor) -> Tuple[torch.Tensor, int, int]:
+        """Flatten a batch of beat sequences into individual beats.
+
+        Args:
+            inputs: Tensor with shape ``(B, T, input_depth)`` or
+                ``(B, T, n_channels, beat_length)``.
+
+        Returns:
+            Tuple of the flattened beats ``(B*T, n_channels, beat_length)``,
+            the batch size, and the sequence length.
+
+        Raises:
+            ValueError: If the shape does not match a supported form.
+        """
         if inputs.ndim == 3:
             batch_size, max_time, depth = inputs.shape
             if depth != self.input_depth:
                 raise ValueError(
-                    f"input_depth không khớp: model={self.input_depth}, "
-                    f"nhận {depth}."
+                    f"input_depth mismatch: model={self.input_depth}, "
+                    f"got {depth}."
                 )
             beats = inputs.reshape(
                 batch_size * max_time, self.n_channels, self.beat_length
@@ -211,8 +258,8 @@ class BeatSeq2Seq(nn.Module):
             batch_size, max_time, n_channels, beat_length = inputs.shape
             if n_channels != self.n_channels or beat_length != self.beat_length:
                 raise ValueError(
-                    "Shape beat không khớp: model nhận "
-                    f"({self.n_channels}, {self.beat_length}), nhận "
+                    f"beat shape mismatch: model expects "
+                    f"({self.n_channels}, {self.beat_length}), got "
                     f"({n_channels}, {beat_length})."
                 )
             beats = inputs.reshape(
@@ -220,12 +267,21 @@ class BeatSeq2Seq(nn.Module):
             )
         else:
             raise ValueError(
-                "inputs phải có shape (B, T, input_depth) hoặc "
-                f"(B, T, C, L), nhận {tuple(inputs.shape)}."
+                "inputs must have shape (B, T, input_depth) or "
+                f"(B, T, C, L); got {tuple(inputs.shape)}."
             )
         return beats, int(batch_size), int(max_time)
 
     def _encode(self, inputs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Embed every beat and encode the sequence with the encoder LSTM.
+
+        Args:
+            inputs: Tensor with shape ``(B, T, input_depth)`` or
+                ``(B, T, n_channels, beat_length)``.
+
+        Returns:
+            Final hidden and cell states with shape ``(B, decoder_units)``.
+        """
         beats, batch_size, max_time = self._reshape_beats(inputs)
         features = self.conv(beats)
         features = features.flatten(1)
@@ -244,11 +300,28 @@ class BeatSeq2Seq(nn.Module):
     def forward(
         self, inputs: torch.Tensor, decoder_inputs: torch.Tensor
     ) -> torch.Tensor:
-        """Return per-beat logits ``(batch, max_time, vocab_size)``."""
+        """Predict one label per beat using teacher-forced decoding.
+
+        Args:
+            inputs: Beat sequence with shape ``(B, T, input_depth)`` or
+                ``(B, T, n_channels, beat_length)``.
+            decoder_inputs: Token ids with shape ``(B, T)``; position zero must
+                be ``go_token`` and the rest are previous labels.
+
+        Returns:
+            Logits with shape ``(B, T, vocab_size)``.
+
+        Raises:
+            ValueError: If ``decoder_inputs`` is not a 2D tensor.
+
+        Example:
+            >>> decoder_inputs = model.shift_targets(labels)
+            >>> logits = model(beats, decoder_inputs)
+        """
         if decoder_inputs.ndim != 2:
             raise ValueError(
-                "decoder_inputs phải có shape (B, T), "
-                f"nhận {tuple(decoder_inputs.shape)}."
+                "decoder_inputs must have shape (B, T); "
+                f"got {tuple(decoder_inputs.shape)}."
             )
         hidden, cell = self._encode(inputs)
         embedded = self.embedding(decoder_inputs.long())
@@ -265,11 +338,19 @@ class BeatSeq2Seq(nn.Module):
         start_token: Optional[int] = None,
         return_logits: bool = False,
     ) -> torch.Tensor:
-        """Autoregressively label a beat sequence.
+        """Autoregressively label a beat sequence without teacher forcing.
 
-        Returns predicted token ids with shape ``(batch, max_steps)`` or, when
-        ``return_logits`` is true, logits with shape
-        ``(batch, max_steps, vocab_size)``.
+        Args:
+            inputs: Beat sequence with shape ``(B, T, input_depth)`` or
+                ``(B, T, n_channels, beat_length)``.
+            max_steps: Number of labels to decode; defaults to ``T``.
+            start_token: Token id fed at the first step; defaults to
+                :attr:`go_token`.
+            return_logits: Return raw logits instead of token ids.
+
+        Returns:
+            Token ids with shape ``(B, max_steps)``, or logits with shape
+            ``(B, max_steps, n_classes)`` when ``return_logits`` is true.
         """
         if max_steps is None:
             max_steps = int(inputs.shape[1])
@@ -299,11 +380,22 @@ class BeatSeq2Seq(nn.Module):
         return all_logits.argmax(dim=-1)
 
     def shift_targets(self, targets: torch.Tensor) -> torch.Tensor:
-        """Build teacher-forcing decoder inputs from per-beat labels."""
+        """Build teacher-forcing decoder inputs from per-beat labels.
+
+        Args:
+            targets: Label ids with shape ``(B, T)``.
+
+        Returns:
+            Token ids with shape ``(B, T)`` formed by prepending ``go_token``
+            and dropping the final label.
+
+        Raises:
+            ValueError: If ``targets`` is not a 2D tensor.
+        """
         if targets.ndim != 2:
             raise ValueError(
-                "targets phải có shape (B, T), "
-                f"nhận {tuple(targets.shape)}."
+                "targets must have shape (B, T); "
+                f"got {tuple(targets.shape)}."
             )
         go = torch.full(
             (targets.shape[0], 1),
@@ -320,7 +412,18 @@ class BeatSeq2Seq(nn.Module):
         l2_beta: float = 1e-3,
         class_weights: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Cross-entropy loss plus the reference L2 penalty (``beta=1e-3``)."""
+        """Compute cross-entropy plus the reference L2 penalty.
+
+        Args:
+            logits: Predictions with shape ``(B, T, vocab_size)``.
+            targets: Label ids with shape ``(B, T)``.
+            l2_beta: Weight of the L2 penalty on non-bias parameters; zero
+                disables the penalty.
+            class_weights: Optional per-class weights for cross-entropy.
+
+        Returns:
+            Scalar loss including the weighted L2 term.
+        """
         loss = F.cross_entropy(
             logits.reshape(-1, self.vocab_size),
             targets.reshape(-1).long(),
@@ -337,13 +440,31 @@ class BeatSeq2Seq(nn.Module):
 
 
 def _config_value(cfg: Any, name: str, default: Any) -> Any:
+    """Read a configuration field from a dict or an object.
+
+    Args:
+        cfg: Mapping or object holding configuration values.
+        name: Field name to look up.
+        default: Value returned when the field is absent.
+
+    Returns:
+        The configured value or ``default``.
+    """
     if isinstance(cfg, dict):
         return cfg.get(name, default)
     return getattr(cfg, name, default)
 
 
 def build_seq2seq(cfg: Any = None) -> BeatSeq2Seq:
-    """Create a :class:`BeatSeq2Seq` from a config object or dict."""
+    """Create a :class:`BeatSeq2Seq` from a config object or dict.
+
+    Args:
+        cfg: Mapping or object with fields matching :class:`BeatSeq2SeqConfig`.
+            When omitted, the dataclass defaults are used.
+
+    Returns:
+        A newly constructed model.
+    """
     if cfg is None:
         return BeatSeq2Seq()
     return BeatSeq2Seq(

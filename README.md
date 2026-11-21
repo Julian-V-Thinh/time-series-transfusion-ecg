@@ -1,107 +1,126 @@
 # Blitzkrieg
 
-Pipeline ECG MIT-BIH: sinh tín hiệu (GN) + phân loại nhịp BeatCNN dùng cho
-adaptive windowing.
+ECG pipeline on MIT-BIH: signal generation (GN) plus BeatCNN beat
+classification used for adaptive windowing.
 
-## Tổ chức
+## Layout
 
-| Thư mục | Vai trò |
+| Directory | Role |
 |---|---|
-| `configs/` | cấu hình dataset, tiền xử lý/windowing, augmentation |
-| `src/data/loader/` | loader cho luồng CF (`loader_cf`) và GN (`loader_gn`) |
-| `src/data/preprocessing/` | lọc, chuẩn hoá, tạo mẫu VB/NVB (`augmentation`) |
-| `src/data/segmentation/` | segmentation (`segment_gen`) + windowing (`windowing/`) |
-| `src/data/labeling/` | dữ liệu & inference cho seq2seq label model |
-| `configs/model.py` | registry + tham số của 3 phiên bản BeatCNN (`ARCH_SPECS`) |
-| `src/models/beatcnn/` | BeatCNN tách theo phiên bản: `v0_paper`, `v1_paper_bn`, `v2_resnet`; `base.py` (I/O chung) |
+| `configs/` | Dataset, preprocessing/windowing and augmentation configuration |
+| `src/data/loader/` | Loaders for the CF (`loader_cf`) and GN (`loader_gn`) flows |
+| `src/data/preprocessing/` | Filtering, standardization and VB/NVB sample augmentation |
+| `src/data/segmentation/` | Segmentation (`segment_gen`) and windowing (`windowing/`) |
+| `src/data/labeling/` | Data and inference for the seq2seq label model |
+| `configs/model.py` | Registry and parameters of the three BeatCNN versions (`ARCH_SPECS`) |
+| `src/models/beatcnn/` | BeatCNN split by version: `v0_paper`, `v1_paper_bn`, `v2_resnet`; `base.py` holds shared I/O |
 | `src/models/` | `seq2seq`, `transfusion`, `downstream`, `ts2vec` |
-| `src/train/` | entrypoint train theo từng model |
-| `src/evaluation/` | `evl_clf` (BeatCNN), `evl_gen` (GN) + `metrics/` |
-| `src/utils/` | tiện ích dùng chung (`scores.py` nối CNN ↔ windowing) |
-| `scripts/` | orchestrator pipeline và checker contract |
+| `src/train/` | Training entry point per model |
+| `src/evaluation/` | `evl_clf` (BeatCNN), `evl_gen` (GN) and `metrics/` |
+| `src/utils/` | Shared utilities (`scores.py` connects the CNN to windowing) |
+| `scripts/` | Pipeline orchestrators and the contract checker |
 
-## Kiến trúc BeatCNN (versioning)
+## Code conventions
 
-Mỗi kiến trúc nằm ở một file riêng; `v0` là paper gốc:
+- All code-facing text (exceptions, CLI help, status messages, plot labels,
+  artifact values) is English. Comments may be bilingual: the English line
+  comes first, followed by `# Vietnamese: ...` when extra explanation helps.
+- Functions and classes use Google-style docstrings (summary, `Args:`,
+  `Returns:`, `Raises:`) with an optional final `Note (Vietnamese):` paragraph.
+- Runtime messages go through `src/utils/logging_utils.py`. Use
+  `log(scope, message)` (or `get_logger(scope)`) with a short scope such as
+  `"pipeline"` or `"train"`. Each line is emitted once, in the format
+  `timestamp | LEVEL | scope | message`; do not repeat the scope, level or
+  timestamp inside the message and do not print the same event twice.
 
-| Version | Alias chấp nhận | File | Kiến trúc |
+## BeatCNN architecture (versioning)
+
+Each architecture lives in its own file; `v0` is the original paper.
+
+| Version | Accepted aliases | File | Architecture |
 |---|---|---|---|
 | `v0` | `paper`, `niroshana`, `v0_paper` | `src/models/beatcnn/v0_paper.py` | Niroshana et al., Sci. Rep. 13:11039, 2023 - 5×(Conv-ReLU-Pool) |
-| `v1` | `paper_bn`, `v1_paper_bn` | `src/models/beatcnn/v1_paper_bn.py` | v0 + BatchNorm sau mỗi conv |
-| `v2` | `resnet`, `v2_resnet` | `src/models/beatcnn/v2_resnet.py` | ResNet pre-act + SE + kênh vị trí |
+| `v1` | `paper_bn`, `v1_paper_bn` | `src/models/beatcnn/v1_paper_bn.py` | v0 + BatchNorm after each convolution |
+| `v2` | `resnet`, `v2_resnet` | `src/models/beatcnn/v2_resnet.py` | Pre-activation ResNet + SE + position channels |
 
-API cũ vẫn dùng được: `from src.models.beatcnn import build_model, load_checkpoint`.
-Chạy train với `--arch v0` (hoặc `--arch paper`) để chọn phiên bản.
+The legacy API still works: `from src.models.beatcnn import build_model, load_checkpoint`.
+Select a version with `--arch v0` (or `--arch paper`).
 
-Thông số được lưu tự động để so sánh:
+Parameters are saved automatically for comparison:
 
-- `artifacts/beatcnn/architecture_params.json`: hyperparameter + số tham số của **mọi** phiên bản.
-- `artifacts/beatcnn/train_params.json`: bổ sung `arch_version`, `arch_name`, `arch_reference`, `arch_params`, `n_params` của phiên bản đã train.
-- Checkpoint `cnn_fold*.pt`: lưu thêm trường `version` (checkpoint cũ vẫn đọc được).
+- `artifacts/beatcnn/architecture_params.json`: hyperparameters and parameter
+  counts for **every** version.
+- `artifacts/beatcnn/train_params.json`: additionally `arch_version`,
+  `arch_name`, `arch_reference`, `arch_params` and `n_params` for the trained
+  version.
+- Checkpoint `cnn_fold*.pt`: additionally stores a `version` field; older
+  checkpoints remain readable.
 
 ```bash
-# Bảng so sánh (in ra stdout và ghi architecture_comparison.md)
+# Comparison table (printed to stdout and written to architecture_comparison.md)
 python scripts/compare_beatcnn_archs.py
-# So sánh nhiều lần train, mỗi lần ở một thư mục riêng
+# Compare several training runs, each in its own directory
 python scripts/compare_beatcnn_archs.py --runs artifacts/beatcnn_v0 artifacts/beatcnn_v1 artifacts/beatcnn_v2
 ```
 
-## Chạy
+## Running
 
 ```bash
-# BeatCNN: train classification rồi đánh giá adaptive windowing
+# BeatCNN: train the classifier, then evaluate adaptive windowing
 python scripts/run_beat_cnn_pipeline.py all --epochs 15 --k 10
-# hoặc: python main.py beat-cnn all --epochs 15 --k 10
+# or: python main.py beat-cnn all --epochs 15 --k 10
 
-# Pipeline sinh (GN), dùng checkpoint BeatCNN nếu muốn adaptive windowing
+# Generation (GN) pipeline; reuse the BeatCNN checkpoint for adaptive windowing
 python scripts/run_pipeline.py segment --windowing adaptive \
   --cnn_checkpoint artifacts/beatcnn/cnn_fold0.pt
 python scripts/run_pipeline.py all --epochs 5 --seq_len 512
-# hoặc: python main.py all --epochs 5 --seq_len 512
+# or: python main.py all --epochs 5 --seq_len 512
 
-# Kiểm tra contract sau khi đổi cấu trúc
+# Check the pipeline contract after structural changes
 python scripts/check_pipeline.py
 ```
 
-State giữa các stage: `artifacts/beatcnn_pipeline_state.json` (CF) và
-`artifacts/pipeline_state.json` (GN).
+Inter-stage state is stored in `artifacts/beatcnn_pipeline_state.json` (CF)
+and `artifacts/pipeline_state.json` (GN).
 
-## Adaptive RR-interval segmentation (giả lập bằng Hamilton-Tompkins)
+## Adaptive RR-interval segmentation (Hamilton-Tompkins simulation)
 
-Vì checkpoint BeatCNN chưa dùng được để làm `f^p()/f^c()`, đỉnh R được phát
-hiện bằng Hamilton-Tompkins rồi đưa vào segmenter. So với bản Niroshana 2023
-trong `adwin.py` (cắt **quanh một R**), bản mới cắt **toàn bộ đoạn RR**:
+Because the BeatCNN checkpoint is not yet usable as `f^p()/f^c()`, R-peaks are
+detected with Hamilton-Tompkins and passed to the segmenter. Compared with the
+Niroshana 2023 version in `adwin.py` (which cuts **around one R-peak**), the new
+version cuts **the whole RR interval**:
 
 ```
 legacy:  [R - ceil(C̄·η_delta·η_ar), R + ceil(C̄·η_delta·(1-η_ar))]
 RR:      [R_i - ceil(η_l·C̄), R_{i+1} + ceil(η_r·C̄)]
 ```
 
-Cơ chế thích ứng giữ nguyên: C̄ = trung bình trượt `K`RR hợp lệ, khoảng chấp
-nhận `[η_cmin·C̄, η_cmax·C̄]`, RR quá dài thì cắt bằng C̄ cũ và **không** cập
-nhật C̄ (xử lý trường hợp sót R). `segments_I` dùng C̄ sau cập nhật,
-`segments_II` dùng C̄ trước cập nhật.
+The adaptation mechanism is unchanged: C̄ is the moving average of `K` valid
+RR intervals, the acceptance range is `[η_cmin·C̄, η_cmax·C̄]`, and an overly
+long RR uses the previous C̄ **without** updating it (handling a missed R).
+`segments_I` uses C̄ after the update, `segments_II` uses C̄ before it.
 
-| File | Vai trò |
+| File | Role |
 |---|---|
-| `src/data/segmentation/windowing/rpeak_detector.py` | `HamiltonTompkinsDetector`: band-pass 5-15 Hz → derivative → square → integration 150 ms → ngưỡng SPKI/NPKI + refractory + search-back |
+| `src/data/segmentation/windowing/rpeak_detector.py` | `HamiltonTompkinsDetector`: 5-15 Hz band-pass -> derivative -> square -> 150 ms integration -> SPKI/NPKI threshold + refractory + search-back |
 | `src/data/segmentation/windowing/adwin_rr.py` | `AdaptiveRRIntervalSegmenter`, `AdaptiveRRWindower`, `legacy_rpeak_bounds` |
-| `scripts/run_rr_adaptive.py` | chạy thử + so sánh với bản R-centered + evaluation theo annotation |
+| `scripts/run_rr_adaptive.py` | Trial run and comparison with the R-centered version, evaluated against annotations |
 
 ```bash
-# Chạy trên 6 record, lưu JSON + ảnh minh hoạ
+# Run on six records, save JSON and example plots
 python scripts/run_rr_adaptive.py --records 100 101 103 105 111 113 \
   --plot_dir artifacts/rr_adaptive/plots
 
-# Chỉ dùng RR, đổi biên trái/phải (η_l, η_r), cắt bớt tín hiệu
+# RR only, adjust left/right margins (η_l, η_r), truncate the signal
 python scripts/run_rr_adaptive.py --records 100 --no_legacy \
   --eta_l 0.25 --eta_r 0.25 --max_samples 360000
 ```
 
-Kết quả: `artifacts/rr_adaptive/rr_adaptive_eval.json` (số liệu từng record +
-summary) và `artifacts/rr_adaptive/plots/<record>_rr_adaptive.png` (nếu truyền
-`--plot_dir`). Script in ra độ chính xác phát hiện R, số cửa sổ, độ dài trung
-bình, tỷ lệ annotation R nằm trong cửa sổ và IoU với RR reference từ annotation.
+Results: `artifacts/rr_adaptive/rr_adaptive_eval.json` (per-record metrics plus
+summary) and `artifacts/rr_adaptive/plots/<record>_rr_adaptive.png` (when
+`--plot_dir` is provided). The script reports R-peak detection accuracy, the
+number of windows, mean window length, the fraction of annotated R-peaks inside
+a window, and IoU against the annotation-derived RR reference.
 
 ```python
 from src.data.segmentation.windowing import (
@@ -109,20 +128,19 @@ from src.data.segmentation.windowing import (
 )
 
 seg = AdaptiveRRIntervalSegmenter(fs=360, eta_l=0.25, eta_r=0.25)
-res = seg.segment_signal(ecg_1d)          # hoặc seg.segment_rpeaks(peaks, len(ecg))
-spans = res.segments_I                    # [(start, end), ...] theo đoạn RR
+res = seg.segment_signal(ecg_1d)          # or seg.segment_rpeaks(peaks, len(ecg))
+spans = res.segments_I                    # [(start, end), ...] per RR interval
 windows, spans = AdaptiveRRWindower(seg, method="I").apply(ecg_2d)
 ```
 
+## Status
 
-## Trạng thái
+- Fixed segments (512 samples), training and seq2seq labeling: available in the pipeline.
+- Adaptive segmentation (Hamilton-Tompkins in place of `f^p()/f^c()`): see above.
+- BeatCNN: three architectures (`v0` paper, `v1` +BatchNorm, `v2` ResNet/SE).
+- TS2vec: not implemented.
 
-- Fixed segment (512 mẫu), training + labeling seq2seq: đã có trong pipeline.
-- Adaptive segment (Hamilton-Tompkins thay `f^p()/f^c()`): xem mục ở trên.
-- BeatCNN: 3 kiến trúc (`v0` paper, `v1` +BatchNorm, `v2` ResNet/SE).
-- TS2vec: chưa hiện thực.
-
-Kiểm tra tính nhất quán cấu trúc sau mỗi lần đổi file/import:
+Check structural consistency after each file/import change:
 
 ```bash
 python scripts/check_pipeline.py

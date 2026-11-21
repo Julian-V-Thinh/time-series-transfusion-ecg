@@ -1,19 +1,23 @@
-"""Tiền xử lý dữ liệu cho mô hình sinh (GN).
+"""Data preparation for the generative model (GN).
 
-Luồng cho mỗi record::
+Per-record pipeline::
 
     load_raw_record
-        -> preprocess_record (band-pass + min-max theo từng lead)
-        -> windower.apply (cắt cửa sổ)
-        -> trace (record_id, span, thống kê scaler)
+        -> preprocess_record (band-pass + per-lead min-max scaling)
+        -> windower.apply (window cutting)
+        -> trace (record_id, span, scaler statistics)
 
-Sau khi xử lý toàn bộ train/test: shuffle -> lưu artifacts
-(``train.npy``, ``test.npy``, ``*_trace.csv``, ``metadata.json``).
+After all train/test records are processed, both splits are shuffled and the
+artifacts are written (``train.npy``, ``test.npy``, ``*_trace.csv``,
+``metadata.json``).
 
+Note (Vietnamese): Mỗi record đi qua các bước trên; sau đó shuffle và lưu
+artifacts. Trace ghi lại span và thông số scaler của từng cửa sổ.
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from datetime import datetime
@@ -39,6 +43,7 @@ from src.data.segmentation.windowing import (
     FixedWindower,
     windowing,
 )
+from src.utils.logging_utils import log
 from src.utils.scores import build_beat_scorer
 from src.utils.utils import (
     build_run_folder_name,
@@ -49,11 +54,20 @@ from src.utils.utils import (
 
 
 class BaseSegmentation:
-    """Gom các bước tiền xử lý + cắt cửa sổ cho một dataset."""
+    """Combine preprocessing and windowing into one dataset pipeline."""
 
     _expected_windower: type[BaseWindower] | None = None
 
     def __init__(self, cfg: ProcessingPipeline):
+        """Initialize the segmenter and the windower selected by ``cfg``.
+
+        Args:
+            cfg: Full processing pipeline configuration.
+
+        Raises:
+            TypeError: If the configuration yields a windower that is not of
+                the type expected by this segmenter subclass.
+        """
         self.cfg = cfg
         self.ds = cfg.dataset_cfg
         self.bf = cfg.bandpass_filter_cfg
@@ -65,20 +79,28 @@ class BaseSegmentation:
             self._windower, self._expected_windower
         ):
             raise TypeError(
-                f"{type(self).__name__} yêu cầu windower "
-                f"{self._expected_windower.__name__}, nhận "
+                f"{type(self).__name__} requires windower "
+                f"{self._expected_windower.__name__}, got "
                 f"{type(self._windower).__name__}"
             )
 
     def _build_scorer(self):
-        """Windower nào cần f^p() thì override; fixed windowing trả None."""
+        """Return ``None``; windowers needing ``f^p()`` override this hook."""
         return None
 
     def _preprocess(
         self,
         signals: np.ndarray,
     ) -> Tuple[np.ndarray, Any]:
-        """(T, leads) -> (processed (T, leads), scaler)."""
+        """Band-pass filter and scale a raw record.
+
+        Args:
+            signals: Raw record with shape ``(T, leads)``.
+
+        Returns:
+            A pair ``(processed, scaler)`` where ``processed`` keeps the input
+            shape and ``scaler`` holds the per-lead min-max statistics.
+        """
         return preprocess_record(
             signal=signals,
             lowcut=self.bf.lowcut,
@@ -92,6 +114,14 @@ class BaseSegmentation:
         self,
         processed: np.ndarray,
     ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+        """Cut one preprocessed record into windows.
+
+        Args:
+            processed: Preprocessed record with shape ``(T, leads)``.
+
+        Returns:
+            The cut windows and their half-open ``(start, end)`` spans.
+        """
         return self._windower.apply(processed)
 
     @staticmethod
@@ -102,6 +132,18 @@ class BaseSegmentation:
         spans: List[Tuple[int, int]],
         start_idx: int,
     ) -> List[Dict[str, Any]]:
+        """Build CSV trace rows for the windows of a single record.
+
+        Args:
+            rec_id: Record identifier.
+            lead_names: Names of the leads in the record.
+            scaler: Fitted scaler holding per-lead min/max statistics.
+            spans: Half-open ``(start, end)`` sample spans for each window.
+            start_idx: Global segment index assigned to the first window.
+
+        Returns:
+            One trace row per window, in the same order as ``spans``.
+        """
         leads = "|".join(map(str, lead_names))
         mins = "|".join(f"{v:.6f}" for v in scaler.data_min_)
         maxs = "|".join(f"{v:.6f}" for v in scaler.data_max_)
@@ -124,6 +166,17 @@ class BaseSegmentation:
         record_ids: List[str],
         desc: str,
     ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+        """Process every listed record and stack the resulting windows.
+
+        Args:
+            record_ids: Identifiers of the records to process.
+            desc: Progress-bar description, e.g. ``"FixedSegmentation/train"``.
+
+        Returns:
+            A pair ``(windows, trace)``. ``windows`` is the concatenation of
+            all per-record windows (empty when none were produced), and
+            ``trace`` holds one row per window.
+        """
         all_windows: List[np.ndarray] = []
         trace: List[Dict[str, Any]] = []
 
@@ -138,7 +191,11 @@ class BaseSegmentation:
                 processed, scaler = self._preprocess(raw_signals)
                 windows, spans = self._window_record(processed)
             except Exception as exc:
-                print(f"[ERROR][skip] {rec_id}: {type(exc).__name__}: {exc}")
+                log(
+                    "segment",
+                    f"Skipping record {rec_id}: {type(exc).__name__}: {exc}",
+                    logging.ERROR,
+                )
                 continue
 
             if len(windows) == 0:
@@ -160,22 +217,31 @@ class BaseSegmentation:
         return np.concatenate(all_windows, axis=0), trace
 
     def run(self) -> Tuple[np.ndarray, np.ndarray, str]:
+        """Preprocess both splits, shuffle them and save the artifacts.
+
+        Returns:
+            A triple ``(train, test, save_dir)`` with the shuffled window
+            arrays and the directory where the artifacts were written.
+
+        Raises:
+            RuntimeError: If either split contains no windows.
+        """
         cls = type(self).__name__
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-        print("================== START PRE-PROCESSING ==================")
-        print(f"[{cls}] Dataset: {self.ds.dataset_name} (fs={self.ds.fs} Hz)")
+        log("segment", "Start preprocessing.")
+        log("segment", f"{cls}: dataset={self.ds.dataset_name}, fs={self.ds.fs} Hz")
 
-        print(f"[{cls}] TRAIN — {len(self.ds.train_records)} records")
+        log("segment", f"{cls}: TRAIN - {len(self.ds.train_records)} records")
         train, train_trace = self._build_split(self.ds.train_records, f"{cls}/train")
 
-        print(f"[{cls}] TEST  — {len(self.ds.test_records)} records")
+        log("segment", f"{cls}: TEST - {len(self.ds.test_records)} records")
         test, test_trace = self._build_split(self.ds.test_records, f"{cls}/test")
 
         if len(train) == 0 or len(test) == 0:
             raise RuntimeError(
-                f"Split rỗng (train={train.shape}, test={test.shape}); "
-                "kiểm tra records / seq_len / data_dir."
+                f"Empty split (train={train.shape}, test={test.shape}); "
+                "check records, seq_len and data_dir."
             )
 
         if self.s.shuffle:
@@ -202,32 +268,37 @@ class BaseSegmentation:
             timestamp=timestamp,
         )
 
-        print("================== END PRE-PROCESSING ==================")
-        print(f"[{cls}] Done — train={train.shape}  test={test.shape}")
-        print(f"Path saved: {save_dir}")
+        log("segment", "Preprocessing finished.")
+        log("segment", f"{cls}: train={train.shape}, test={test.shape}")
+        log("segment", f"Artifacts saved to: {save_dir}")
         return train, test, save_dir
 
 
 class FixedSegmentation(BaseSegmentation):
-    """Segmentation dùng cửa sổ cố định."""
+    """Segmentation using fixed-length windows."""
 
     _expected_windower = FixedWindower
 
 
 class AdaptiveSegmentation(BaseSegmentation):
-    """Segmentation theo nhịp; f^p() là BeatCNN tại ``checkpoint``."""
+    """Beat-adaptive segmentation; ``f^p()`` is BeatCNN at ``checkpoint``."""
 
     _expected_windower = AdaptiveBeatWindower
 
     def _build_scorer(self):
+        """Build a BeatCNN scorer from the configured checkpoint.
+
+        Raises:
+            ValueError: If no BeatCNN checkpoint has been configured.
+        """
         cfg = self.w
         if not cfg.checkpoint:
             raise ValueError(
-                "Adaptive windowing cần checkpoint BeatCNN. Truyền "
+                "Adaptive windowing requires a BeatCNN checkpoint. Pass "
                 "AdaptiveWindowingConfig(checkpoint='artifacts/beatcnn/cnn_fold0.pt'). "
-                "Chạy `python scripts/run_beat_cnn_pipeline.py train` trước."
+                "Run `python scripts/run_beat_cnn_pipeline.py train` first."
             )
-        print(f"[SEGMENT] BeatCNN checkpoint={cfg.checkpoint} arch={cfg.arch}")
+        log("segment", f"BeatCNN checkpoint={cfg.checkpoint}, arch={cfg.arch}")
         return build_beat_scorer(cfg.checkpoint, cfg.arch)
 
 
@@ -238,23 +309,40 @@ _SEGMENTERS_BY_CONFIG: Dict[type, type] = {
 
 
 def segment(cfg: ProcessingPipeline) -> BaseSegmentation:
-    """Chọn segmentation phù hợp với ``cfg.windowing_cfg``."""
+    """Select the segmenter matching ``cfg.windowing_cfg``.
+
+    Args:
+        cfg: Full processing pipeline configuration.
+
+    Returns:
+        An initialized segmenter for the configured windowing type.
+
+    Raises:
+        ValueError: If no segmenter is registered for the windowing config.
+    """
     w_cfg = cfg.windowing_cfg
     for win_cfg_type, seg_cls in _SEGMENTERS_BY_CONFIG.items():
         if isinstance(w_cfg, win_cfg_type):
-            print(f"[SEGMENT] cfg={type(w_cfg).__name__} -> {seg_cls.__name__}")
+            log("segment", f"cfg={type(w_cfg).__name__} -> {seg_cls.__name__}")
             return seg_cls(cfg)
 
     registered = ", ".join(c.__name__ for c in _SEGMENTERS_BY_CONFIG)
     raise ValueError(
-        f"Chưa có segmentation cho windowing_cfg={type(w_cfg).__name__} "
+        f"No segmentation registered for windowing_cfg={type(w_cfg).__name__} "
         f"(method='{getattr(w_cfg, 'method', '?')}'). "
-        f"Đã đăng ký: {registered}"
+        f"Registered segmenters: {registered}"
     )
 
 
 def run_segmentation(cfg: ProcessingPipeline) -> Tuple[np.ndarray, np.ndarray, str]:
-    """Chọn segmentation rồi chạy toàn bộ pipeline tiền xử lý."""
+    """Select the configured segmenter and run the full preprocessing pipeline.
+
+    Args:
+        cfg: Full processing pipeline configuration.
+
+    Returns:
+        A triple ``(train, test, save_dir)``; see :meth:`BaseSegmentation.run`.
+    """
     return segment(cfg).run()
 
 

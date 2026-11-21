@@ -1,3 +1,5 @@
+"""Factories that turn multi-lead ECG records into training windows."""
+
 from __future__ import annotations
 
 from configs.preprocessing import (
@@ -5,6 +7,8 @@ from configs.preprocessing import (
     BaseWindowingConfig,
     FixedWindowingConfig,
 )
+from src.utils.logging_utils import log
+
 from .adwin import AdaptiveBeatWindower, AdaptiveWindowSegmenter
 from .adwin_rr import (
     AdaptiveRRIntervalSegmenter,
@@ -35,26 +39,38 @@ __all__ = [
 
 
 def windowing(cfg: BaseWindowingConfig, *, scorer=None) -> BaseWindower:
-    """Trả về windower tương ứng với ``windowing_cfg``."""
+    """Create the windower that matches the given configuration.
+
+    Args:
+        cfg: Fixed or adaptive windowing configuration.
+        scorer: Beat-probability scorer required by adaptive windowing.
+
+    Returns:
+        A windower instance ready to cut records into windows.
+
+    Raises:
+        ValueError: If the config type is unsupported, or adaptive windowing
+            is requested without a scorer.
+    """
     if isinstance(cfg, FixedWindowingConfig):
-        print(
-            f"[WINDOWING] method={cfg.method} "
-            f"seq_len={cfg.seq_len} stride={cfg.stride}"
+        log(
+            "windowing",
+            f"method={cfg.method}, seq_len={cfg.seq_len}, stride={cfg.stride}",
         )
         return HardFixedWindowing(seq_len=cfg.seq_len, stride=cfg.stride)
-
 
     if isinstance(cfg, AdaptiveWindowingConfig):
         if scorer is None:
             raise ValueError(
-                "Adaptive windowing cần `scorer` (BeatCNN/CNNBeatScorer). "
-                "Truyền scorer hoặc dùng scripts/run_cf_adaptive.py cho luồng CF."
+                "Adaptive windowing requires a `scorer` (BeatCNN/CNNBeatScorer). "
+                "Provide a scorer or use scripts/run_cf_adaptive.py for the CF pipeline."
             )
         segmenter = AdaptiveWindowSegmenter(scorer=scorer, **cfg.segmenter_kwargs())
-        print(
-            f"[WINDOWING] method=adaptive boundary={cfg.boundary_method} "
-            f"checkpoint={cfg.checkpoint or 'none'}"
+        log(
+            "windowing",
+            f"method=adaptive, boundary={cfg.boundary_method}, "
+            f"checkpoint={cfg.checkpoint or 'none'}",
         )
         return AdaptiveBeatWindower(segmenter, method=cfg.boundary_method)
 
-    raise ValueError(f"Chưa hỗ trợ windowing config: {type(cfg).__name__}")
+    raise ValueError(f"Unsupported windowing config: {type(cfg).__name__}")

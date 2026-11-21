@@ -1,15 +1,17 @@
-"""BeatCNN - một file cho mỗi phiên bản kiến trúc.
+"""BeatCNN model registry with one file per architecture version.
 
-    v0_paper.py     : paper gốc Niroshana et al., Sci. Rep. 13:11039, 2023
-    v1_paper_bn.py  : paper + BatchNorm
-    v2_resnet.py    : ResNet pre-activation + SE + positional channel
+    v0_paper.py     : original paper by Niroshana et al., Sci. Rep. 13:11039, 2023
+    v1_paper_bn.py  : paper architecture plus BatchNorm
+    v2_resnet.py    : pre-activation ResNet with SE and positional channel
 
-API công khai (``build_model``, ``save_checkpoint``, ``load_checkpoint``, ...)
-được giữ nguyên so với file ``beatcnn.py`` cũ để không phải đổi pipeline.
+The public API (``build_model``, ``save_checkpoint``, ``load_checkpoint``, ...)
+is kept unchanged from the legacy ``beatcnn.py`` module so existing pipelines
+do not need to be updated. Per-version parameters live in ``configs/model.py``
+(``ARCH_SPECS``); call ``save_architecture_params(path)`` during training to
+record a JSON snapshot for cross-architecture comparisons.
 
-Tham số của từng phiên bản nằm tập trung trong ``configs/model.py`` (``ARCH_SPECS``).
-Gọi ``save_architecture_params(path)`` khi train để ghi file JSON dùng cho
-việc so sánh giữa các kiến trúc.
+Note (Vietnamese): Giữ nguyên API công khai để không phải sửa pipeline; tham số
+nằm trong ARCH_SPECS.
 """
 
 from __future__ import annotations
@@ -67,14 +69,21 @@ _MODEL_CLASSES = {
 
 
 def build_model(arch: str | ArchSpec | BeatCNNConfig = "paper", **overrides: Any) -> BeatNet:
-    """Factory tạo BeatCNN theo tên version/arch hoặc theo config.
+    """Build a BeatCNN from a version name, arch spec, or configuration.
 
-    Tên được chấp nhận: ``v0``/``v0_paper``/``paper``/``niroshana``,
-    ``v1``/``v1_paper_bn``/``paper_bn``, ``v2``/``v2_resnet``/``resnet``.
+    Accepted names are ``v0``/``v0_paper``/``paper``/``niroshana``,
+    ``v1``/``v1_paper_bn``/``paper_bn``, and ``v2``/``v2_resnet``/``resnet``.
+
+    Args:
+        arch: Architecture name, :class:`ArchSpec`, or :class:`BeatCNNConfig`.
+        **overrides: Field values that override the resolved configuration.
+
+    Returns:
+        The constructed model in its default (untrained) state.
     """
     if isinstance(arch, BeatCNNConfig):
         overrides = {**arch.to_dict(), **overrides}
-    # arch do registry quyết định; tránh lặp tham số khi gọi from_arch.
+    # The registry decides the arch, so drop it to avoid duplicate kwargs in from_arch.
     overrides.pop("arch", None)
     spec = resolve_spec(arch)
     cfg = BeatCNNConfig.from_arch(spec.arch, **overrides)
@@ -82,7 +91,15 @@ def build_model(arch: str | ArchSpec | BeatCNNConfig = "paper", **overrides: Any
 
 
 def architecture_params(with_param_count: bool = True) -> dict[str, Any]:
-    """Toàn bộ hyperparameter + số tham số của các phiên bản (để so sánh)."""
+    """Collect hyperparameters and parameter counts for every variant.
+
+    Args:
+        with_param_count: Whether to instantiate each model and add its
+            parameter count under the ``n_params`` key.
+
+    Returns:
+        Mapping from version name to an architecture-parameters dictionary.
+    """
     result = arch_specs_to_dict()
     if with_param_count:
         for version, spec in result.items():
@@ -91,12 +108,20 @@ def architecture_params(with_param_count: bool = True) -> dict[str, Any]:
 
 
 def save_architecture_params(path: str | Path, with_param_count: bool = True) -> Path:
-    """Ghi snapshot tham số kiến trúc ra JSON (dùng để so sánh các lần chạy)."""
+    """Write an architecture snapshot to JSON for run-to-run comparison.
+
+    Args:
+        path: Destination file path.
+        with_param_count: Whether to include instantiated parameter counts.
+
+    Returns:
+        The resolved path of the file that was written.
+    """
     payload = {
         "schema": 1,
         "io_contract": {
             "input": {"shape": [1, INPUT_LEN], "dtype": "float32",
-                      "note": "đã căn giữa + min-max [0, 1]"},
+                      "note": "centred and min-max scaled to [0, 1]"},
             "output": {"shape": [1, NUM_CLASSES], "labels": {str(NVB): "NVB", str(VB): "VB"}},
         },
         "architectures": architecture_params(with_param_count=with_param_count),
@@ -108,7 +133,13 @@ def save_architecture_params(path: str | Path, with_param_count: bool = True) ->
 
 
 def save_checkpoint(model: BeatNet, path: str | Path, **meta: Any) -> None:
-    """Lưu checkpoint kèm version/arch/config để khôi phục đúng kiến trúc."""
+    """Save a checkpoint with version, arch, and config metadata.
+
+    Args:
+        model: Model whose state dict is stored.
+        path: Destination file path.
+        **meta: Extra metadata stored under the ``meta`` key.
+    """
     payload = {
         "format": 1,
         "version": getattr(model, "version", "v0"),
@@ -121,7 +152,20 @@ def save_checkpoint(model: BeatNet, path: str | Path, **meta: Any) -> None:
 
 
 def load_checkpoint(path: str | Path, map_location: Any = "cpu") -> BeatNet:
-    """Tải checkpoint BeatCNN (hỗ trợ cả format cũ chỉ có state_dict thô)."""
+    """Load a checkpoint, including legacy files with a raw state dict only.
+
+    Args:
+        path: Checkpoint file path.
+        map_location: Device mapping passed to :func:`torch.load`.
+
+    Returns:
+        The reconstructed model with checkpoint weights loaded.
+
+    Raises:
+        ValueError: If a raw state dict does not identify its architecture.
+
+    Note (Vietnamese): Checkpoint cũ chỉ có state_dict thì mặc định dùng v0.
+    """
     obj = torch.load(str(path), map_location=map_location, weights_only=True)
     if "state_dict" not in obj:
         model = ECGBeatCNN()
@@ -129,8 +173,8 @@ def load_checkpoint(path: str | Path, map_location: Any = "cpu") -> BeatNet:
             model.load_state_dict(obj)
         except RuntimeError as exc:
             raise ValueError(
-                "checkpoint chỉ có state_dict thô nên không biết arch; "
-                "hãy lưu lại bằng save_checkpoint(model, path)"
+                "checkpoint contains only a raw state_dict, so its architecture "
+                "is unknown; re-save it with save_checkpoint(model, path)"
             ) from exc
         return model
 
@@ -141,7 +185,7 @@ def load_checkpoint(path: str | Path, map_location: Any = "cpu") -> BeatNet:
 
     cfg = dict(obj.get("config", {}) or {})
     if spec.version == "v1":
-        # class v1 luôn bật BatchNorm, không nhận kwargs batch_norm.
+        # The v1 class always enables BatchNorm and does not accept a batch_norm kwarg.
         cfg.pop("batch_norm", None)
 
     model = build_model(spec.version, **cfg)

@@ -1,18 +1,19 @@
 #!/usr/bin/env python
-"""Kiểm tra tính thống nhất (contract) giữa các thành phần trong pipeline.
+"""Check consistency (contracts) between components of the pipeline.
 
-Chạy:
+Usage:
     python scripts/check_pipeline.py
     python scripts/check_pipeline.py --no-imports
 
-Script này KHÔNG sửa code. Nó kiểm tra:
-  1. Các file theo cấu trúc hiện tại còn tồn tại và compile được.
-  2. Import được các module entrypoint hay không (chạy trong subprocess).
-  3. Các contract tĩnh: config dataset, BeatCNN, augmentation/windowing,
-     runner train/label, import cũ còn sót, artifact train.npy/test.npy, ...
+This script does NOT modify code. It checks:
+  1. Files required by the current layout still exist and compile.
+  2. Whether entry-point modules can be imported (in subprocesses).
+  3. Static contracts: dataset config, BeatCNN, augmentation/windowing,
+     train/label runners, leftover legacy imports, train.npy/test.npy
+     artifacts, and more.
 
-Khi một file bị thiếu hoặc đang được sửa (lỗi cú pháp), script chỉ ghi FAIL
-chứ không bao giờ crash.
+When a file is missing or being edited (syntax error), the script reports FAIL
+instead of crashing.
 """
 
 from __future__ import annotations
@@ -28,13 +29,13 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Cây nguồn được quét (loại __pycache__/.venv).
+# Source tree to scan (excluding __pycache__/.venv).
 SOURCE_DIRS = ("configs", "src", "scripts")
 SOURCE_FILES = ("main.py",)
 EXCLUDED_PARTS = frozenset({"__pycache__", ".venv"})
 
-# Các file phải có theo cấu trúc hiện tại. run_beat_cnn_pipeline.py có thể
-# đang được thêm: nếu thiếu thì báo FAIL, không crash.
+# Files required by the current layout. run_beat_cnn_pipeline.py may still be
+# under construction: if missing, report FAIL instead of crashing.
 REQUIRED_FILES = [
     "configs/data.py",
     "configs/preprocessing.py",
@@ -76,7 +77,7 @@ REQUIRED_FILES = [
     "main.py",
 ]
 
-# Module cần import được (subprocess, PYTHONPATH=ROOT, KERAS_BACKEND=torch).
+# Modules that must import (subprocess, PYTHONPATH=ROOT, KERAS_BACKEND=torch).
 PIPELINE_MODULES = [
     ("configs.data", "config dataset"),
     ("configs.preprocessing", "config pipeline"),
@@ -111,6 +112,14 @@ NEW_LABEL_MODULES = {
 
 @dataclass
 class Finding:
+    """One check result rendered in the final report.
+
+    Attributes:
+        status: One of ``PASS``, ``WARN`` or ``FAIL``.
+        category: Short group such as ``file``, ``syntax`` or ``contract``.
+        message: Human-readable description of the result.
+        detail: Optional secondary lines such as missing names or paths.
+    """
     status: str  # PASS | WARN | FAIL
     category: str
     message: str
@@ -118,28 +127,66 @@ class Finding:
 
 
 class Report:
+    """Collect consistency findings and render them as a text report."""
+
     def __init__(self) -> None:
+        """Initialize an empty report."""
         self.items: List[Finding] = []
 
     def add(self, status: str, category: str, message: str, detail: str = "") -> None:
+        """Append a finding with an explicit status.
+
+        Args:
+            status: One of ``PASS``, ``WARN`` or ``FAIL``.
+            category: Short group name for the finding.
+            message: Human-readable description of the result.
+            detail: Optional secondary lines such as missing names or paths.
+        """
         self.items.append(Finding(status, category, message, detail))
 
     def ok(self, category: str, message: str, detail: str = "") -> None:
+        """Record a passing check.
+
+        Args:
+            category: Short group name for the finding.
+            message: Human-readable description of the result.
+            detail: Optional secondary lines such as paths or signatures.
+        """
         self.add("PASS", category, message, detail)
 
     def warn(self, category: str, message: str, detail: str = "") -> None:
+        """Record a non-fatal warning.
+
+        Args:
+            category: Short group name for the finding.
+            message: Human-readable description of the warning.
+            detail: Optional secondary lines such as remediation hints.
+        """
         self.add("WARN", category, message, detail)
 
     def fail(self, category: str, message: str, detail: str = "") -> None:
+        """Record a failed check.
+
+        Args:
+            category: Short group name for the finding.
+            message: Human-readable description of the failure.
+            detail: Optional secondary lines such as missing names or errors.
+        """
         self.add("FAIL", category, message, detail)
 
     def summary(self) -> Dict[str, int]:
+        """Count findings by status.
+
+        Returns:
+            Dictionary with ``PASS``, ``WARN`` and ``FAIL`` counts.
+        """
         counts = {"PASS": 0, "WARN": 0, "FAIL": 0}
         for item in self.items:
             counts[item.status] += 1
         return counts
 
     def print(self) -> None:
+        """Print findings sorted by severity, followed by a summary line."""
         order = {"FAIL": 0, "WARN": 1, "PASS": 2}
         width = max((len(i.category) for i in self.items), default=8)
         for item in sorted(self.items, key=lambda i: (order[i.status], i.category)):
@@ -157,6 +204,15 @@ class Report:
 
 
 def relative(path: Path) -> str:
+    """Return a path relative to the project root.
+
+    Args:
+        path: Absolute or project-relative path.
+
+    Returns:
+        POSIX-style relative path, or the original path string when it lies
+        outside the project root.
+    """
     try:
         return path.relative_to(ROOT).as_posix()
     except ValueError:
@@ -164,11 +220,30 @@ def relative(path: Path) -> str:
 
 
 def read_source(path: Path) -> str:
+    """Read a UTF-8 source file.
+
+    Args:
+        path: File to read.
+
+    Returns:
+        File contents.
+
+    Raises:
+        OSError: If the file cannot be opened.
+        UnicodeError: If the file is not valid UTF-8.
+    """
     return path.read_text(encoding="utf-8")
 
 
 def safe_source(path: Path) -> str:
-    """Đọc source nhưng không bao giờ nổ (file có thể đang được ghi lại)."""
+    """Read a source file without raising (it may be in the middle of a write).
+
+    Args:
+        path: File to read.
+
+    Returns:
+        File contents, or an empty string on I/O or decoding errors.
+    """
     try:
         return read_source(path)
     except (OSError, UnicodeError):
@@ -176,12 +251,20 @@ def safe_source(path: Path) -> str:
 
 
 def parse_tree(path: Path, report: Optional[Report] = None) -> Optional[ast.Module]:
-    """Parse file .py; nếu thiếu/lỗi cú pháp thì báo FAIL và trả về None."""
+    """Parse a Python file, reporting FAIL when it is missing or invalid.
+
+    Args:
+        path: Python file to parse.
+        report: Optional report that receives syntax/file findings.
+
+    Returns:
+        Parsed module, or ``None`` when parsing failed.
+    """
     try:
         return ast.parse(read_source(path), filename=str(path))
     except FileNotFoundError:
         if report is not None:
-            report.fail("file", relative(path), "không tồn tại")
+            report.fail("file", relative(path), "file does not exist")
     except SyntaxError as exc:
         if report is not None:
             report.fail("syntax", relative(path), f"{type(exc).__name__}: {exc}")
@@ -192,7 +275,11 @@ def parse_tree(path: Path, report: Optional[Report] = None) -> Optional[ast.Modu
 
 
 def iter_python_files() -> List[str]:
-    """Mọi file .py trong configs/, src/, scripts/ và main.py (đã sort)."""
+    """Return sorted Python files under configs/, src/, scripts/ plus main.py.
+
+    Returns:
+        Sorted list of project-relative file paths.
+    """
     files: Set[str] = set()
     for directory in SOURCE_DIRS:
         base = ROOT / directory
@@ -210,6 +297,14 @@ def iter_python_files() -> List[str]:
 
 
 def bound_names(tree: ast.Module) -> Set[str]:
+    """Collect all names bound by definitions, imports, assignments and arguments.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Set of bound names; dotted imports are reduced to their root name.
+    """
     names: Set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -229,6 +324,14 @@ def bound_names(tree: ast.Module) -> Set[str]:
 
 
 def top_level_function_names(tree: ast.Module) -> Set[str]:
+    """Return the names of functions defined at module level.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Set of top-level function names.
+    """
     return {
         node.name
         for node in tree.body
@@ -237,12 +340,30 @@ def top_level_function_names(tree: ast.Module) -> Set[str]:
 
 
 def class_names(tree: ast.Module) -> Set[str]:
+    """Return the names of classes defined at module level.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Set of top-level class names.
+    """
     return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
 
 
 def class_method(
     tree: ast.Module, class_name: str, method_name: str
 ) -> Optional[ast.FunctionDef]:
+    """Find a method inside a top-level class.
+
+    Args:
+        tree: Parsed module.
+        class_name: Name of the class to inspect.
+        method_name: Name of the method to find.
+
+    Returns:
+        Matching method definition, or ``None`` if it does not exist.
+    """
     for node in tree.body:
         if not isinstance(node, ast.ClassDef) or node.name != class_name:
             continue
@@ -253,6 +374,14 @@ def class_method(
 
 
 def class_fields(tree: ast.Module) -> Dict[str, Set[str]]:
+    """Collect annotated and assigned field names for each top-level class.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Mapping from class name to its field names.
+    """
     result: Dict[str, Set[str]] = {}
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
@@ -270,6 +399,15 @@ def class_fields(tree: ast.Module) -> Dict[str, Set[str]]:
 
 
 def function_def(tree: ast.Module, name: str) -> Optional[ast.FunctionDef]:
+    """Find a function defined at module level.
+
+    Args:
+        tree: Parsed module.
+        name: Function name to find.
+
+    Returns:
+        Matching function definition, or ``None`` if it does not exist.
+    """
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
             return node
@@ -277,6 +415,15 @@ def function_def(tree: ast.Module, name: str) -> Optional[ast.FunctionDef]:
 
 
 def function_params(tree: ast.Module, name: str) -> Optional[List[str]]:
+    """Return the positional parameter names of a module-level function.
+
+    Args:
+        tree: Parsed module.
+        name: Function name to inspect.
+
+    Returns:
+        Ordered parameter names, or ``None`` if the function is missing.
+    """
     node = function_def(tree, name)
     if node is None:
         return None
@@ -284,6 +431,14 @@ def function_params(tree: ast.Module, name: str) -> Optional[List[str]]:
 
 
 def call_name(call: ast.Call) -> str:
+    """Return the simple name of a call target.
+
+    Args:
+        call: Call expression to inspect.
+
+    Returns:
+        Function name for direct calls and attribute calls, otherwise ``""``.
+    """
     if isinstance(call.func, ast.Name):
         return call.func.id
     if isinstance(call.func, ast.Attribute):
@@ -292,6 +447,15 @@ def call_name(call: ast.Call) -> str:
 
 
 def calls_to(tree: ast.Module, name: str) -> List[ast.Call]:
+    """Find all calls to a given function name.
+
+    Args:
+        tree: Parsed module.
+        name: Simple call target name to match.
+
+    Returns:
+        List of matching call expressions in source order.
+    """
     return [
         node
         for node in ast.walk(tree)
@@ -300,6 +464,14 @@ def calls_to(tree: ast.Module, name: str) -> List[ast.Call]:
 
 
 def module_constants(tree: ast.Module) -> Dict[str, Any]:
+    """Collect module-level constants assigned directly from literals.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Mapping from constant name to literal value.
+    """
     values: Dict[str, Any] = {}
     for node in tree.body:
         if not isinstance(node, ast.Assign) or isinstance(node.value, ast.Call):
@@ -313,6 +485,14 @@ def module_constants(tree: ast.Module) -> Dict[str, Any]:
 
 
 def top_level_assignments(tree: ast.Module) -> Dict[str, ast.expr]:
+    """Collect module-level assignments by target name.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Mapping from variable name to assigned expression.
+    """
     assignments: Dict[str, ast.expr] = {}
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -326,7 +506,14 @@ def top_level_assignments(tree: ast.Module) -> Dict[str, ast.expr]:
 
 
 def class_field_defaults(tree: ast.Module) -> Dict[str, Dict[str, ast.expr]]:
-    """Default của field trong các dataclass (dùng để resolve config)."""
+    """Collect dataclass field defaults used to resolve configuration values.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Mapping from class name to its field-default expressions.
+    """
     result: Dict[str, Dict[str, ast.expr]] = {}
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
@@ -351,7 +538,20 @@ def evaluate_numeric(
     config_defaults: Dict[str, ast.expr],
     seen: frozenset = frozenset(),
 ) -> Optional[float]:
-    """Resolve hằng số đơn giản: literal, name, config attr, 2 * name, ..."""
+    """Resolve simple numeric expressions without executing the module.
+
+    Supports literals, names, config attributes and basic arithmetic.
+
+    Args:
+        expr: Expression to resolve.
+        assignments: Module-level name-to-expression assignments.
+        config_aliases: Names bound to configuration classes.
+        config_defaults: Field defaults from configuration dataclasses.
+        seen: Names already visited, used to prevent recursion cycles.
+
+    Returns:
+        Resolved number, or ``None`` when the expression cannot be resolved.
+    """
     if isinstance(expr, ast.Constant) and isinstance(expr.value, (int, float)):
         if not isinstance(expr.value, bool):
             return float(expr.value)
@@ -389,7 +589,15 @@ def evaluate_numeric(
 
 
 def imported_names(tree: ast.Module) -> Set[str]:
-    """Tên có thể dùng sau `import` / `from ... import ...`."""
+    """Return names made available by import statements.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Set of imported names, with dotted ``import`` roots and aliases
+        normalized to the bound name.
+    """
     names: Set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -403,6 +611,14 @@ def imported_names(tree: ast.Module) -> Set[str]:
 
 
 def imported_modules(tree: ast.Module) -> Set[str]:
+    """Return module paths referenced by import statements.
+
+    Args:
+        tree: Parsed module.
+
+    Returns:
+        Set of imported module names.
+    """
     modules: Set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
@@ -414,6 +630,15 @@ def imported_modules(tree: ast.Module) -> Set[str]:
 
 
 def dict_assignment_keys(tree: ast.Module, variable: str) -> Set[str]:
+    """Return literal keys of dictionaries assigned to a variable.
+
+    Args:
+        tree: Parsed module.
+        variable: Target variable name to inspect.
+
+    Returns:
+        Set of string or name keys found in the assigned dictionaries.
+    """
     keys: Set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -432,6 +657,15 @@ def dict_assignment_keys(tree: ast.Module, variable: str) -> Set[str]:
 
 
 def assigned_from_calls(tree: ast.Module, function_names: Set[str]) -> Set[str]:
+    """Return variables assigned directly from calls to given functions.
+
+    Args:
+        tree: Parsed module.
+        function_names: Call target names to look for.
+
+    Returns:
+        Set of variable names receiving one of those call results.
+    """
     assigned: Set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, (ast.Assign, ast.AnnAssign)) or not isinstance(node.value, ast.Call):
@@ -446,6 +680,14 @@ def assigned_from_calls(tree: ast.Module, function_names: Set[str]) -> Set[str]:
 
 
 def is_frozen_dataclass(node: ast.ClassDef) -> bool:
+    """Check whether a class is decorated with ``@dataclass(frozen=True)``.
+
+    Args:
+        node: Class definition to inspect.
+
+    Returns:
+        ``True`` when the frozen flag is explicitly set to true.
+    """
     for dec in node.decorator_list:
         if not isinstance(dec, ast.Call) or call_name(dec) != "dataclass":
             continue
@@ -460,7 +702,14 @@ def is_frozen_dataclass(node: ast.ClassDef) -> bool:
 
 
 def direct_self_assignments(node: ast.ClassDef) -> Set[str]:
-    """Thuộc tính self.X bị gán trực tiếp (không dùng object.__setattr__)."""
+    """Return ``self`` attributes assigned directly, not via ``object.__setattr__``.
+
+    Args:
+        node: Class definition to inspect.
+
+    Returns:
+        Set of attribute names assigned on ``self`` inside its methods.
+    """
     attrs: Set[str] = set()
     for func in node.body:
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -483,6 +732,18 @@ def direct_self_assignments(node: ast.ClassDef) -> Set[str]:
 
 
 def run_import(module: str, timeout: int = 180) -> subprocess.CompletedProcess:
+    """Import a module in a fresh subprocess with the project on PYTHONPATH.
+
+    Args:
+        module: Dotted module name to import.
+        timeout: Maximum number of seconds to wait.
+
+    Returns:
+        Completed subprocess result.
+
+    Raises:
+        subprocess.TimeoutExpired: If the import exceeds ``timeout``.
+    """
     env = dict(os.environ)
     pythonpath = str(ROOT)
     if env.get("PYTHONPATH"):
@@ -505,20 +766,38 @@ def run_import(module: str, timeout: int = 180) -> subprocess.CompletedProcess:
 
 
 def last_error_line(stderr: str) -> str:
+    """Extract the last non-empty line from subprocess error output.
+
+    Args:
+        stderr: Standard error text from a subprocess.
+
+    Returns:
+        Trimmed last line, or ``"unknown error"`` when there is none.
+    """
     lines = [line.strip() for line in stderr.splitlines() if line.strip()]
     return lines[-1] if lines else "unknown error"
 
 
 def check_required_files(report: Report) -> None:
+    """Report files required by the current project layout.
+
+    Args:
+        report: Report receiving file findings.
+    """
     missing = [rel for rel in REQUIRED_FILES if not (ROOT / rel).is_file()]
     if missing:
         for rel in missing:
-            report.fail("file", rel, "không tồn tại theo cấu trúc hiện tại")
+            report.fail("file", rel, "file does not exist under the current layout")
     else:
-        report.ok("file", f"có đủ {len(REQUIRED_FILES)} file theo cấu trúc hiện tại")
+        report.ok("file", f"Found all {len(REQUIRED_FILES)} files required by the current layout")
 
 
 def check_syntax(report: Report) -> None:
+    """Compile every project Python file and report syntax errors.
+
+    Args:
+        report: Report receiving syntax findings.
+    """
     files = iter_python_files()
     bad = 0
     for relative_path in files:
@@ -528,26 +807,32 @@ def check_syntax(report: Report) -> None:
         except SyntaxError as exc:
             bad += 1
             report.fail("syntax", relative_path, f"{type(exc).__name__}: {exc}")
-        except (OSError, UnicodeError, ValueError) as exc:  # file đang được ghi lại
+        except (OSError, UnicodeError, ValueError) as exc:  # File may be mid-write.
             bad += 1
             report.fail("syntax", relative_path, f"{type(exc).__name__}: {exc}")
     if bad == 0:
         report.ok(
             "syntax",
-            f"compile OK ({len(files)} file .py trong configs/src/scripts/main.py)",
+            f"Compilation OK ({len(files)} .py files in configs/src/scripts/main.py)",
         )
 
 
 def check_imports(report: Report, enabled: bool) -> None:
+    """Import entry-point modules in subprocesses and report failures.
+
+    Args:
+        report: Report receiving import findings.
+        enabled: When false, record a warning and skip all imports.
+    """
     if not enabled:
-        report.warn("import", "bỏ qua kiểm tra import (--no-imports)")
+        report.warn("import", "Skipping import checks (--no-imports)")
         return
     for module, label in PIPELINE_MODULES:
         name = f"{label} ({module})"
         try:
             result = run_import(module)
         except subprocess.TimeoutExpired:
-            report.fail("import", name, "timeout khi import")
+            report.fail("import", name, "timed out while importing")
             continue
         except Exception as exc:  # pragma: no cover - defensive
             report.fail("import", name, f"{type(exc).__name__}: {exc}")
@@ -555,11 +840,16 @@ def check_imports(report: Report, enabled: bool) -> None:
         if result.returncode == 0:
             report.ok("import", name)
         else:
-            # File đang được sửa có thể import hỏng tạm thời: vẫn báo FAIL.
+            # A file being edited may import temporarily: still report FAIL.
             report.fail("import", name, last_error_line(result.stderr))
 
 
 def check_dataset_config(report: Report) -> None:
+    """Check dataset fields and frozen-dataclass usage in configs/data.py.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     tree = parse_tree(ROOT / "configs/data.py", report)
     if tree is None:
         return
@@ -573,21 +863,21 @@ def check_dataset_config(report: Report) -> None:
     if missing:
         report.fail(
             "contract",
-            "MITBIHDataset thiếu train_records/test_records",
-            "phải có qua BaseDatasetConfig hoặc override; "
-            f"fields hiện tại: {sorted(mit_all)}",
+            "MITBIHDataset is missing train_records/test_records",
+            "Must be defined via BaseDatasetConfig or an override; "
+            f"current fields: {sorted(mit_all)}",
         )
     else:
-        report.ok("contract", "MITBIHDataset có train_records/test_records (BASE fields)")
+        report.ok("contract", "MITBIHDataset defines train_records/test_records (base fields)")
 
     split_fields = {"ds1_records", "ds2_records"}
     if split_fields <= mit:
-        report.ok("contract", "MITBIHDataset có ds1_records/ds2_records")
+        report.ok("contract", "MITBIHDataset defines ds1_records/ds2_records")
     else:
         report.fail(
             "contract",
-            "MITBIHDataset thiếu ds1_records/ds2_records",
-            f"thiếu: {', '.join(sorted(split_fields - mit))}",
+            "MITBIHDataset is missing ds1_records/ds2_records",
+            f"Missing: {', '.join(sorted(split_fields - mit))}",
         )
 
     mutated: List[str] = []
@@ -602,16 +892,21 @@ def check_dataset_config(report: Report) -> None:
     if mutated:
         report.fail(
             "contract",
-            "configs/data.py gán thuộc tính trên dataclass frozen",
-            "; ".join(mutated) + " -> FrozenInstanceError (dùng object.__setattr__)",
+            "configs/data.py assigns attributes on a frozen dataclass",
+            "; ".join(mutated) + " -> FrozenInstanceError (use object.__setattr__)",
         )
     elif frozen_classes:
-        report.ok("contract", "configs/data.py không mutate dataclass frozen")
+        report.ok("contract", "configs/data.py does not mutate frozen dataclasses")
     else:
-        report.fail("contract", "configs/data.py không thấy dataclass frozen nào")
+        report.fail("contract", "configs/data.py contains no frozen dataclass")
 
 
 def check_preprocessing_config(report: Report) -> None:
+    """Check that preprocessing config re-exports all required symbols.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     tree = parse_tree(ROOT / "configs/preprocessing.py", report)
     if tree is None:
         return
@@ -629,14 +924,19 @@ def check_preprocessing_config(report: Report) -> None:
     if missing:
         report.fail(
             "contract",
-            "configs/preprocessing.py thiếu import/định nghĩa",
+            "configs/preprocessing.py is missing imports/definitions",
             ", ".join(missing),
         )
     else:
-        report.ok("contract", "configs/preprocessing.py import đủ config/windowing")
+        report.ok("contract", "configs/preprocessing.py imports all config/windowing symbols")
 
 
 def check_beatcnn_contract(report: Report) -> None:
+    """Check BeatCNN entry points, constants and per-version modules.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     pkg = ROOT / "src/models/beatcnn"
     init_tree = parse_tree(pkg / "__init__.py", report)
     base_tree = parse_tree(pkg / "base.py", report)
@@ -651,11 +951,11 @@ def check_beatcnn_contract(report: Report) -> None:
     if missing:
         report.fail(
             "contract",
-            "beatcnn/ thiếu entrypoint",
-            "thiếu: " + ", ".join(missing),
+            "beatcnn/ is missing entry points",
+            "Missing: " + ", ".join(missing),
         )
     else:
-        report.ok("contract", "beatcnn/ có factory/checkpoint/arch params API")
+        report.ok("contract", "beatcnn/ exposes factory/checkpoint/architecture-parameter APIs")
 
     constants = module_constants(base_tree)
     if constants.get("NUM_CLASSES") == 2:
@@ -663,19 +963,19 @@ def check_beatcnn_contract(report: Report) -> None:
     else:
         report.fail(
             "contract",
-            "beatcnn/base.py NUM_CLASSES không đúng",
-            f"NUM_CLASSES={constants.get('NUM_CLASSES')!r}, kỳ vọng 2",
+            "beatcnn/base.py has an unexpected NUM_CLASSES",
+            f"NUM_CLASSES={constants.get('NUM_CLASSES')!r}, expected 2",
         )
     if constants.get("INPUT_LEN") != 512:
         report.fail(
             "contract",
-            "beatcnn/base.py INPUT_LEN không đúng",
-            f"INPUT_LEN={constants.get('INPUT_LEN')!r}, kỳ vọng 512",
+            "beatcnn/base.py has an unexpected INPUT_LEN",
+            f"INPUT_LEN={constants.get('INPUT_LEN')!r}, expected 512",
         )
 
     prepare = class_method(base_tree, "BeatNet", "_prepare")
     if prepare is None:
-        report.fail("contract", "beatcnn/base.py thiếu BeatNet._prepare")
+        report.fail("contract", "beatcnn/base.py is missing BeatNet._prepare")
         return
     enforces_512 = False
     for node in ast.walk(prepare):
@@ -697,15 +997,15 @@ def check_beatcnn_contract(report: Report) -> None:
             ):
                 enforces_512 = True
     if enforces_512:
-        report.ok("contract", "BeatNet._prepare enforce 512 samples")
+        report.ok("contract", "BeatNet._prepare enforces 512 samples")
     else:
         report.fail(
             "contract",
-            "BeatNet._prepare không enforce 512",
-            "cần kiểm tra x.shape[2] == INPUT_LEN (512) trước khi đưa qua CNN",
+            "BeatNet._prepare does not enforce 512 samples",
+            "Check x.shape[2] == INPUT_LEN (512) before passing the tensor to the CNN",
         )
 
-    # Mỗi phiên bản kiến trúc phải nằm ở một file riêng.
+    # Each architecture version must live in its own module.
     version_files = {
         "v0": ("v0_paper.py", "ECGBeatCNN"),
         "v1": ("v1_paper_bn.py", "ECGBeatCNNBatchNorm"),
@@ -716,17 +1016,22 @@ def check_beatcnn_contract(report: Report) -> None:
         if version_tree is None:
             continue
         if class_name in class_names(version_tree):
-            report.ok("contract", f"{version} nằm riêng trong {filename}")
+            report.ok("contract", f"{version} is defined in its own module {filename}")
         else:
-            report.fail("contract", f"{filename} thiếu class {class_name}")
+            report.fail("contract", f"{filename} is missing class {class_name}")
 
 
 def check_augmentation_contract(report: Report) -> None:
+    """Check augmentation constants and the prepare_segment entry point.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     path = ROOT / "src/data/preprocessing/augmentation.py"
     tree = parse_tree(path, report)
     if tree is None:
         return
-    # Giá trị có thể nằm trực tiếp trong file hoặc qua AugmentationConfigs.
+    # Values may be defined directly in the file or via AugmentationConfigs.
     config_tree = parse_tree(ROOT / "configs/augmentation.py")
     config_classes = class_field_defaults(config_tree) if config_tree is not None else {}
     config_defaults: Dict[str, ast.expr] = {}
@@ -755,16 +1060,21 @@ def check_augmentation_contract(report: Report) -> None:
         else:
             report.fail(
                 "contract",
-                f"augmentation.py {name} không đúng",
-                f"{name}={value!r}, kỳ vọng {expected}",
+                f"augmentation.py {name} has an unexpected value",
+                f"{name}={value!r}, expected {expected}",
             )
     if "prepare_segment" in top_level_function_names(tree):
-        report.ok("contract", "augmentation.py có prepare_segment")
+        report.ok("contract", "augmentation.py defines prepare_segment")
     else:
-        report.fail("contract", "augmentation.py thiếu prepare_segment")
+        report.fail("contract", "augmentation.py is missing prepare_segment")
 
 
 def check_segment_gen_contract(report: Report) -> None:
+    """Check segmenter imports, registrations and scorer wiring.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     tree = parse_tree(ROOT / "src/data/segmentation/segment_gen.py", report)
     if tree is None:
         return
@@ -775,12 +1085,12 @@ def check_segment_gen_contract(report: Report) -> None:
     if missing:
         report.fail(
             "contract",
-            "segment_gen.py thiếu import windower",
-            "thiếu " + ", ".join(missing)
-            + " (đang dùng trong annotation/_expected_windower -> NameError)",
+            "segment_gen.py is missing windower imports",
+            "Missing " + ", ".join(missing)
+            + " (used in annotations/_expected_windower -> NameError)",
         )
     else:
-        report.ok("contract", "segment_gen.py import FixedWindower/AdaptiveBeatWindower")
+        report.ok("contract", "segment_gen.py imports FixedWindower/AdaptiveBeatWindower")
 
     registered = dict_assignment_keys(tree, "_SEGMENTERS_BY_CONFIG")
     configs_required = {"FixedWindowingConfig", "AdaptiveWindowingConfig"}
@@ -788,38 +1098,43 @@ def check_segment_gen_contract(report: Report) -> None:
     if missing_cfg:
         report.fail(
             "contract",
-            "segment_gen.py chưa đăng ký đủ windowing config",
-            "thiếu trong _SEGMENTERS_BY_CONFIG: " + ", ".join(missing_cfg),
+            "segment_gen.py does not register all windowing configs",
+            "Missing from _SEGMENTERS_BY_CONFIG: " + ", ".join(missing_cfg),
         )
     else:
-        report.ok("contract", "segment_gen.py đăng ký Fixed+Adaptive config")
+        report.ok("contract", "segment_gen.py registers Fixed and Adaptive configs")
 
     calls = calls_to(tree, "windowing")
     if not calls:
-        report.fail("contract", "segment_gen.py không gọi windowing()")
+        report.fail("contract", "segment_gen.py does not call windowing()")
         return
     has_scorer = any(
         any(kw.arg == "scorer" for kw in call.keywords) or len(call.args) >= 2
         for call in calls
     )
     if has_scorer:
-        report.ok("contract", "segment_gen.py truyền scorer vào windowing()")
+        report.ok("contract", "segment_gen.py passes scorer to windowing()")
     else:
         report.fail(
             "contract",
-            "segment_gen.py gọi windowing() thiếu scorer",
-            "AdaptiveWindowingConfig yêu cầu scorer; nếu không truyền sẽ ValueError",
+            "segment_gen.py calls windowing() without scorer",
+            "AdaptiveWindowingConfig requires scorer; omitting it raises ValueError",
         )
 
 
 def check_windowing_factory(report: Report) -> None:
+    """Check the windowing() factory signature.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     path = ROOT / "src/data/segmentation/windowing/__init__.py"
     tree = parse_tree(path, report)
     if tree is None:
         return
     func = function_def(tree, "windowing")
     if func is None:
-        report.fail("contract", "windowing/__init__.py thiếu hàm windowing()")
+        report.fail("contract", "windowing/__init__.py is missing the windowing() function")
         return
 
     positional = [a.arg for a in func.args.posonlyargs + func.args.args]
@@ -839,44 +1154,54 @@ def check_windowing_factory(report: Report) -> None:
     if positional and positional[0] == "cfg" and is_none_default:
         report.ok(
             "contract",
-            "windowing(cfg, scorer=None) signature hợp lệ",
+            "windowing(cfg, scorer=None) has a valid signature",
             f"args={positional}, kwonly={kwonly}",
         )
     else:
         report.fail(
             "contract",
-            "windowing() signature không đúng",
-            f"args={positional}, kwonly={kwonly}; cần cfg đầu tiên và scorer=None",
+            "windowing() has an unexpected signature",
+            f"args={positional}, kwonly={kwonly}; expected cfg first and scorer=None",
         )
 
 
 def check_scorer_contract(report: Report) -> None:
+    """Check the scorer class and its checkpoint factory method.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     tree = parse_tree(ROOT / "src/utils/scores.py", report)
     if tree is None:
         return
     if "CNNBeatScorer" not in class_names(tree):
-        report.fail("contract", "scores.py thiếu class CNNBeatScorer")
+        report.fail("contract", "scores.py is missing class CNNBeatScorer")
         return
     method = class_method(tree, "CNNBeatScorer", "from_checkpoint")
     if method is None:
-        report.fail("contract", "scores.py thiếu CNNBeatScorer.from_checkpoint")
+        report.fail("contract", "scores.py is missing CNNBeatScorer.from_checkpoint")
     else:
-        report.ok("contract", "scores.py có CNNBeatScorer.from_checkpoint")
+        report.ok("contract", "scores.py defines CNNBeatScorer.from_checkpoint")
 
 
 def check_classify_contract(report: Report) -> None:
+    """Check argument handling and checkpoint calls in the BeatCNN trainer.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     tree = parse_tree(ROOT / "src/train/classify_beat_cnn.py", report)
     if tree is None:
         return
 
     args_bindings = assigned_from_calls(tree, {"load_args", "parse_args"})
     if "args" in args_bindings:
-        report.ok("contract", "classify_beat_cnn.py dùng args = load_args()/parse_args()")
+        report.ok("contract", "classify_beat_cnn.py binds args from load_args()/parse_args()")
     else:
         report.fail(
             "contract",
-            "classify_beat_cnn.py không gán args từ load_args()/parse_args()",
-            f"tìm thấy: {sorted(args_bindings) or 'không có'}",
+            "classify_beat_cnn.py does not bind args from load_args()/parse_args()",
+            f"Found: {sorted(args_bindings) or 'none'}",
         )
 
     stored = {
@@ -886,11 +1211,11 @@ def check_classify_contract(report: Report) -> None:
     if "arsg" in stored:
         report.fail(
             "contract",
-            "classify_beat_cnn.py gõ nhầm `arsg`",
-            "main() dùng arsg trong khi các dòng sau dùng args -> NameError",
+            "classify_beat_cnn.py misspells `args` as `arsg`",
+            "main() uses arsg while later lines use args -> NameError",
         )
     else:
-        report.ok("contract", "classify_beat_cnn.py không dùng biến `arsg`")
+        report.ok("contract", "classify_beat_cnn.py does not use the `arsg` variable")
 
     has_records_arg = any(
         isinstance(arg, ast.Constant) and arg.value == "--records"
@@ -898,17 +1223,22 @@ def check_classify_contract(report: Report) -> None:
         for arg in call.args
     )
     if has_records_arg:
-        report.ok("contract", "classify_beat_cnn.py có --records")
+        report.ok("contract", "classify_beat_cnn.py defines --records")
     else:
-        report.fail("contract", "classify_beat_cnn.py thiếu --records")
+        report.fail("contract", "classify_beat_cnn.py is missing --records")
 
     if calls_to(tree, "save_checkpoint"):
-        report.ok("contract", "classify_beat_cnn.py gọi save_checkpoint")
+        report.ok("contract", "classify_beat_cnn.py calls save_checkpoint")
     else:
-        report.fail("contract", "classify_beat_cnn.py không gọi save_checkpoint")
+        report.fail("contract", "classify_beat_cnn.py does not call save_checkpoint")
 
 
 def check_cf_adaptive_runner(report: Report) -> None:
+    """Check adaptive-flow imports in the CF runner.
+
+    Args:
+        report: Report receiving contract findings.
+    """
     tree = parse_tree(ROOT / "scripts/run_cf_adaptive.py", report)
     if tree is None:
         return
@@ -917,13 +1247,13 @@ def check_cf_adaptive_runner(report: Report) -> None:
     if missing:
         report.fail(
             "contract",
-            "run_cf_adaptive.py thiếu thành phần luồng adaptive",
-            "thiếu: " + ", ".join(missing),
+            "run_cf_adaptive.py is missing adaptive pipeline components",
+            "Missing: " + ", ".join(missing),
         )
     else:
         report.ok(
             "contract",
-            "run_cf_adaptive.py dùng load_checkpoint + AdaptiveWindowSegmenter + score_record",
+            "run_cf_adaptive.py uses load_checkpoint + AdaptiveWindowSegmenter + score_record",
         )
 
 
@@ -934,10 +1264,17 @@ def check_runner(
     *,
     require_labeling: bool = False,
 ) -> None:
-    """Kiểm tra runner trỏ tới script còn tồn tại (và labeling nếu có)."""
+    """Check that a runner references existing scripts and expected imports.
+
+    Args:
+        report: Report receiving runner findings.
+        runner: Project-relative path of the runner script.
+        expected_scripts: Script paths that must be referenced.
+        require_labeling: Whether the new labeling modules must be imported.
+    """
     path = ROOT / runner
     if not path.is_file():
-        # check_required_files đã báo FAIL; không lặp lại ở đây.
+        # check_required_files already reported FAIL; do not repeat it here.
         return
     tree = parse_tree(path, report)
     if tree is None:
@@ -955,39 +1292,39 @@ def check_runner(
         )
     }
     if not refs:
-        report.fail("runner", f"{runner} không tham chiếu script nào")
+        report.fail("runner", f"{runner} does not reference any script")
     else:
         missing = sorted(ref for ref in refs if not (ROOT / ref).is_file())
         if missing:
             report.fail(
                 "runner",
-                f"{runner} tham chiếu script đã xóa/không tồn tại",
+                f"{runner} references a removed or missing script",
                 ", ".join(missing),
             )
         else:
             report.ok(
                 "runner",
-                f"{runner} tham chiếu script hợp lệ",
+                f"{runner} references valid scripts",
                 ", ".join(sorted(refs)),
             )
         expected_missing = sorted(set(expected_scripts) - refs)
         if expected_missing:
             report.fail(
                 "runner",
-                f"{runner} thiếu tham chiếu script hiện tại",
+                f"{runner} is missing references to current scripts",
                 ", ".join(expected_missing),
             )
 
     if require_labeling:
         good = sorted(imported_modules(tree) & NEW_LABEL_MODULES)
         if good:
-            report.ok("runner", f"{runner} import labeling mới", ", ".join(good))
+            report.ok("runner", f"{runner} imports the new labeling module", ", ".join(good))
         else:
             report.fail(
                 "runner",
-                f"{runner} thiếu import src.data.labeling.*",
-                "cần src.data.labeling.seq2seq_inference hoặc seq2seq_data "
-                "(không dùng src.labeling.*)",
+                f"{runner} does not import src.data.labeling.*",
+                "Expected src.data.labeling.seq2seq_inference or seq2seq_data "
+                "(not src.labeling.*)",
             )
     else:
         legacy = sorted(
@@ -1001,18 +1338,23 @@ def check_runner(
         if legacy:
             report.fail(
                 "runner",
-                f"{runner} dùng import module cũ",
+                f"{runner} uses legacy module imports",
                 ", ".join(legacy),
             )
         else:
             report.ok(
                 "runner",
-                f"{runner} không phụ thuộc labeling (luồng CF, đúng thiết kế)",
+                f"{runner} does not depend on labeling (expected for the CF pipeline)",
             )
 
 
 def check_generation_runner(report: Report) -> None:
-    # Luồng GN có bước train label seq2seq -> bắt buộc import labeling mới.
+    """Check the generation runner's script references and labeling imports.
+
+    Args:
+        report: Report receiving runner findings.
+    """
+    # The GN flow includes seq2seq label training, so new imports are required.
     check_runner(
         report,
         "scripts/run_pipeline.py",
@@ -1025,7 +1367,12 @@ def check_generation_runner(report: Report) -> None:
 
 
 def check_beatcnn_runner(report: Report) -> None:
-    # Luồng BeatCNN/CF chỉ train CNN rồi đánh giá adaptive; không dùng seq2seq.
+    """Check the BeatCNN runner's script references.
+
+    Args:
+        report: Report receiving runner findings.
+    """
+    # The BeatCNN/CF flow trains the CNN then evaluates adaptive windows; no seq2seq.
     check_runner(
         report,
         "scripts/run_beat_cnn_pipeline.py",
@@ -1038,12 +1385,17 @@ def check_beatcnn_runner(report: Report) -> None:
 
 
 def check_legacy_imports(report: Report) -> None:
+    """Scan all project modules for legacy import paths.
+
+    Args:
+        report: Report receiving legacy-import findings.
+    """
     found: List[str] = []
     seen: Set[tuple] = set()
     for relative_path in iter_python_files():
         tree = parse_tree(ROOT / relative_path)
         if tree is None:
-            # Lỗi cú pháp/thiếu file đã được check_syntax/check_required_files báo.
+            # Syntax/missing-file errors are already reported by the dedicated checks.
             continue
         for node in ast.walk(tree):
             modules: List[str] = []
@@ -1064,12 +1416,24 @@ def check_legacy_imports(report: Report) -> None:
                 found.append(f"{relative_path}:{key[2]} -> {module}")
     if found:
         for item in found:
-            report.fail("legacy", f"import module cũ `{item.split(' -> ')[1]}`", item.split(" -> ")[0])
+            report.fail(
+                "legacy",
+                f"legacy module import `{item.split(' -> ')[1]}`",
+                item.split(" -> ")[0],
+            )
     else:
-        report.ok("legacy", "không còn import legacy (src.labeling/src.data.datasets/src.data.windowing)")
+        report.ok(
+            "legacy",
+            "No legacy imports remain (src.labeling/src.data.datasets/src.data.windowing)",
+        )
 
 
 def check_loader_gn(report: Report) -> None:
+    """Check GN loader entry points and artifact references.
+
+    Args:
+        report: Report receiving contract and artifact findings.
+    """
     path = ROOT / "src/data/loader/loader_gn.py"
     tree = parse_tree(path, report)
     if tree is None:
@@ -1080,11 +1444,11 @@ def check_loader_gn(report: Report) -> None:
     if missing:
         report.fail(
             "contract",
-            "loader_gn.py thiếu entrypoint",
-            "thiếu: " + ", ".join(missing),
+            "loader_gn.py is missing entry points",
+            "Missing: " + ", ".join(missing),
         )
     else:
-        report.ok("contract", "loader_gn.py có ECGDataset/dataloader/load_data")
+        report.ok("contract", "loader_gn.py defines ECGDataset/dataloader/load_data")
 
     text = safe_source(path)
     needles = ("{split}.npy", "metadata.json", "_trace.csv")
@@ -1092,20 +1456,25 @@ def check_loader_gn(report: Report) -> None:
     if missing_needles:
         report.fail(
             "artifact",
-            "loader_gn.py thiếu tham chiếu artifact",
+            "loader_gn.py is missing artifact references",
             ", ".join(missing_needles),
         )
     else:
-        report.ok("artifact", "loader_gn.py đọc train/test.npy + metadata + trace")
+        report.ok("artifact", "loader_gn.py reads train/test.npy + metadata + trace")
 
     params = function_params(tree, "load_data")
     if params is not None and "cfg" in params:
         report.ok("contract", "load_data(dataset_name, processed_data_dir, cfg)")
     else:
-        report.fail("contract", "load_data thiếu tham số cfg")
+        report.fail("contract", "load_data is missing the cfg parameter")
 
 
 def check_artifacts(report: Report) -> None:
+    """Report directories containing both train.npy and test.npy.
+
+    Args:
+        report: Report receiving artifact findings.
+    """
     root = ROOT / "artifacts"
     pairs: List[Path] = []
     if root.is_dir():
@@ -1119,23 +1488,31 @@ def check_artifacts(report: Report) -> None:
         examples = ", ".join(relative(path) for path in sorted(pairs)[:5])
         report.ok(
             "artifact",
-            f"tìm thấy {len(pairs)} thư mục có train.npy + test.npy",
+            f"Found {len(pairs)} directories containing train.npy + test.npy",
             examples,
         )
     else:
         report.warn(
             "artifact",
-            "chưa có thư mục artifact chứa train.npy + test.npy",
-            "chạy `segment` để tạo output; không phải lỗi contract",
+            "No artifact directory containing train.npy + test.npy yet",
+            "Run the `segment` stage to generate output; this is not a contract error",
         )
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
+    """Run all consistency checks and print their report.
+
+    Args:
+        argv: Optional argument sequence; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Zero when no check failed, one otherwise.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--no-imports",
         action="store_true",
-        help="bỏ qua bước import module (nhanh hơn)",
+        help="skip module import checks (faster)",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -1165,10 +1542,10 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         try:
             check(report)
         except Exception as exc:  # pragma: no cover - defensive
-            # File đang được sửa có thể gây lỗi lạ: vẫn báo FAIL, không crash.
+            # A file being edited can trigger odd errors: report FAIL, do not crash.
             report.fail(
                 "contract",
-                f"{check.__name__} bỏ qua do lỗi khi kiểm tra",
+                f"{check.__name__} was skipped because the check raised an error",
                 f"{type(exc).__name__}: {exc}",
             )
 

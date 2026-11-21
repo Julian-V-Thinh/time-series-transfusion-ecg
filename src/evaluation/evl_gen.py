@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence
 
@@ -8,6 +9,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from src.utils.evaluation import prepare_and_subsample
+from src.utils.logging_utils import log
 
 from .metrics import (
     compute_context_fid,
@@ -40,7 +42,28 @@ def evaluate_training_step(
     max_samples: int = 250,
     writer: Any = None,
 ) -> Dict[str, float]:
-    """Đánh giá nhanh sau mỗi N epoch và lưu biểu đồ kiểm tra."""
+    """Run a fast evaluation after a training stage and save diagnostic plots.
+
+    A subsample of real and synthetic series is scored with MMD and
+    Context-FID. PCA/t-SNE embeddings, sample traces and FFT spectra are
+    written to ``<output_dir>/epoch_<epoch:04d>`` and, when a writer is
+    supplied, also logged as TensorBoard scalars and figures.
+
+    Args:
+        real_data: Real ECG series with shape ``(N, T, C)``.
+        synthetic_data: Synthetic ECG series with shape ``(M, T, C)``.
+        output_dir: Root directory for per-epoch artifacts.
+        epoch: Epoch index used in artifact names and writer steps.
+        fs: Sampling rate in Hz for the FFT frequency axis.
+        max_samples: Maximum number of series kept from each set.
+        writer: Optional TensorBoard-like writer exposing ``add_scalar`` and
+            ``add_figure``.
+
+    Returns:
+        Dictionary with the ``mmd`` and ``context_fid`` scores.
+
+    Note (Vietnamese): Lưu biểu đồ kiểm tra sau mỗi N epoch.
+    """
     out_path = Path(output_dir) / f"epoch_{epoch:04d}"
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -91,7 +114,40 @@ def evaluate_final_checkpoint(
     n_splits: int = 5,
     seed: int = 42,
 ) -> Dict[str, Any]:
-    """fidelity + diveristy + clinical + downstream."""
+    """Evaluate a final checkpoint across fidelity, diversity and utility.
+
+    The report combines the fast training-step metrics with HRV and morphology
+    statistics (when NeuroKit2 is available) and, if real labels are supplied,
+    downstream TRTR/TSTR/augmentation results. All values are written to
+    ``final_evaluation_report.json`` in ``output_dir``.
+
+    Args:
+        real_data: Real ECG series with shape ``(N, T, C)``.
+        synthetic_data: Synthetic ECG series with shape ``(M, T, C)``.
+        output_dir: Directory for evaluation artifacts.
+        labels_real: Optional labels for ``real_data``.
+        labels_fake: Optional labels for ``synthetic_data``.
+        fs: Sampling rate in Hz used by clinical and spectral metrics.
+        max_samples: Maximum number of series kept from each set.
+        real_train_data: Optional dedicated real training split for downstream
+            evaluation; otherwise a split is derived from ``real_data``.
+        labels_train: Labels paired with ``real_train_data``.
+        label_model: Model or checkpoint used to label synthetic series when
+            ``labels_fake`` is missing.
+        label_cfg: Configuration for ``label_model``.
+        classifier_types: Downstream classifier names (for example ``"knn"``
+            and ``"rf"``).
+        downstream_metric: Metric name used for downstream scoring.
+        n_splits: Number of cross-validation folds.
+        seed: Random seed for subsampling and downstream splits.
+
+    Returns:
+        Flat metric dictionary; nested downstream details are stored under
+        ``downstream_details`` and failures under ``downstream_error``.
+
+    Example:
+        >>> report = evaluate_final_checkpoint(real, fake, "runs/final", fs=250)
+    """
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -155,8 +211,10 @@ def evaluate_final_checkpoint(
             metrics["downstream_details"] = downstream
         except Exception as exc:
             metrics["downstream_error"] = f"{type(exc).__name__}: {exc}"
-            print(
-                f"[evaluator] Bỏ qua downstream effectiveness: {metrics['downstream_error']}"
+            log(
+                "eval",
+                f"Skipping downstream effectiveness: {metrics['downstream_error']}",
+                logging.WARNING,
             )
 
     with open(

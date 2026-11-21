@@ -1,14 +1,14 @@
 #!/usr/bin/env python
-"""Giả lập adaptive RR-interval segmentation (Hamilton-Tompkins thay CNN).
+"""Simulate adaptive RR-interval segmentation with Hamilton-Tompkins instead of CNN.
 
-Luồng cho mỗi record::
+Per-record flow::
 
-    load_record -> HamiltonTompkinsDetector (f^p/f^c giả lập)
-        -> AdaptiveRRIntervalSegmenter (cắt [R_i, R_{i+1}] + biên adaptive)
-        -> so sánh với luồng cắt quanh 1 R của Niroshana 2023
-        -> đánh giá với annotation MIT-BIH
+    load_record -> HamiltonTompkinsDetector (simulated f^p/f^c)
+        -> AdaptiveRRIntervalSegmenter (cut [R_i, R_{i+1}] with adaptive bounds)
+        -> compare against the single-R-centered method of Niroshana 2023
+        -> evaluate against MIT-BIH annotations
 
-Ví dụ::
+Example::
 
     python scripts/run_rr_adaptive.py --records 100 101 103
     python scripts/run_rr_adaptive.py --records 100 --plot_dir artifacts/rr_adaptive/plots
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
@@ -37,22 +38,35 @@ from src.data.segmentation.windowing.adwin_rr import (
 )
 from src.data.segmentation.windowing.rpeak_detector import HamiltonTompkinsConfig
 from src.evaluation.evl_clf import score_record
+from src.utils.logging_utils import log
 
 Span = Tuple[int, int]
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for RR-adaptive segmentation.
+
+    Args:
+        argv: Optional argument sequence; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Parsed arguments namespace.
+    """
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data_dir", default="datasets/mitdb/1.0.0")
     ap.add_argument("--records", nargs="*", default=["100", "101", "103", "105", "111", "113"])
     ap.add_argument("--channel", type=int, default=0)
-    ap.add_argument("--max_samples", type=int, default=0, help="0 = dùng toàn tín hiệu")
-    ap.add_argument("--fs", type=float, default=None, help="mặc định lấy từ config MIT-BIH")
+    ap.add_argument("--max_samples", type=int, default=0,
+                    help="0 = use the entire signal")
+    ap.add_argument("--fs", type=float, default=None,
+                    help="defaults to the sampling rate in the MIT-BIH config")
     ap.add_argument("--tol_ms", type=int, nargs="*", default=[25, 50, 75])
     ap.add_argument("--out", default="artifacts/rr_adaptive/rr_adaptive_eval.json")
-    ap.add_argument("--plot_dir", default=None, help="nếu truyền thì lưu ảnh mỗi record")
+    ap.add_argument("--plot_dir", default=None,
+                    help="when provided, save a plot for each record")
     ap.add_argument("--plot_seconds", type=float, default=20.0)
-    ap.add_argument("--no_legacy", action="store_true", help="bỏ qua bản cắt quanh R")
+    ap.add_argument("--no_legacy", action="store_true",
+                    help="skip the R-centered legacy method")
     # detector
     ap.add_argument("--lowcut", type=float, default=5.0)
     ap.add_argument("--highcut", type=float, default=15.0)
@@ -72,6 +86,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 # --------------------------------------------------------------------- metrics
 def span_stats(spans: Sequence[Span], fs: float) -> Dict[str, float]:
+    """Summarize window lengths in milliseconds.
+
+    Args:
+        spans: ``(start, end)`` sample intervals.
+        fs: Sampling rate in Hz.
+
+    Returns:
+        Dictionary with count, mean, standard deviation, minimum and maximum
+        lengths; all statistics are zero when ``spans`` is empty.
+    """
     if not spans:
         return {"count": 0, "mean_ms": 0.0, "std_ms": 0.0, "min_ms": 0.0, "max_ms": 0.0}
     lengths = np.array([e - s for s, e in spans], dtype=np.float64) / fs * 1000.0
@@ -85,14 +109,22 @@ def span_stats(spans: Sequence[Span], fs: float) -> Dict[str, float]:
 
 
 def span_coverage(spans: Sequence[Span], points: Sequence[int]) -> float:
-    """Tỷ lệ R-peak annotation nằm trong ít nhất một cửa sổ."""
+    """Return the percentage of annotated R-peaks inside at least one window.
+
+    Args:
+        spans: ``(start, end)`` sample intervals.
+        points: Annotated R-peak sample positions.
+
+    Returns:
+        Coverage percentage in the range ``[0, 100]``.
+    """
     if len(points) == 0 or len(spans) == 0:
         return 0.0
     starts = np.array([s for s, _ in spans], dtype=np.int64)
     ends = np.array([e for _, e in spans], dtype=np.int64)
     order = np.argsort(starts, kind="stable")
     starts, ends = starts[order], ends[order]
-    # end lớn nhất của các span có start <= p
+    # Largest end among spans starting at or before each point.
     running_max = np.maximum.accumulate(ends)
     pts = np.asarray(points, dtype=np.int64)
     idx = np.searchsorted(starts, pts, side="right") - 1
@@ -103,7 +135,17 @@ def span_coverage(spans: Sequence[Span], points: Sequence[int]) -> float:
 def reference_rr_spans(
     ann_peaks: Sequence[int], eta_l: float, eta_r: float, n_samples: int
 ) -> List[Span]:
-    """Cửa sổ RR "ground truth" từ annotation, cùng quy ước biên."""
+    """Build reference RR windows from annotations using the same bounds convention.
+
+    Args:
+        ann_peaks: Annotated R-peak sample positions.
+        eta_l: Fraction of the RR interval added before the left R-peak.
+        eta_r: Fraction of the RR interval added after the right R-peak.
+        n_samples: Signal length used to clamp window ends.
+
+    Returns:
+        Reference ``(start, end)`` sample intervals.
+    """
     peaks = np.asarray(ann_peaks, dtype=np.int64)
     if peaks.size < 2:
         return []
@@ -120,7 +162,16 @@ def reference_rr_spans(
 
 
 def iou_stats(pred: Sequence[Span], ref: Sequence[Span]) -> Dict[str, float]:
-    """IoU tốt nhất của mỗi span tham chiếu với các span dự đoán."""
+    """Compute the best IoU of each reference window against predicted windows.
+
+    Args:
+        pred: Predicted ``(start, end)`` sample intervals.
+        ref: Reference ``(start, end)`` sample intervals.
+
+    Returns:
+        Dictionary with mean IoU and the percentage of references matched at
+        IoU >= 0.5.
+    """
     if not pred or not ref:
         return {"mean_iou": 0.0, "matched_50": 0.0}
     ps = np.array([s for s, _ in pred], dtype=np.float64)
@@ -139,12 +190,20 @@ def iou_stats(pred: Sequence[Span], ref: Sequence[Span]) -> Dict[str, float]:
 
 
 def legacy_spans(res: Any, seg: AdaptiveRRIntervalSegmenter) -> List[Span]:
-    """Cắt quanh R theo bản gốc, dùng chung C̄ với bản RR."""
+    """Build legacy R-centered windows using the shared C-bar estimate.
+
+    Args:
+        res: Segmentation result containing detections and interval statistics.
+        seg: Segmenter whose parameters define the legacy window bounds.
+
+    Returns:
+        ``(start, end)`` sample intervals around each detected R-peak.
+    """
     spans: List[Span] = []
     n = max((d.r_right for d in res.detections), default=0) + 1
     for d in res.detections:
         if d.status == "short":
-            continue  # RR quá ngắn bị cả hai bản bỏ qua (R nhiễu)
+            continue  # Both methods skip overly short RR intervals (noisy R-peaks).
         bl, br = legacy_rpeak_bounds(d.r_right, d.cbar_after, seg.eta_delta, seg.eta_ar)
         spans.append((max(0, bl), min(n, br)))
     return spans
@@ -153,6 +212,18 @@ def legacy_spans(res: Any, seg: AdaptiveRRIntervalSegmenter) -> List[Span]:
 def evaluate_spans(
     spans: Sequence[Span], ann: Sequence[int], seg: AdaptiveRRIntervalSegmenter, n: int
 ) -> Dict[str, Any]:
+    """Evaluate windows against annotations and annotation-derived RR references.
+
+    Args:
+        spans: ``(start, end)`` sample intervals to evaluate.
+        ann: Annotated R-peak sample positions.
+        seg: Segmenter providing the sampling rate and boundary fractions.
+        n: Signal length in samples.
+
+    Returns:
+        Window length statistics augmented with annotated-R coverage and IoU
+        against reference RR windows.
+    """
     ref = reference_rr_spans(ann, seg.eta_l, seg.eta_r, n)
     out: Dict[str, Any] = span_stats(spans, seg.fs)
     out["coverage_annotated_rpeaks_pct"] = span_coverage(spans, ann)
@@ -172,6 +243,19 @@ def plot_record(
     path: Path,
     rec_id: str,
 ) -> None:
+    """Save a comparison plot of RR-adaptive and legacy R-centered windows.
+
+    Args:
+        sig: ECG signal in millivolts.
+        ann: Annotated R-peak sample positions.
+        peaks: Detected R-peak sample positions.
+        rr_spans: RR-adaptive ``(start, end)`` sample intervals.
+        old_spans: Legacy R-centered ``(start, end)`` sample intervals.
+        fs: Sampling rate in Hz.
+        seconds: Duration of the plotted prefix in seconds.
+        path: Output image path.
+        rec_id: Record identifier used in the plot title.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -206,6 +290,14 @@ def plot_record(
 
 # ----------------------------------------------------------------------- main
 def main(argv: Sequence[str] | None = None) -> int:
+    """Evaluate RR-adaptive segmentation on the requested records.
+
+    Args:
+        argv: Optional argument sequence; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Zero after all requested records have been processed.
+    """
     args = parse_args(argv)
     fs = args.fs or MITBIHDataset().fs
     det_cfg = HamiltonTompkinsConfig(
@@ -238,8 +330,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     for rec in args.records:
         try:
             sig, ann = load_record(rec, args.data_dir, channel=args.channel)
-        except Exception as exc:  # record lỗi thì bỏ qua, không chết cả luồng
-            print(f"[rr-adaptive] skip {rec}: {type(exc).__name__}: {exc}", flush=True)
+        except Exception as exc:  # Skip bad records so the remaining ones still run.
+            log("rr-adaptive", f"Skipping record {rec}: {type(exc).__name__}: {exc}",
+                logging.WARNING)
             continue
         if args.max_samples and len(sig) > args.max_samples:
             sig = sig[: args.max_samples]
@@ -277,8 +370,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if old_eval:
             agg["legacy"].append(old_eval)
 
-        print(
-            f"[{rec}] R: {sc['detected']}/{sc['annotated']} "
+        log(
+            "rr-adaptive",
+            f"Record {rec}: R={sc['detected']}/{sc['annotated']} "
             + " ".join(f"{ms}ms={sc[ms]['TP']}" for ms in args.tol_ms)
             + f" | RR win={rr_eval['count']:5d} len={rr_eval['mean_ms']:6.1f}ms "
             f"IoU={rr_eval['vs_annotation_rr']['mean_iou']:.3f} "
@@ -289,7 +383,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"cov={old_eval['coverage_annotated_rpeaks_pct']:.1f}%"
                 if old_eval else ""
             ),
-            flush=True,
         )
 
         if args.plot_dir:
@@ -299,6 +392,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
     def averaged(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Average span statistics across a list of per-record evaluations.
+
+        Args:
+            items: Per-record window statistics dictionaries.
+
+        Returns:
+            Averaged statistics, or an empty dictionary for no records.
+        """
         if not items:
             return {}
         keys = ("count", "mean_ms", "std_ms", "min_ms", "max_ms",
@@ -327,16 +428,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "rr_adaptive": averaged(agg["rr"]),
         "legacy_rpeak": averaged(agg["legacy"]),
     }
-    print("\n[summary] " + " ".join(
+    log("rr-adaptive", "Summary: " + " ".join(
         f"{ms}ms:Se={summary['rpeak_detection']['tol'][ms]['ACC']:.1f}%"
         for ms in args.tol_ms
     ))
-    print(f"[summary] RR-adaptive: mean_len={summary['rr_adaptive']['mean_ms']:.1f}ms "
-          f"coverage={summary['rr_adaptive']['coverage_annotated_rpeaks_pct']:.1f}% "
-          f"IoU={summary['rr_adaptive']['vs_annotation_rr']['mean_iou']:.3f}")
+    log("rr-adaptive",
+        f"RR-adaptive: mean_len={summary['rr_adaptive']['mean_ms']:.1f}ms "
+        f"coverage={summary['rr_adaptive']['coverage_annotated_rpeaks_pct']:.1f}% "
+        f"IoU={summary['rr_adaptive']['vs_annotation_rr']['mean_iou']:.3f}")
     if summary["legacy_rpeak"]:
-        print(f"[summary] R-centered: mean_len={summary['legacy_rpeak']['mean_ms']:.1f}ms "
-              f"coverage={summary['legacy_rpeak']['coverage_annotated_rpeaks_pct']:.1f}%")
+        log("rr-adaptive",
+            f"R-centered: mean_len={summary['legacy_rpeak']['mean_ms']:.1f}ms "
+            f"coverage={summary['legacy_rpeak']['coverage_annotated_rpeaks_pct']:.1f}%")
 
     cfg = {
         "fs": fs,
@@ -360,7 +463,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"[rr-adaptive] saved -> {out.resolve()}")
+    log("rr-adaptive", f"Results saved: {out.resolve()}")
     return 0
 
 

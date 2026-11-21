@@ -1,20 +1,22 @@
 #!/usr/bin/env python
-"""
-Train BeatCNN phân loại VB/NVB (Table 2) theo từng fold record-wise.
+"""Train a BeatCNN classifier for VB/NVB labels (Table 2), one record-wise fold at a time.
 
-Luồng:
+Pipeline:
     load_all -> make_folds -> BeatAlternativeDataset -> BeatCNN
-    -> evaluate (val) -> save_checkpoint (cnn_fold*.pt) -> cnn_metrics.json
+    -> evaluate (validation) -> save_checkpoint (cnn_fold*.pt) -> cnn_metrics.json
 
-Chạy:
+Usage:
     python -m src.train.classify_beat_cnn --data_dir datasets/mitdb/1.0.0
     python src/train/classify_beat_cnn.py --data_dir datasets/mitdb/1.0.0 --folds 0
+
+Note (Vietnamese): Huấn luyện BeatCNN phân loại VB/NVB theo từng fold record-wise.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -45,29 +47,38 @@ from src.models.beatcnn import (
     save_architecture_params,
     save_checkpoint,
 )
+from src.utils.logging_utils import log
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse command-line arguments for BeatCNN training.
+
+    Args:
+        argv: Argument strings to parse; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Parsed arguments as an :class:`argparse.Namespace`.
+    """
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--data_dir", type=Path, default=Path(MITBIHDataset().data_dir),
-                    help="thư mục MIT-BIH (.dat/.hea/.atr)")
+                    help="MIT-BIH directory containing .dat/.hea/.atr files")
     ap.add_argument("--out_dir", type=Path, default=ROOT / "artifacts" / "beatcnn",
-                    help="thư mục lưu checkpoint và metrics")
+                    help="Directory where checkpoints and metrics are saved")
     ap.add_argument("--records", nargs="*", default=None,
-                    help="danh sách record; mặc định = tất cả record MIT-BIH (trừ 207)")
+                    help="List of records; defaults to all MIT-BIH records (except 207)")
     ap.add_argument("--arch", choices=ARCH_CHOICES, default="paper",
-                    help="v0/paper (paper gốc), v1/paper_bn, v2/resnet")
+                    help="v0/paper (original paper), v1/paper_bn, v2/resnet")
     ap.add_argument("--channel", type=int, default=0)
-    ap.add_argument("--k", type=int, default=10, help="số fold record-wise")
+    ap.add_argument("--k", type=int, default=10, help="Number of record-wise folds")
     ap.add_argument("--folds", type=int, nargs="*", default=None,
-                    help="chỉ chạy các fold này (mặc định = tất cả)")
+                    help="Run only these folds (default: all)")
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--batch_size", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--val_frac", type=float, default=0.1,
-                    help="phần train records tách làm validation")
+                    help="Fraction of training records held out for validation")
     ap.add_argument("--max_beats", type=int, default=None,
-                    help="giới hạn số nhịp mỗi record (0/None = tất cả)")
+                    help="Maximum beats per record (0/None = all)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="auto", help="auto | cpu | cuda[:n]")
@@ -75,6 +86,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def resolve_device(name: str) -> torch.device:
+    """Resolve a device name, mapping ``"auto"`` to CUDA when available.
+
+    Args:
+        name: Device specifier such as ``"auto"``, ``"cpu"``, ``"cuda"`` or
+            ``"cuda:n"``.
+
+    Returns:
+        The corresponding :class:`torch.device`.
+    """
     if name == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(name)
@@ -88,18 +108,37 @@ def train_one_fold(
     args: argparse.Namespace,
     device: torch.device,
 ):
-    """Train một fold; validation được tách từ train_recs (không lộ test)."""
+    """Train one fold, splitting validation records from the training records.
+
+    Test records are never used for validation or model selection.
+
+    Args:
+        fold: Index of the fold being trained.
+        test_recs: Record names reserved for testing this fold.
+        train_recs: Record names available for training and validation.
+        data: Loaded signal data keyed by record name.
+        args: Parsed training configuration.
+        device: Device on which to train the model.
+
+    Returns:
+        A tuple of the trained model and its test-set metrics.
+
+    Note (Vietnamese): Validation được tách từ train_recs, không lộ test.
+    """
     rng = np.random.RandomState(args.seed + fold)
     train_recs = list(rng.permutation(train_recs))
     if len(train_recs) > 1:
         n_val = min(max(1, int(len(train_recs) * args.val_frac)), len(train_recs) - 1)
         val_recs, train_recs = train_recs[:n_val], train_recs[n_val:]
     else:
-        # Smoke test với ít record: không tách được validation riêng, dùng
-        # chính record train để chọn epoch (vẫn không lộ record test).
+        # With few records (smoke test), a separate validation split is not
+        # possible, so reuse the training record for epoch selection. Test
+        # records are still never exposed.
+        # Vietnamese: Với ít record, dùng chính record train để chọn epoch.
         val_recs = list(train_recs)
 
     def mk(recs: list[str], shuffle: bool) -> DataLoader:
+        """Build a DataLoader for one record subset."""
         return DataLoader(
             BeatAlternativeDataset(data, recs, args.max_beats, args.seed),
             batch_size=args.batch_size,
@@ -130,10 +169,10 @@ def train_one_fold(
             tot += loss.item() * len(y)
             n_seen += len(y)
         v = evaluate(model, va, device)
-        print(
-            f"[fold {fold}] epoch {ep:2d}  loss={tot / max(n_seen, 1):.4f}  "
+        log(
+            "beatcnn",
+            f"fold {fold} epoch {ep:2d}  loss={tot / max(n_seen, 1):.4f}  "
             f"val_acc={v['Acc']:.4f}",
-            flush=True,
         )
         if v["Acc"] > best_acc:
             best_acc = v["Acc"]
@@ -147,12 +186,24 @@ def train_one_fold(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run record-wise BeatCNN training and persist checkpoints and metrics.
+
+    Args:
+        argv: Argument strings to parse; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Exit code ``0`` on success.
+
+    Raises:
+        ValueError: If ``--k`` or a requested fold is out of range.
+    """
     args = parse_args(argv)
     args.out_dir = Path(args.out_dir).resolve()
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Kiến trúc được chọn: giữ alias arch cũ để pipeline và checkpoint tương thích,
-    # đồng thời lưu rõ version/thông số để so sánh giữa các lần chạy.
+    # Keep the legacy arch alias for pipeline and checkpoint compatibility,
+    # while recording the resolved version and parameters for run comparisons.
+    # Vietnamese: Giữ alias arch cũ để tương thích pipeline và checkpoint.
     spec = resolve_spec(args.arch)
     args.arch = spec.arch
     args.arch_version = spec.version
@@ -164,7 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     records = list(args.records) if args.records else list(MITBIH_RECORDS)
     if args.k <= 0 or args.k > len(records):
-        raise ValueError(f"--k phải nằm trong [1, {len(records)}], nhận {args.k}")
+        raise ValueError(f"--k must be in [1, {len(records)}], got {args.k}")
 
     data = load_all(str(args.data_dir), records, channel=args.channel)
     folds = make_folds(records, args.k, args.seed)
@@ -191,11 +242,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     fold_ids = args.folds if args.folds is not None else range(args.k)
     for f in fold_ids:
         if f < 0 or f >= args.k:
-            raise ValueError(f"fold {f} ngoài khoảng [0, {args.k - 1}]")
+            raise ValueError(f"fold {f} is outside [0, {args.k - 1}]")
         test_recs = folds[f]
         train_recs = [r for g, fr in enumerate(folds) if g != f for r in fr]
         if not test_recs or not train_recs:
-            print(f"[fold {f}] bỏ qua: test={len(test_recs)} train={len(train_recs)}")
+            log(
+                "beatcnn",
+                f"fold {f} skipped: test={len(test_recs)} train={len(train_recs)}",
+                logging.WARNING,
+            )
             continue
         model, metrics = train_one_fold(f, test_recs, train_recs, data, args, device)
         save_checkpoint(
@@ -211,15 +266,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         (args.out_dir / "cnn_metrics.json").write_text(
             json.dumps(results, indent=1, ensure_ascii=False), encoding="utf-8"
         )
-        print(
-            f"[fold {f}] test: "
+        log(
+            "beatcnn",
+            f"fold {f} test: "
             + "  ".join(f"{k}={v:.4f}" for k, v in metrics.items() if isinstance(v, float)),
-            flush=True,
         )
 
     accs = [m["Acc"] for m in results.values() if isinstance(m.get("Acc"), (int, float))]
     if accs:
-        print(f"Mean accuracy over {len(accs)} fold(s): {np.mean(accs):.4f}")
+        log("beatcnn", f"Mean accuracy over {len(accs)} fold(s): {np.mean(accs):.4f}")
     return 0
 
 

@@ -35,25 +35,77 @@ ModelPrediction =  namedtuple('ModelPrediction', ['pred_noise', 'pred_x_start'])
 # helpers functions
 
 def exists(x):
+    """Return whether ``x`` holds a value.
+
+    Args:
+        x: Value to test.
+
+    Returns:
+        ``True`` when ``x`` is not ``None``.
+    """
     return x is not None
 
 def default(val, d):
+    """Return ``val`` when present, otherwise resolve the fallback ``d``.
+
+    Args:
+        val: Candidate value.
+        d: Fallback value or zero-argument callable producing it.
+
+    Returns:
+        The first available value.
+    """
     if exists(val):
         return val
     return d() if callable(d) else d
 
 def identity(t, *args, **kwargs):
+    """Return the first argument, ignoring all extras.
+
+    Args:
+        t: Value to pass through.
+        *args: Ignored positional arguments.
+        **kwargs: Ignored keyword arguments.
+
+    Returns:
+        ``t`` unchanged.
+    """
     return t
 
 def cycle(dl):
+    """Yield batches from ``dl`` forever, restarting after each pass.
+
+    Args:
+        dl: Iterable that produces batches.
+
+    Yields:
+        One batch at a time.
+    """
     while True:
         for data in dl:
             yield data
 
 def has_int_squareroot(num):
+    """Check whether ``num`` is a perfect square.
+
+    Args:
+        num: Non-negative number to test.
+
+    Returns:
+        ``True`` when the square root is an integer.
+    """
     return (math.sqrt(num) ** 2) == num
 
 def num_to_groups(num, divisor):
+    """Split ``num`` into chunks of size ``divisor`` plus a remainder.
+
+    Args:
+        num: Total number of items.
+        divisor: Maximum chunk size.
+
+    Returns:
+        List of chunk sizes whose sum equals ``num``.
+    """
     groups = num // divisor
     remainder = num % divisor
     arr = [divisor] * groups
@@ -62,6 +114,15 @@ def num_to_groups(num, divisor):
     return arr
 
 def convert_image_to_fn(img_type, image):
+    """Convert an image to ``img_type`` when it is not already in that mode.
+
+    Args:
+        img_type: Target PIL mode.
+        image: Input PIL image.
+
+    Returns:
+        The original image or a converted copy.
+    """
     if image.mode != img_type:
         return image.convert(img_type)
     return image
@@ -69,36 +130,102 @@ def convert_image_to_fn(img_type, image):
 # normalization functions
 
 def normalize_to_neg_one_to_one(img):
+    """Map values from ``[0, 1]`` to ``[-1, 1]``.
+
+    Args:
+        img: Input tensor.
+
+    Returns:
+        Scaled tensor with the same shape.
+    """
     return img * 2 - 1
 
 def unnormalize_to_zero_to_one(t):
+    """Map values from ``[-1, 1]`` back to ``[0, 1]``.
+
+    Args:
+        t: Input tensor.
+
+    Returns:
+        Scaled tensor with the same shape.
+    """
     return (t + 1) * 0.5
 
 # small helper modules
 
 class Residual(nn.Module):
+    """Add the input tensor to the output of ``fn``.
+
+    Args:
+        fn: Module applied to the input before adding the residual.
+    """
     def __init__(self, fn):
+        """Construct a Residual instance.
+
+        Args:
+            fn: Module applied to the input before adding the residual.
+        """
         super().__init__()
         self.fn = fn
 
     def forward(self, x, *args, **kwargs):
+        """Apply ``fn`` and add the original input.
+
+        Args:
+            x: Tensor to pass through ``fn``.
+            *args: Extra positional arguments forwarded to ``fn``.
+            **kwargs: Extra keyword arguments forwarded to ``fn``.
+
+        Returns:
+            ``fn(x, *args, **kwargs) + x``.
+        """
         return self.fn(x, *args, **kwargs) + x
 
 def Upsample(dim, dim_out = None):
+    """Build a nearest-neighbour upsampling block followed by a convolution.
+
+    Args:
+        dim: Number of input channels.
+        dim_out: Number of output channels; defaults to ``dim``.
+
+    Returns:
+        Sequential module that doubles the temporal resolution.
+    """
     return nn.Sequential(
         nn.Upsample(scale_factor = 2, mode = 'nearest'),
         nn.Conv1d(dim, default(dim_out, dim), 3, padding = 1)
     )
 
 def Downsample(dim, dim_out = None):
+    """Build a strided convolution that halves the temporal resolution.
+
+    Args:
+        dim: Number of input channels.
+        dim_out: Number of output channels; defaults to ``dim``.
+
+    Returns:
+        Conv1d module with kernel four and stride two.
+    """
     return nn.Conv1d(dim, default(dim_out, dim), 4, 2, 1)
 
 class WeightStandardizedConv2d(nn.Conv1d):
-    """
-    https://arxiv.org/abs/1903.10520
-    weight standardization purportedly works synergistically with group normalization
+    """Conv1d with standardised weights for use with group normalisation.
+
+    Reference: https://arxiv.org/abs/1903.10520
+
+    Args:
+        *args: Positional arguments forwarded to :class:`torch.nn.Conv1d`.
+        **kwargs: Keyword arguments forwarded to :class:`torch.nn.Conv1d`.
     """
     def forward(self, x):
+        """Apply the convolution using per-output-channel standardised weights.
+
+        Args:
+            x: Tensor with shape ``(B, in_channels, L)``.
+
+        Returns:
+            Tensor with shape ``(B, out_channels, L')``.
+        """
         eps = 1e-5 if x.dtype == torch.float32 else 1e-3
 
         weight = self.weight
@@ -109,34 +236,90 @@ class WeightStandardizedConv2d(nn.Conv1d):
         return F.conv1d(x, normalized_weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
 
 class LayerNorm(nn.Module):
+    """Channel-wise layer normalisation with a learned scale parameter.
+
+    Args:
+        dim: Number of channels to normalise.
+    """
     def __init__(self, dim):
+        """Construct a LayerNorm instance.
+
+        Args:
+            dim: Number of channels to normalise.
+        """
         super().__init__()
         self.g = nn.Parameter(torch.ones(1, dim, 1))
 
     def forward(self, x):
+        """Normalise each channel across the temporal dimension.
+
+        Args:
+            x: Tensor with shape ``(B, dim, L)``.
+
+        Returns:
+            Normalised tensor with the same shape.
+        """
         eps = 1e-5 if x.dtype == torch.float32 else 1e-3
         var = torch.var(x, dim = 1, unbiased = False, keepdim = True)
         mean = torch.mean(x, dim = 1, keepdim = True)
         return (x - mean) * (var + eps).rsqrt() * self.g
 
 class PreNorm(nn.Module):
+    """Apply layer normalisation before passing the tensor to ``fn``.
+
+    Args:
+        dim: Number of channels used by the normalisation layer.
+        fn: Module applied to the normalised tensor.
+    """
     def __init__(self, dim, fn):
+        """Construct a PreNorm instance.
+
+        Args:
+            dim: Number of channels used by the normalisation layer.
+            fn: Module applied to the normalised tensor.
+        """
         super().__init__()
         self.fn = fn
         self.norm = LayerNorm(dim)
 
     def forward(self, x):
+        """Normalise the input and apply the wrapped module.
+
+        Args:
+            x: Tensor with shape ``(B, dim, L)``.
+
+        Returns:
+            Output of ``fn`` with the module's output shape.
+        """
         x = self.norm(x)
         return self.fn(x)
 
 # sinusoidal positional embeds
 
 class SinusoidalPosEmb(nn.Module):
+    """Fixed sinusoidal embedding of diffusion timesteps.
+
+    Args:
+        dim: Embedding width, split evenly between sine and cosine features.
+    """
     def __init__(self, dim):
+        """Construct a SinusoidalPosEmb instance.
+
+        Args:
+            dim: Embedding width, split evenly between sine and cosine features.
+        """
         super().__init__()
         self.dim = dim
 
     def forward(self, x):
+        """Embed a batch of timesteps.
+
+        Args:
+            x: Integer tensor with shape ``(B,)``.
+
+        Returns:
+            Float tensor with shape ``(B, dim)``.
+        """
         device = x.device
         half_dim = self.dim // 2
         emb = math.log(10000) / (half_dim - 1)
@@ -146,16 +329,35 @@ class SinusoidalPosEmb(nn.Module):
         return emb
 
 class RandomOrLearnedSinusoidalPosEmb(nn.Module):
-    """ following @crowsonkb 's lead with random (learned optional) sinusoidal pos emb """
-    """ https://github.com/crowsonkb/v-diffusion-jax/blob/master/diffusion/models/danbooru_128.py#L8 """
+    """Sinusoidal timestep embedding with random or learned frequencies.
 
+    Adapted from https://github.com/crowsonkb/v-diffusion-jax
+
+    Args:
+        dim: Output width including the raw timestep; must be even.
+        is_random: Freeze the sampled frequencies instead of learning them.
+    """
     def __init__(self, dim, is_random = False):
+        """Construct a RandomOrLearnedSinusoidalPosEmb instance.
+
+        Args:
+            dim: Output width including the raw timestep; must be even.
+            is_random: Freeze the sampled frequencies instead of learning them.
+        """
         super().__init__()
         assert (dim % 2) == 0
         half_dim = dim // 2
         self.weights = nn.Parameter(torch.randn(half_dim), requires_grad = not is_random)
 
     def forward(self, x):
+        """Embed a batch of timesteps with sinusoidal features.
+
+        Args:
+            x: Integer tensor with shape ``(B,)``.
+
+        Returns:
+            Float tensor with shape ``(B, dim)`` whose first column is ``x``.
+        """
         x = rearrange(x, 'b -> b 1')
         freqs = x * rearrange(self.weights, 'd -> 1 d') * 2 * math.pi
         fouriered = torch.cat((freqs.sin(), freqs.cos()), dim = -1)
@@ -165,13 +367,37 @@ class RandomOrLearnedSinusoidalPosEmb(nn.Module):
 # building block modules
 
 class Block(nn.Module):
+    """Convolution, group normalisation, optional scale-shift, and SiLU.
+
+    Args:
+        dim: Number of input channels.
+        dim_out: Number of output channels.
+        groups: Number of groups used by :class:`torch.nn.GroupNorm`.
+    """
     def __init__(self, dim, dim_out, groups = 8):
+        """Construct a Block instance.
+
+        Args:
+            dim: Number of input channels.
+            dim_out: Number of output channels.
+            groups: Number of groups used by :class:`torch.nn.GroupNorm`.
+        """
         super().__init__()
         self.proj = WeightStandardizedConv2d(dim, dim_out, 3, padding = 1)
         self.norm = nn.GroupNorm(groups, dim_out)
         self.act = nn.SiLU()
 
     def forward(self, x, scale_shift = None):
+        """Transform a tensor with optional FiLM-style conditioning.
+
+        Args:
+            x: Tensor with shape ``(B, dim, L)``.
+            scale_shift: Optional pair of scale and shift tensors, each with
+                shape ``(B, dim_out, 1)``.
+
+        Returns:
+            Tensor with shape ``(B, dim_out, L)``.
+        """
         x = self.proj(x)
         x = self.norm(x)
 
@@ -183,7 +409,25 @@ class Block(nn.Module):
         return x
 
 class ResnetBlock(nn.Module):
+    """Residual block with optional timestep conditioning.
+
+    Args:
+        dim: Number of input channels.
+        dim_out: Number of output channels.
+        time_emb_dim: Width of the timestep embedding; disables conditioning
+            when omitted.
+        groups: Number of groups for the internal group normalisation layers.
+    """
     def __init__(self, dim, dim_out, *, time_emb_dim = None, groups = 8):
+        """Construct a ResnetBlock instance.
+
+        Args:
+            dim: Number of input channels.
+            dim_out: Number of output channels.
+            time_emb_dim: Width of the timestep embedding; disables conditioning
+            when omitted.
+            groups: Number of groups for the internal group normalisation layers.
+        """
         super().__init__()
         self.mlp = nn.Sequential(
             nn.SiLU(),
@@ -195,6 +439,15 @@ class ResnetBlock(nn.Module):
         self.res_conv = nn.Conv1d(dim, dim_out, 1) if dim != dim_out else nn.Identity()
 
     def forward(self, x, time_emb = None):
+        """Apply the residual block, optionally conditioned on a timestep.
+
+        Args:
+            x: Tensor with shape ``(B, dim, L)``.
+            time_emb: Timestep embedding with shape ``(B, time_emb_dim)``.
+
+        Returns:
+            Tensor with shape ``(B, dim_out, L)``.
+        """
 
         scale_shift = None
         if exists(self.mlp) and exists(time_emb):
@@ -209,7 +462,21 @@ class ResnetBlock(nn.Module):
         return h + self.res_conv(x)
 
 class LinearAttention(nn.Module):
+    """Linear-complexity attention over the temporal axis.
+
+    Args:
+        dim: Number of input and output channels.
+        heads: Number of attention heads.
+        dim_head: Width of each attention head.
+    """
     def __init__(self, dim, heads = 4, dim_head = 32):
+        """Construct a LinearAttention instance.
+
+        Args:
+            dim: Number of input and output channels.
+            heads: Number of attention heads.
+            dim_head: Width of each attention head.
+        """
         super().__init__()
         self.scale = dim_head ** -0.5
         self.heads = heads
@@ -222,6 +489,14 @@ class LinearAttention(nn.Module):
         )
 
     def forward(self, x):
+        """Apply linear attention to a 1D feature map.
+
+        Args:
+            x: Tensor with shape ``(B, dim, L)``.
+
+        Returns:
+            Tensor with shape ``(B, dim, L)``.
+        """
         b, c, n = x.shape
         qkv = self.to_qkv(x).chunk(3, dim = 1)
         q, k, v = map(lambda t: rearrange(t, 'b (h c) n -> b h c n', h = self.heads), qkv)
@@ -238,7 +513,21 @@ class LinearAttention(nn.Module):
         return self.to_out(out)
 
 class Attention(nn.Module):
+    """Scaled dot-product attention over the temporal axis.
+
+    Args:
+        dim: Number of input and output channels.
+        heads: Number of attention heads.
+        dim_head: Width of each attention head.
+    """
     def __init__(self, dim, heads = 4, dim_head = 32):
+        """Construct a Attention instance.
+
+        Args:
+            dim: Number of input and output channels.
+            heads: Number of attention heads.
+            dim_head: Width of each attention head.
+        """
         super().__init__()
         self.scale = dim_head ** -0.5
         self.heads = heads
@@ -248,6 +537,14 @@ class Attention(nn.Module):
         self.to_out = nn.Conv1d(hidden_dim, dim, 1)
 
     def forward(self, x):
+        """Apply full self-attention to a 1D feature map.
+
+        Args:
+            x: Tensor with shape ``(B, dim, L)``.
+
+        Returns:
+            Tensor with shape ``(B, dim, L)``.
+        """
         b, c, n = x.shape
         qkv = self.to_qkv(x).chunk(3, dim = 1)
         q, k, v = map(lambda t: rearrange(t, 'b (h c) n -> b h c n', h = self.heads), qkv)
@@ -265,7 +562,21 @@ class Attention(nn.Module):
 
     
 class TimestepEmbedder(nn.Module):
+    """Embed timesteps using a positional encoding buffer and an MLP.
+
+    Args:
+        latent_dim: Width of the produced timestep embedding.
+        sequence_pos_encoder: Module exposing a ``pe`` buffer of positional
+            encodings indexed by timestep.
+    """
     def __init__(self, latent_dim, sequence_pos_encoder):
+        """Construct a TimestepEmbedder instance.
+
+        Args:
+            latent_dim: Width of the produced timestep embedding.
+            sequence_pos_encoder: Module exposing a ``pe`` buffer of positional
+            encodings indexed by timestep.
+        """
         super().__init__()
         self.latent_dim = latent_dim
         self.sequence_pos_encoder = sequence_pos_encoder
@@ -278,11 +589,34 @@ class TimestepEmbedder(nn.Module):
         )
 
     def forward(self, timesteps):
+        """Embed a batch of timesteps for the transformer.
+
+        Args:
+            timesteps: Integer tensor with shape ``(B,)``.
+
+        Returns:
+            Tensor with shape ``(1, B, latent_dim)`` suitable for concatenation
+            along the sequence axis.
+        """
         return self.time_embed(self.sequence_pos_encoder.pe[timesteps]).permute(1, 0, 2)
     
     
 class PositionalEncoding(nn.Module):
+    """Sinusoidal positional encoding for transformer sequences.
+
+    Args:
+        d_model: Embedding width of each position.
+        dropout: Dropout probability applied after adding the encoding.
+        max_len: Maximum number of supported positions.
+    """
     def __init__(self, d_model, dropout=0.1, max_len=5000):
+        """Construct a PositionalEncoding instance.
+
+        Args:
+            d_model: Embedding width of each position.
+            dropout: Dropout probability applied after adding the encoding.
+            max_len: Maximum number of supported positions.
+        """
         super(PositionalEncoding, self).__init__()
         self.dropout = nn.Dropout(p=dropout)
 
@@ -296,15 +630,46 @@ class PositionalEncoding(nn.Module):
         self.register_buffer('pe', pe)
 
     def forward(self, x):
+        """Add positional encodings to a sequence tensor.
+
+        Args:
+            x: Tensor with shape ``(T, B, d_model)``.
+
+        Returns:
+            Tensor with the same shape after dropout.
+        """
         # not used in the final model
         x = x + self.pe[:x.shape[0], :]
         return self.dropout(x)
     
     
 class TransEncoder(nn.Module):
-    
+    """Transformer encoder that denoises 1D signals conditioned on timesteps.
+
+    Args:
+        features: Number of input and output channels.
+        latent_dim: Transformer embedding width.
+        num_heads: Number of attention heads.
+        num_layers: Number of transformer encoder layers.
+        dropout: Dropout probability inside the transformer.
+        activation: Feed-forward activation name passed to
+            :class:`torch.nn.TransformerEncoderLayer`.
+        ff_size: Width of the transformer feed-forward layers.
+    """
     def __init__(self, features, latent_dim, num_heads, num_layers = 6, dropout = 0.1, activation = 'gelu', ff_size = 1024):
         
+        """Construct a TransEncoder instance.
+
+        Args:
+            features: Number of input and output channels.
+            latent_dim: Transformer embedding width.
+            num_heads: Number of attention heads.
+            num_layers: Number of transformer encoder layers.
+            dropout: Dropout probability inside the transformer.
+            activation: Feed-forward activation name passed to
+            :class:`torch.nn.TransformerEncoderLayer`.
+            ff_size: Width of the transformer feed-forward layers.
+        """
         super().__init__()
 
         self.channels = features
@@ -344,7 +709,17 @@ class TransEncoder(nn.Module):
         
         
     def forward(self, x, t, x_self_cond = None):
-        
+        """Denoise a batch of 1D signals conditioned on diffusion timesteps.
+
+        Args:
+            x: Noisy tensor with shape ``(B, features, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            x_self_cond: Optional self-conditioning tensor with the same shape
+                as ``x``; accepted for API compatibility but unused.
+
+        Returns:
+            Tensor with shape ``(B, features, L)``.
+        """
         x = torch.transpose(x, 1, 2)
         
         x = self.input_dim(x)
@@ -371,6 +746,22 @@ class TransEncoder(nn.Module):
 #####
 
 class Unet1D(nn.Module):
+    """1D U-Net with residual blocks, attention, and timestep conditioning.
+
+    Args:
+        dim: Base channel width.
+        init_dim: Width of the first convolution; defaults to ``dim``.
+        out_dim: Number of output channels; defaults to ``channels`` or twice
+            that when ``learned_variance`` is enabled.
+        dim_mults: Channel multipliers for each resolution level.
+        channels: Number of channels in the input signal.
+        self_condition: Concatenate a self-conditioning prediction to the input.
+        resnet_block_groups: Number of groups for internal group normalisation.
+        learned_variance: Whether the model also predicts variance.
+        learned_sinusoidal_cond: Use learned sinusoidal timestep frequencies.
+        random_fourier_features: Freeze the learned sinusoidal frequencies.
+        learned_sinusoidal_dim: Width of the learned sinusoidal embedding.
+    """
     def __init__(
         self,
         dim,
@@ -385,6 +776,22 @@ class Unet1D(nn.Module):
         random_fourier_features = False,
         learned_sinusoidal_dim = 16
     ):
+        """Construct a Unet1D instance.
+
+        Args:
+            dim: Base channel width.
+            init_dim: Width of the first convolution; defaults to ``dim``.
+            out_dim: Number of output channels; defaults to ``channels`` or twice
+            that when ``learned_variance`` is enabled.
+            dim_mults: Channel multipliers for each resolution level.
+            channels: Number of channels in the input signal.
+            self_condition: Concatenate a self-conditioning prediction to the input.
+            resnet_block_groups: Number of groups for internal group normalisation.
+            learned_variance: Whether the model also predicts variance.
+            learned_sinusoidal_cond: Use learned sinusoidal timestep frequencies.
+            random_fourier_features: Freeze the learned sinusoidal frequencies.
+            learned_sinusoidal_dim: Width of the learned sinusoidal embedding.
+        """
         super().__init__()
 
         # determine dimensions
@@ -459,6 +866,17 @@ class Unet1D(nn.Module):
         self.final_conv = nn.Conv1d(dim, self.out_dim, 1)
 
     def forward(self, x, time, x_self_cond = None):
+        """Predict the denoising target for a batch of noisy signals.
+
+        Args:
+            x: Noisy tensor with shape ``(B, channels, L)``.
+            time: Timestep indices with shape ``(B,)``.
+            x_self_cond: Optional self-conditioning prediction with the same
+                shape as ``x``; defaults to zeros when self-conditioning is on.
+
+        Returns:
+            Tensor with shape ``(B, out_dim, L)``.
+        """
         if self.self_condition:
             x_self_cond = default(x_self_cond, lambda: torch.zeros_like(x))
             x = torch.cat((x_self_cond, x), dim = 1)
@@ -502,20 +920,45 @@ class Unet1D(nn.Module):
 # gaussian diffusion trainer class
 
 def extract(a, t, x_shape):
+    """Gather values at ``t`` and broadcast them to match ``x_shape``.
+
+    Args:
+        a: Tensor of per-timestep values with shape ``(T,)``.
+        t: Timestep indices with shape ``(B,)``.
+        x_shape: Target shape whose remaining axes become singleton dimensions.
+
+    Returns:
+        Tensor with shape ``(B, 1, ..., 1)`` matching ``len(x_shape)``.
+    """
     b, *_ = t.shape
     out = a.gather(-1, t)
     return out.reshape(b, *((1,) * (len(x_shape) - 1)))
 
 def linear_beta_schedule(timesteps):
+    """Build a linearly spaced beta schedule.
+
+    Args:
+        timesteps: Number of diffusion steps.
+
+    Returns:
+        Float64 tensor with shape ``(timesteps,)``.
+    """
     scale = 1000 / timesteps
     beta_start = scale * 0.0001
     beta_end = scale * 0.02
     return torch.linspace(beta_start, beta_end, timesteps, dtype = torch.float64)
 
 def cosine_beta_schedule(timesteps, s = 0.008):
-    """
-    cosine schedule
-    as proposed in https://openreview.net/forum?id=-NEXDKk8gZ
+    """Build the cosine beta schedule proposed by Nichol and Dhariwal.
+
+    Reference: https://openreview.net/forum?id=-NEXDKk8gZ
+
+    Args:
+        timesteps: Number of diffusion steps.
+        s: Small offset that prevents beta from reaching zero at the start.
+
+    Returns:
+        Float tensor with shape ``(timesteps,)``.
     """
     steps = timesteps + 1
     x = torch.linspace(0, timesteps, steps, dtype = torch.float64)
@@ -525,12 +968,28 @@ def cosine_beta_schedule(timesteps, s = 0.008):
     return torch.clip(betas, 0, 0.999)
 
 def quadratic_beta_schedule(timesteps):
+    """Build a beta schedule whose endpoints are linear in the square root.
+
+    Args:
+        timesteps: Number of diffusion steps.
+
+    Returns:
+        Float64 tensor with shape ``(timesteps,)``.
+    """
     scale = 1000 / timesteps
     beta_start = 0.0001 * scale
     beta_end = 0.02 * scale
     return torch.linspace(beta_start**0.5, beta_end**0.5, timesteps, dtype = torch.float64) ** 2
 
 def sigmoid_beta_schedule(timesteps):
+    """Build a sigmoid-shaped beta schedule.
+
+    Args:
+        timesteps: Number of diffusion steps.
+
+    Returns:
+        Float tensor with shape ``(timesteps,)``.
+    """
     scale = 1000 / timesteps
     beta_start = 0.0001 * scale
     beta_end = 0.02 * scale
@@ -538,6 +997,22 @@ def sigmoid_beta_schedule(timesteps):
     return torch.sigmoid(betas) * (beta_end - beta_start) + beta_start
 
 class GaussianDiffusion1D(nn.Module):
+    """Gaussian diffusion process for 1D signals.
+
+    Args:
+        model: Denoising network exposing ``channels`` and ``self_condition``.
+        seq_length: Expected temporal length of the input signals.
+        timesteps: Number of diffusion steps.
+        sampling_timesteps: Number of DDIM sampling steps; defaults to
+            ``timesteps``, which uses the standard sampling chain.
+        loss_type: ``"l1"`` or ``"l2"`` reconstruction loss.
+        objective: One of ``"pred_noise"``, ``"pred_x0"``, or ``"pred_v"``.
+        beta_schedule: One of ``"linear"``, ``"cosine"``, ``"quadratic"``, or
+            ``"sigmoid"``.
+        p2_loss_weight_gamma: Exponent of the perceptual importance weighting.
+        p2_loss_weight_k: Offset of the perceptual importance weighting.
+        ddim_sampling_eta: Noise scale used by DDIM sampling.
+    """
     def __init__(
         self,
         model,
@@ -552,6 +1027,22 @@ class GaussianDiffusion1D(nn.Module):
         p2_loss_weight_k = 1,
         ddim_sampling_eta = 1.
     ):
+        """Construct a GaussianDiffusion1D instance.
+
+        Args:
+            model: Denoising network exposing ``channels`` and ``self_condition``.
+            seq_length: Expected temporal length of the input signals.
+            timesteps: Number of diffusion steps.
+            sampling_timesteps: Number of DDIM sampling steps; defaults to
+            ``timesteps``, which uses the standard sampling chain.
+            loss_type: ``"l1"`` or ``"l2"`` reconstruction loss.
+            objective: One of ``"pred_noise"``, ``"pred_x0"``, or ``"pred_v"``.
+            beta_schedule: One of ``"linear"``, ``"cosine"``, ``"quadratic"``, or
+            ``"sigmoid"``.
+            p2_loss_weight_gamma: Exponent of the perceptual importance weighting.
+            p2_loss_weight_k: Offset of the perceptual importance weighting.
+            ddim_sampling_eta: Noise scale used by DDIM sampling.
+        """
         super().__init__()
         self.model = model
         self.channels = self.model.channels
@@ -625,30 +1116,81 @@ class GaussianDiffusion1D(nn.Module):
         register_buffer('p2_loss_weight', (p2_loss_weight_k + alphas_cumprod / (1 - alphas_cumprod)) ** -p2_loss_weight_gamma)
 
     def predict_start_from_noise(self, x_t, t, noise):
+        """Recover the clean signal from a noisy sample and predicted noise.
+
+        Args:
+            x_t: Noisy tensor with shape ``(B, C, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            noise: Predicted noise with the same shape as ``x_t``.
+
+        Returns:
+            Estimated clean signal with the same shape as ``x_t``.
+        """
         return (
             extract(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t -
             extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape) * noise
         )
 
     def predict_noise_from_start(self, x_t, t, x0):
+        """Recover the noise from a noisy sample and the clean signal.
+
+        Args:
+            x_t: Noisy tensor with shape ``(B, C, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            x0: Clean signal with the same shape as ``x_t``.
+
+        Returns:
+            Estimated noise with the same shape as ``x_t``.
+        """
         return (
             (extract(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t - x0) / \
             extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape)
         )
 
     def predict_v(self, x_start, t, noise):
+        """Compute the velocity parameterisation from a clean signal and noise.
+
+        Args:
+            x_start: Clean signal with shape ``(B, C, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            noise: Gaussian noise with the same shape as ``x_start``.
+
+        Returns:
+            Velocity target with the same shape as ``x_start``.
+        """
         return (
             extract(self.sqrt_alphas_cumprod, t, x_start.shape) * noise -
             extract(self.sqrt_one_minus_alphas_cumprod, t, x_start.shape) * x_start
         )
 
     def predict_start_from_v(self, x_t, t, v):
+        """Recover the clean signal from a noisy sample and a velocity estimate.
+
+        Args:
+            x_t: Noisy tensor with shape ``(B, C, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            v: Velocity estimate with the same shape as ``x_t``.
+
+        Returns:
+            Estimated clean signal with the same shape as ``x_t``.
+        """
         return (
             extract(self.sqrt_alphas_cumprod, t, x_t.shape) * x_t -
             extract(self.sqrt_one_minus_alphas_cumprod, t, x_t.shape) * v
         )
 
     def q_posterior(self, x_start, x_t, t):
+        """Compute the posterior mean and variance of the reverse process.
+
+        Args:
+            x_start: Clean signal with shape ``(B, C, L)``.
+            x_t: Noisy tensor with the same shape as ``x_start``.
+            t: Timestep indices with shape ``(B,)``.
+
+        Returns:
+            Tuple of posterior mean, variance, and clipped log variance, each
+            broadcastable to ``x_t``.
+        """
         posterior_mean = (
             extract(self.posterior_mean_coef1, t, x_t.shape) * x_start +
             extract(self.posterior_mean_coef2, t, x_t.shape) * x_t
@@ -658,6 +1200,17 @@ class GaussianDiffusion1D(nn.Module):
         return posterior_mean, posterior_variance, posterior_log_variance_clipped
 
     def model_predictions(self, x, t, x_self_cond = None, clip_x_start = False):
+        """Convert the network output into noise and clean-signal estimates.
+
+        Args:
+            x: Noisy tensor with shape ``(B, C, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            x_self_cond: Optional self-conditioning tensor.
+            clip_x_start: Clamp the estimated clean signal to ``[-1, 1]``.
+
+        Returns:
+            :class:`ModelPrediction` containing predicted noise and clean signal.
+        """
         model_output = self.model(x, t, x_self_cond)
         maybe_clip = partial(torch.clamp, min = -1., max = 1.) if clip_x_start else identity
 
@@ -680,6 +1233,18 @@ class GaussianDiffusion1D(nn.Module):
         return ModelPrediction(pred_noise, x_start)
 
     def p_mean_variance(self, x, t, x_self_cond = None, clip_denoised = True):
+        """Compute the mean and variance of the reverse diffusion step.
+
+        Args:
+            x: Noisy tensor with shape ``(B, C, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            x_self_cond: Optional self-conditioning tensor.
+            clip_denoised: Clamp the estimated clean signal to ``[-1, 1]``.
+
+        Returns:
+            Tuple of model mean, posterior variance, posterior log variance,
+            and the estimated clean signal.
+        """
         preds = self.model_predictions(x, t, x_self_cond)
         x_start = preds.pred_x_start
 
@@ -691,6 +1256,17 @@ class GaussianDiffusion1D(nn.Module):
 
     @torch.no_grad()
     def p_sample(self, x, t: int, x_self_cond = None, clip_denoised = True):
+        """Perform a single reverse diffusion step.
+
+        Args:
+            x: Noisy tensor with shape ``(B, C, L)``.
+            t: Current timestep index.
+            x_self_cond: Optional self-conditioning tensor.
+            clip_denoised: Clamp the estimated clean signal to ``[-1, 1]``.
+
+        Returns:
+            Tuple of the denoised tensor and the estimated clean signal.
+        """
         b, *_, device = *x.shape, x.device
         batched_times = torch.full((x.shape[0],), t, device = x.device, dtype = torch.long)
         model_mean, _, model_log_variance, x_start = self.p_mean_variance(x = x, t = batched_times, x_self_cond = x_self_cond, clip_denoised = clip_denoised)
@@ -700,6 +1276,14 @@ class GaussianDiffusion1D(nn.Module):
 
     @torch.no_grad()
     def p_sample_loop(self, shape):
+        """Sample by iterating the full reverse diffusion chain.
+
+        Args:
+            shape: Output shape ``(B, channels, seq_length)``.
+
+        Returns:
+            Generated tensor mapped back to ``[0, 1]`` with shape ``shape``.
+        """
         batch, device = shape[0], self.betas.device
 
         img = torch.randn(shape, device=device)
@@ -715,6 +1299,15 @@ class GaussianDiffusion1D(nn.Module):
 
     @torch.no_grad()
     def ddim_sample(self, shape, clip_denoised = True):
+        """Sample with DDIM using a reduced number of steps.
+
+        Args:
+            shape: Output shape ``(B, channels, seq_length)``.
+            clip_denoised: Clamp the estimated clean signal to ``[-1, 1]``.
+
+        Returns:
+            Generated tensor mapped back to ``[0, 1]`` with shape ``shape``.
+        """
         batch, device, total_timesteps, sampling_timesteps, eta, objective = shape[0], self.betas.device, self.num_timesteps, self.sampling_timesteps, self.ddim_sampling_eta, self.objective
 
         times = torch.linspace(-1, total_timesteps - 1, steps=sampling_timesteps + 1)   # [-1, 0, 1, 2, ..., T-1] when sampling_timesteps == total_timesteps
@@ -751,12 +1344,31 @@ class GaussianDiffusion1D(nn.Module):
 
     @torch.no_grad()
     def sample(self, batch_size = 16):
+        """Generate a batch of new signals with the configured sampler.
+
+        Args:
+            batch_size: Number of samples to generate.
+
+        Returns:
+            Tensor with shape ``(batch_size, channels, seq_length)``.
+        """
         seq_length, channels = self.seq_length, self.channels
         sample_fn = self.p_sample_loop if not self.is_ddim_sampling else self.ddim_sample
         return sample_fn((batch_size, channels, seq_length))
 
     @torch.no_grad()
     def interpolate(self, x1, x2, t = None, lam = 0.5):
+        """Interpolate two samples in the noised space and denoise the result.
+
+        Args:
+            x1: First sample with shape ``(B, C, L)``.
+            x2: Second sample with the same shape as ``x1``.
+            t: Diffusion step used for both samples; defaults to the last step.
+            lam: Interpolation weight, where zero selects ``x1``.
+
+        Returns:
+            Interpolated tensor with the same shape as ``x1``.
+        """
         b, *_, device = *x1.shape, x1.device
         t = default(t, self.num_timesteps - 1)
 
@@ -772,6 +1384,16 @@ class GaussianDiffusion1D(nn.Module):
         return img
 
     def q_sample(self, x_start, t, noise=None):
+        """Corrupt clean signals to timestep ``t`` with Gaussian noise.
+
+        Args:
+            x_start: Clean tensor with shape ``(B, C, L)``.
+            t: Timestep indices with shape ``(B,)``.
+            noise: Optional noise tensor; sampled when omitted.
+
+        Returns:
+            Noisy tensor with the same shape as ``x_start``.
+        """
         noise = default(noise, lambda: torch.randn_like(x_start))
 
         return (
@@ -781,6 +1403,15 @@ class GaussianDiffusion1D(nn.Module):
 
     @property
     def loss_fn(self):
+        """Return the reconstruction loss function selected by ``loss_type``.
+
+        Returns:
+            :func:`torch.nn.functional.l1_loss` or
+            :func:`torch.nn.functional.mse_loss`.
+
+        Raises:
+            ValueError: If ``loss_type`` is not ``"l1"`` or ``"l2"``.
+        """
         if self.loss_type == 'l1':
             return F.l1_loss
         elif self.loss_type == 'l2':
@@ -789,6 +1420,19 @@ class GaussianDiffusion1D(nn.Module):
             raise ValueError(f'invalid loss type {self.loss_type}')
 
     def p_losses(self, x_start, t, noise = None):
+        """Compute the diffusion training loss for a batch of clean signals.
+
+        Args:
+            x_start: Clean tensor with shape ``(B, C, L)`` in ``[-1, 1]``.
+            t: Timestep indices with shape ``(B,)``.
+            noise: Optional noise tensor; sampled when omitted.
+
+        Returns:
+            Scalar weighted reconstruction loss.
+
+        Raises:
+            ValueError: If the configured objective is unknown.
+        """
         b, c, n = x_start.shape
         noise = default(noise, lambda: torch.randn_like(x_start))
 
@@ -827,11 +1471,19 @@ class GaussianDiffusion1D(nn.Module):
         return loss.mean()
 
     def forward(self, img, *args, **kwargs):
+        """Compute the training loss for a batch of signals in ``[0, 1]``.
+
+        Args:
+            img: Tensor with shape ``(B, channels, seq_length)``.
+            *args: Extra positional arguments forwarded to :meth:`p_losses`.
+            **kwargs: Extra keyword arguments forwarded to :meth:`p_losses`.
+
+        Returns:
+            Scalar diffusion training loss.
+        """
         b, c, n, device, seq_length, = *img.shape, img.device, self.seq_length
         assert n == seq_length, f'seq length must be {seq_length}'
         t = torch.randint(0, self.num_timesteps, (b,), device=device).long()
 
         img = normalize_to_neg_one_to_one(img)
-        
-        # print(f'shape after normalizing: {img.shape}')
         return self.p_losses(img, t, *args, **kwargs)

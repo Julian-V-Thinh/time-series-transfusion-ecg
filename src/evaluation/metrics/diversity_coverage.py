@@ -37,13 +37,31 @@ def discriminative_score(
     metric: Optional[Callable] = None,
     seed: int = 42,
 ) -> float:
-    """Điểm phân biệt real/synthetic bằng ``tsgm.DiscriminativeMetric``.
+    """Measure how distinguishable real and synthetic samples are with TSGM.
 
-    Giá trị là accuracy của một classifier được train để phân biệt real và
-    synthetic. Càng gần 0.5 thì dữ liệu tổng hợp càng khó phân biệt (tốt).
+    The score is the accuracy of a classifier trained to separate the two
+    sets. Values near 0.5 mean synthetic samples are hard to distinguish from
+    real ones, which is desirable.
+
+    Args:
+        real: Real series with shape ``(N, T, C)``.
+        fake: Synthetic series with shape ``(M, T, C)``.
+        model: Classifier used by the metric; a seeded sklearn model by default.
+        test_size: Fraction or absolute size of the held-out test split.
+        n_epochs: Number of training epochs passed to the metric.
+        metric: Optional callable overriding the default metric.
+        seed: Random seed for the classifier and the split.
+
+    Returns:
+        Discriminative accuracy in ``[0, 1]``.
+
+    Raises:
+        ImportError: If ``tsgm`` is not installed.
+
+    Note (Vietnamese): Giá trị càng gần 0.5 thì mẫu tổng hợp càng khó phân biệt.
     """
     if not AVAILABLE_TSGM:
-        raise ImportError("Cần cài đặt tsgm để tính discriminative score.")
+        raise ImportError("Install tsgm to compute the discriminative score.")
 
     real = _as_3d(real, "real")
     fake = _as_3d(fake, "fake")
@@ -67,9 +85,22 @@ def compute_spectral_entropy_diff(
     real: np.ndarray,
     fake: np.ndarray,
 ) -> float:
-    """Độ lệch tuyệt đối spectral entropy giữa real và synthetic (TSGM)."""
+    """Return the absolute spectral-entropy difference between two sets (TSGM).
+
+    Args:
+        real: Real series with shape ``(N, T, C)``.
+        fake: Synthetic series with shape ``(M, T, C)``.
+
+    Returns:
+        Absolute difference of the two spectral entropies.
+
+    Raises:
+        ImportError: If ``tsgm`` is not installed.
+
+    Note (Vietnamese): Độ lệch càng nhỏ thì phổ càng giống nhau.
+    """
     if not AVAILABLE_TSGM:
-        raise ImportError("Cần cài đặt tsgm để tính spectral entropy.")
+        raise ImportError("Install tsgm to compute spectral entropy.")
 
     real = _as_3d(real, "real")
     fake = _as_3d(fake, "fake")
@@ -80,9 +111,20 @@ def compute_shannon_entropy_diff(
     labels_real: np.ndarray,
     labels_fake: np.ndarray,
 ) -> float:
-    """Độ lệch tuyệt đối Shannon entropy trên nhãn (TSGM)."""
+    """Return the absolute Shannon entropy difference of two label sets (TSGM).
+
+    Args:
+        labels_real: Labels of the real samples.
+        labels_fake: Labels of the synthetic samples.
+
+    Returns:
+        Absolute difference of the two label entropies.
+
+    Raises:
+        ImportError: If ``tsgm`` is not installed.
+    """
     if not AVAILABLE_TSGM:
-        raise ImportError("Cần cài đặt tsgm để tính Shannon entropy.")
+        raise ImportError("Install tsgm to compute Shannon entropy.")
 
     d_real = _labels_to_tsgm_dataset(labels_real)
     d_fake = _labels_to_tsgm_dataset(labels_fake)
@@ -93,14 +135,28 @@ def compute_pairwise_dist(
     real: np.ndarray,
     fake: np.ndarray,
 ) -> float:
-    """Độ lệch mean pairwise distance giữa real và synthetic (TSGM)."""
+    """Return the absolute mean pairwise-distance difference between two sets.
+
+    Args:
+        real: Real series with shape ``(N, T, C)``.
+        fake: Synthetic series with shape ``(M, T, C)``.
+
+    Returns:
+        Absolute difference of the two mean off-diagonal pairwise distances.
+
+    Raises:
+        ImportError: If ``tsgm`` is not installed.
+
+    Note (Vietnamese): Chỉ dùng các cặp khác nhau trong ma trận khoảng cách.
+    """
     if not AVAILABLE_TSGM:
-        raise ImportError("Cần cài đặt tsgm để tính pairwise distance.")
+        raise ImportError("Install tsgm to compute pairwise distance.")
 
     real = _as_3d(real, "real")
     fake = _as_3d(fake, "fake")
 
     def _mean_offdiag(distance: np.ndarray) -> float:
+        """Return the mean of the strict upper triangle of a distance matrix."""
         distance = np.asarray(distance, dtype=np.float64)
         rows, cols = np.triu_indices_from(distance, k=1)
         if len(rows) == 0:
@@ -117,12 +173,19 @@ def _coverage_null_distribution(
     n_real: int,
     k: int,
 ) -> np.ndarray:
-    """Null distribution of coverage under uniform synthetic placement.
+    """Compute the analytic null distribution of clipped coverage.
 
-    Port of ``ClippedDensityCoverage._f_coverage`` using log-gamma
-    factorials to avoid overflow. The returned array has length
-    ``n_synthetic + 1`` and is used to calibrate the empirical coverage
-    against chance.
+    Port of ``ClippedDensityCoverage._f_coverage`` using log-gamma factorials
+    to avoid overflow. The returned array has length ``n_synthetic + 1`` and
+    calibrates empirical coverage against chance.
+
+    Args:
+        n_synthetic: Number of synthetic samples.
+        n_real: Number of real samples.
+        k: Effective neighbourhood size.
+
+    Returns:
+        Array of null probabilities indexed by coverage count.
     """
     from scipy.special import gammaln
 
@@ -141,6 +204,7 @@ def _coverage_null_distribution(
     )
 
     def log_binomial(n: int, r: np.ndarray) -> np.ndarray:
+        """Return log binomial coefficients using precomputed log factorials."""
         return gamma_ln_all[n] - gamma_ln_all[r] - gamma_ln_all[n - r]
 
     for index, m_value in enumerate(range(k, n_synthetic + 1)):
@@ -186,6 +250,24 @@ def compute_coverage(
     of real samples whose nearest synthetic sample is closer than their k-th
     nearest real neighbour.
 
+    Args:
+        real: Real series with shape ``(N, T, C)``.
+        fake: Synthetic series with shape ``(M, T, C)``.
+        clipped: Use clipped density coverage instead of classic PRDC coverage.
+        nearest_k: Requested neighbourhood size, clipped to feasible bounds.
+        n_jobs: Number of parallel jobs passed to ``NearestNeighbors``.
+        return_details: If true, return a dictionary with calibration details.
+
+    Returns:
+        Calibrated coverage in ``[0, 1]``, or a dictionary with keys
+        ``coverage``, ``clipped``, ``nearest_k``, ``n_real`` and ``n_synthetic``;
+        clipped coverage also reports ``raw_coverage``, ``synthetic_occupancy``
+        and ``real_occupancy``.
+
+    Raises:
+        ValueError: The sets have incompatible shapes or too few samples, or
+            ``nearest_k`` is smaller than one.
+
     References
     ----------
     Naeem, M. F., Oh, S. J., Uh, Y., Choi, Y., & Yoo, J. (2020). Reliable
@@ -209,17 +291,17 @@ def compute_coverage(
     fake_flat = fake.reshape(len(fake), -1).astype(np.float64)
     if real_flat.shape[1] != fake_flat.shape[1]:
         raise ValueError(
-            "real và fake phải có cùng số chiều flatten, "
-            f"nhận {real_flat.shape[1]} và {fake_flat.shape[1]}."
+            "real and fake must have the same flattened dimension; got "
+            f"{real_flat.shape[1]} and {fake_flat.shape[1]}."
         )
     n_real = len(real_flat)
     n_synthetic = len(fake_flat)
     if n_real < 2 or n_synthetic < 1:
-        raise ValueError("Coverage cần ít nhất 2 mẫu real và 1 mẫu synthetic.")
+        raise ValueError("Coverage requires at least 2 real and 1 synthetic sample.")
 
     k = int(nearest_k)
     if k < 1:
-        raise ValueError("nearest_k phải >= 1.")
+        raise ValueError("nearest_k must be >= 1.")
     k = min(k, n_synthetic, n_real - 1)
 
     real_neighbors = NearestNeighbors(

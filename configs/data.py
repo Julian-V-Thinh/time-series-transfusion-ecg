@@ -1,3 +1,5 @@
+"""Dataset and data-loader configuration objects used across the pipeline."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -6,6 +8,17 @@ from typing import FrozenSet, List, Optional
 
 @dataclass(frozen=True)
 class BaseDatasetConfig:
+    """Common fields shared by every ECG dataset configuration.
+
+    Args:
+        dataset_name: Short identifier of the dataset reader to use.
+        data_dir: Root directory that contains the raw record files.
+        fs: Sampling frequency in hertz.
+        train_records: Record identifiers used for training; defaults to empty.
+        test_records: Record identifiers used for testing; defaults to empty.
+        leads: Optional list of lead indices to keep; ``None`` keeps all leads.
+    """
+
     dataset_name: str = "unknown"
     data_dir: str = ""
     fs: float = 0.0
@@ -16,6 +29,19 @@ class BaseDatasetConfig:
 
 @dataclass(frozen=True)
 class MITBIHDataset(BaseDatasetConfig):
+    """MIT-BIH Arrhythmia Database configuration with AAMI EC57 splits.
+
+    Args:
+        dataset_name: Reader identifier, ``"mitdb"``.
+        data_dir: Directory containing the 1.0.0 record files.
+        fs: Sampling frequency of the records (360 Hz).
+        ds1_records: Default training records from the AAMI DS1 split.
+        ds2_records: Default test records from the AAMI DS2 split.
+        paced_record: Records with paced rhythms, kept separate from splits.
+        beat_symbols: Set of WFDB symbols accepted as valid beat annotations.
+        leads: Optional lead indices; ``None`` keeps every available lead.
+    """
+
     dataset_name: str = "mitdb"
     data_dir: str = "datasets/mitdb/1.0.0"
     fs: float = 360.0
@@ -45,6 +71,11 @@ class MITBIHDataset(BaseDatasetConfig):
     leads: Optional[List[int]] = None
 
     def __post_init__(self) -> None:
+        """Fill unset splits from DS1/DS2 and reject records shared by both.
+
+        Raises:
+            ValueError: If a record appears in both the training and test splits.
+        """
         if not self.train_records:
             object.__setattr__(self, "train_records", list(self.ds1_records))
         if not self.test_records:
@@ -53,12 +84,23 @@ class MITBIHDataset(BaseDatasetConfig):
         overlap = set(self.train_records) & set(self.test_records)
         if overlap:
             raise ValueError(
-                f"Data leakage: record trùng giữa train và test: {sorted(overlap)}"
+                f"Data leakage: records shared between train and test: {sorted(overlap)}"
             )
 
 
 @dataclass(frozen=True)
 class DataLoaderConfig:
+    """Settings passed to PyTorch data loaders.
+
+    Args:
+        batch_size: Number of samples per batch.
+        num_workers: Number of worker processes used for loading.
+        pin_memory: Whether to pin host memory for faster GPU transfers.
+        shuffle_train: Whether to shuffle the training split each epoch.
+        channel_first: Whether tensors use channels-first layout.
+        random_seed: Seed controlling loader reproducibility.
+    """
+
     batch_size: int = 64
     num_workers: int = 0
     pin_memory: bool = True

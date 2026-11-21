@@ -2,44 +2,53 @@
 """
 ecg_length_normalizer.py
 ========================
-Chuẩn hóa độ dài các ECG segment (độ dài khác nhau) về độ dài chuẩn theo nhóm,
-co giãn PHI TUYẾN từng phần sóng theo thứ tự ưu tiên sinh lý, và padding ở vùng
-đẳng điện nếu chưa đủ độ dài.
+Normalize variable-length ECG segments to a standard length per group.
 
-Dựa trên các ý tưởng trong tài liệu:
-  - Islam et al. (2012, 2013): piecewise-uniform resampling, nội suy spline bậc 3,
-    chuẩn hóa biên độ, thước đo MAS (morphology alignment score), delineation
-    đơn giản dựa trên Pan-Tompkins (R) + Q/S/P/T theo cửa sổ.
-  - Zifan et al. (2008): xử lý trên dạng sóng đã lọc, tách 3 vùng quanh QRS,
-    DTW đạo hàm (dùng ở đây dưới dạng trọng số độ phẳng theo đạo hàm).
-  - Rahman et al. (2023): cảnh báo các biến đổi làm sai lệch quan hệ biên độ/thời gian
-    của P-QRS-T => không đụng vào QRS, giữ nguyên đỉnh sóng.
+Each waveform part is stretched non-linearly following a physiological
+priority order, and the isolectric region is padded when the target length is
+not reached yet.
 
-Quy trình
----------
-1. Với mỗi segment: delineation -> các "part" (QRS, ST, T_a, T_b, TP, P_a, P_b, PR, ISO).
-2. Tính giới hạn co/giãn sinh học [lo_i, hi_i] cho từng segment
-   (dựa trên sức chứa co giãn của các part, trần toàn cục ±10%).
-   Segment 'r' (cắt quanh đỉnh R) và 'rr' (R-R) có cấu trúc part khác nhau
-   nên giới hạn tính khác nhau.
-3. Phân nhóm: khởi tạo theo độ dài -> tính độ dài chuẩn (median/mean/mode/geomean)
-   -> segment nào vượt giới hạn thì chuyển nhóm khác (hoặc lập nhóm mới) -> lặp tới ổn định.
-4. Co giãn: phân bổ ΔL cho các part theo thứ tự ưu tiên (water-filling có trần),
-   mỗi part được warp phi tuyến "né dốc" (kéo ở chỗ phẳng, giữ chỗ dốc) + nội suy
-   PCHIP/cubic. Đỉnh P, R, T nằm đúng biên part nên được bảo toàn mẫu.
-5. Nếu vẫn thiếu/thừa: padding (hoặc cắt) ở vùng đẳng điện, tại điểm phẳng nhất.
+Based on ideas from the literature:
+  - Islam et al. (2012, 2013): piecewise-uniform resampling, cubic spline
+    interpolation, amplitude normalization, the morphology alignment score
+    (MAS), and simple delineation (Pan-Tompkins R plus windowed Q/S/P/T).
+  - Zifan et al. (2008): work on filtered waveforms, three regions around QRS,
+    and derivative DTW (used here as a flatness weight derived from the
+    derivative).
+  - Rahman et al. (2023): warn against transforms that distort the amplitude /
+    timing relationship of P-QRS-T; QRS is left untouched and wave peaks are
+    preserved.
 
-# # TODO:split theo phan phoi
-#     # chia doan theo tuan thu ti le bien dang [min,Max] 
+Workflow:
+  1. For each segment, delineate its parts (QRS, ST, T_a, T_b, TP, P_a, P_b,
+     PR, ISO).
+  2. Compute the allowed stretch limits [lo_i, hi_i] per segment from part
+     stretch capacity and a global +/-10% cap. Segment kind 'r' (cut around
+     the R peak) and 'rr' (R-to-R) have different part layouts and therefore
+     different limits.
+  3. Group by length: initialize groups -> compute a target length
+     (median/mean/mode/geomean) -> move segments that exceed their limits to
+     another group (or a new one) -> repeat until stable.
+  4. Stretch: distribute delta L across parts by priority (capped
+     water-filling), warp each part non-linearly to avoid steep slopes (stretch
+     flat regions, keep steep ones), then interpolate with PCHIP or cubic.
+     P, R and T peaks lie on part boundaries and are preserved exactly.
+  5. If still short or too long, pad or trim the flattest point of an
+     isolectric region.
+
+# TODO: split by distribution.
+#     # Split segments according to a target amplitude ratio [min, max].
 # k_mean():
 # min_max_groups():
-# # Tinh toan ti le gia tri han dinh cho bien dang dua tren cac thong tin lam sang
-#     # sap xep uu tien theo phan doan
+# # Compute the target deformation ratio from clinical information.
+#     # Rank parts by priority.
 # constrait_of_ecg():
 #     """"""
-# #  sample traces after bien dang 
-# # Resamping || Wrapping
-# # padding tren duong dang dien, lam sao khong cho vuot qua dinh R
+# # Sample traces after deformation.
+# # Resampling / warping.
+# # Pad on the isolectric line without overshooting the R peak.
+
+Note (Vietnamese): Chuẩn hóa độ dài segment theo nhóm; co giãn phi tuyến từng phần sóng theo ưu tiên sinh lý, padding ở vùng đẳng điện.
 """
 from __future__ import annotations
 
@@ -52,20 +61,30 @@ from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.spatial.distance import pdist
 
 # --------------------------------------------------------------------------
-# Cấu hình sinh học: thứ tự ưu tiên co giãn + trần co giãn từng part
+# Biological configuration: stretch priority order and per-part stretch caps
 # --------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class PartRule:
-    weight: float   # độ "linh hoạt" (ưu tiên co giãn); 0 = tuyệt đối không đụng
-    cap_up: float   # giãn tối đa (tỉ lệ so với độ dài part)
-    cap_dn: float   # co tối đa
+    """Stretch priority and caps for one delineated waveform part.
+
+    Attributes:
+        weight: Flexibility of the part (higher means preferred for stretching);
+            zero means the part must never be modified.
+        cap_up: Maximum expansion as a fraction of the part length.
+        cap_dn: Maximum contraction as a fraction of the part length.
+    """
+
+    weight: float   # Flexibility (stretch priority); 0 means never modify.
+    cap_up: float   # Maximum expansion, relative to the part length.
+    cap_dn: float   # Maximum contraction, relative to the part length.
 
 
-# Thứ tự ưu tiên giãn: TP (đẳng điện) > ISO(biên) > T > ST > PR > P > QRS(=0)
-# Cơ sở: QRS gần như cố định theo nhịp tim; PR/P thay đổi ít; QT thay đổi theo ~sqrt(RR)
-# (Bazett); phần TP hấp thụ phần lớn biến thiên RR (HRV).
+# Expansion priority: TP (isolectric) > ISO (edge) > T > ST > PR > P > QRS (=0).
+# Rationale: QRS is nearly fixed by heart rate; PR/P change little; QT varies
+# with ~sqrt(RR) (Bazett); the TP region absorbs most RR variability (HRV).
+# Vietnamese: TP (đẳng điện) > ISO (biên) > T > ST > PR > P > QRS (=0); QRS gần như cố định.
 DEFAULT_RULES: Dict[str, PartRule] = {
     "QRS": PartRule(0.00, 0.00, 0.00),
     "P_a": PartRule(0.15, 0.10, 0.10),
@@ -75,52 +94,88 @@ DEFAULT_RULES: Dict[str, PartRule] = {
     "T_a": PartRule(0.60, 0.12, 0.12),
     "T_b": PartRule(0.60, 0.12, 0.12),
     "TP":  PartRule(1.00, 0.60, 0.50),
-    "ISO": PartRule(0.80, 0.30, 0.30),   # vùng đẳng điện ở rìa (bị cắt cụt)
+    "ISO": PartRule(0.80, 0.30, 0.30),   # Edge isolectric region (may be truncated).
 }
 ISO_LABELS = ("TP", "ISO")
 
 
 @dataclass
 class Config:
-    max_change: float = 0.10            # trần ±10% độ dài segment
+    """Configuration for grouping and non-linear segment stretching.
+
+    Attributes:
+        max_change: Global cap on relative segment length change (+/-10%).
+        target_method: Target estimator: ``median``, ``mean``, ``geomean`` or
+            ``mode``.
+        min_group_size: Minimum group size before merging into a neighbor.
+        interp: Interpolator: ``pchip`` (no overshoot) or ``cubic`` (as in the
+            paper).
+        normalize: Output scaling: ``none``, ``minmax`` (0-1, as in the paper)
+            or ``zscore``.
+        max_iter: Maximum number of grouping refinement iterations.
+        rules: Per-part stretch rules; defaults to :data:`DEFAULT_RULES`.
+    """
+
+    max_change: float = 0.10            # Global cap of +/-10% on length change.
     target_method: str = "median"       # median | mean | geomean | mode
     min_group_size: int = 3
-    interp: str = "pchip"               # pchip (không overshoot) | cubic (như paper)
-    normalize: str = "none"             # none | minmax (0-1, như paper) | zscore
+    interp: str = "pchip"               # pchip (no overshoot) | cubic (as in the paper).
+    normalize: str = "none"             # none | minmax (0-1, as in the paper) | zscore.
     max_iter: int = 30
     rules: Dict[str, PartRule] = field(default_factory=lambda: dict(DEFAULT_RULES))
 
 
 @dataclass
 class Segment:
+    """One ECG segment to normalize.
+
+    Attributes:
+        x: Signal samples of the segment.
+        kind: ``"rr"`` for an R-to-R cycle (R at sample 0, next R at sample L)
+            or ``"r"`` for a cut around the R peak.
+        fs: Sampling frequency in Hz.
+        r_idx: R-peak index for ``kind="r"``; inferred when omitted.
+    """
+
     x: np.ndarray
-    kind: str = "rr"            # "rr": R->R (R ở mẫu 0, R kế tiếp ở mẫu L) ; "r": cắt quanh R
+    kind: str = "rr"            # "rr": R-to-R (R at 0, next R at L); "r": cut around R.
     fs: float = 250.0
-    r_idx: Optional[int] = None  # chỉ số đỉnh R (kind="r")
+    r_idx: Optional[int] = None  # R-peak index (kind="r").
 
 
 @dataclass
 class Part:
+    """A contiguous delineated part of a segment covering ``[s, e)``.
+
+    Attributes:
+        label: Part name, for example ``QRS``, ``ST``, ``T_a`` or ``TP``.
+        s: Inclusive start sample index.
+        e: Exclusive end sample index.
+    """
+
     label: str
     s: int
     e: int  # [s, e)
 
     @property
     def n(self) -> int:
+        """Return the number of samples in this part."""
         return self.e - self.s
 
 
 # --------------------------------------------------------------------------
-# Delineation (Pan-Tompkins style + cửa sổ Q/S/P/T)
+# Delineation (Pan-Tompkins style + Q/S/P/T windows)
 # --------------------------------------------------------------------------
 
 
 def _movavg(x: np.ndarray, w: float) -> np.ndarray:
+    """Apply a moving-average smoother with a window of ``w`` samples."""
     w = max(1, int(w))
     return np.convolve(x, np.ones(w) / w, mode="same")
 
 
 def _lowpass(x: np.ndarray, fs: float, fc: float) -> np.ndarray:
+    """Apply a zero-phase low-pass filter, falling back to a moving average."""
     if len(x) < 40 or fc >= fs / 2:
         return _movavg(x, 3)
     sos = signal.butter(2, fc, btype="low", fs=fs, output="sos")
@@ -128,6 +183,7 @@ def _lowpass(x: np.ndarray, fs: float, fc: float) -> np.ndarray:
 
 
 def _extent(y: np.ndarray, pk: int, frac: float, lo: int, hi: int) -> Tuple[int, int]:
+    """Extend an interval around a peak down to a fraction of its height."""
     thr = frac * abs(y[pk])
     on = pk
     while on > lo and abs(y[on - 1]) > thr:
@@ -139,6 +195,7 @@ def _extent(y: np.ndarray, pk: int, frac: float, lo: int, hi: int) -> Tuple[int,
 
 
 def _qrs_bounds(e: np.ndarray, r: int, ref: float, fs: float, L: int) -> Tuple[int, int]:
+    """Return QRS onset and offset indices around an R-peak."""
     thr, maxw = 0.1 * ref, int(0.12 * fs)
     on = r
     while on > max(0, r - maxw) and e[on - 1] > thr:
@@ -147,14 +204,16 @@ def _qrs_bounds(e: np.ndarray, r: int, ref: float, fs: float, L: int) -> Tuple[i
     while off < min(L - 1, r + maxw) and e[off + 1] > thr:
         off += 1
     off = max(off, min(L - 1, r + int(0.02 * fs)))
-    return on, off + 1  # off loại trừ
+    return on, off + 1  # off is exclusive
 
 
 def _gap_parts(xg, a, b, fs, has_T, has_P, ramp, iso_label) -> List[Part]:
+    """Split a gap between anchors into labeled parts with optional ramps."""
     parts: List[Part] = []
     cur = a
 
     def add(lbl, e):
+        """Append one labeled part and advance the current cursor."""
         nonlocal cur
         e = int(min(max(e, cur), b))
         if e > cur:
@@ -167,7 +226,7 @@ def _gap_parts(xg, a, b, fs, has_T, has_P, ramp, iso_label) -> List[Part]:
     seg = xg[a:b]
     dd = np.abs(np.gradient(seg)) if n > 2 else np.zeros(n)
     k = max(3, n // 5)
-    bl = np.median(seg[np.argsort(dd)[:k]])  # đường nền = vùng phẳng nhất
+    bl = np.median(seg[np.argsort(dd)[:k]])  # Baseline = flattest region.
     y = xg - bl
 
     T = None
@@ -206,7 +265,17 @@ def _gap_parts(xg, a, b, fs, has_T, has_P, ramp, iso_label) -> List[Part]:
 
 
 def delineate(seg: Segment) -> Tuple[List[Part], bool]:
-    """Chia segment thành các part liên tiếp phủ kín [0, L). Trả về (parts, ok)."""
+    """Split a segment into consecutive parts covering the full ``[0, L)`` range.
+
+    Args:
+        seg: Segment whose waveform is delineated.
+
+    Returns:
+        A tuple ``(parts, ok)`` where ``ok`` is false when the QRS-based
+        delineation failed and a single isolectric fallback part is returned.
+
+    Note (Vietnamese): Chia segment thành các part liên tiếp phủ kín [0, L).
+    """
     x = np.asarray(seg.x, float)
     L, fs = len(x), seg.fs
     fallback = ([Part("TP", 0, L)], False)
@@ -234,7 +303,7 @@ def delineate(seg: Segment) -> Tuple[List[Part], bool]:
         off = max(off, r + 1)
         if on > 0:
             parts += _gap_parts(xg, 0, on, fs, False, True, ramp, "ISO")
-        parts.append(Part("QRS", on, r))     # QRS tách đôi tại đỉnh R: R là biên giữa 2 phía
+        parts.append(Part("QRS", on, r))     # QRS split at R: R is the boundary between sides.
         parts.append(Part("QRS", r, off))
         if off < L:
             parts += _gap_parts(xg, off, L, fs, True, False, ramp, "ISO")
@@ -254,25 +323,40 @@ def delineate(seg: Segment) -> Tuple[List[Part], bool]:
         parts += _gap_parts(xg, off1, on2, fs, True, True, ramp, "TP")
         parts.append(Part("QRS", on2, L))
 
-    # kiểm tra phủ kín & liên tục
+    # Check full coverage and continuity.
     ok = bool(parts) and parts[0].s == 0 and parts[-1].e == L and all(
         parts[i].e == parts[i + 1].s for i in range(len(parts) - 1))
     return (parts, True) if ok else fallback
 
 
 def stretch_limits(parts: Sequence[Part], L: int, cfg: Config) -> Tuple[float, float]:
-    """Giới hạn co (dn) / giãn (up) tương đối cho phép = min(trần ±10%, sức chứa sinh lý)."""
+    """Return the permitted relative contraction and expansion limits.
+
+    Each limit is the smaller of the global cap (``cfg.max_change``) and the
+    capacity implied by the per-part caps.
+
+    Args:
+        parts: Delineated parts of the segment.
+        L: Total segment length in samples.
+        cfg: Stretch configuration.
+
+    Returns:
+        Tuple ``(max_contraction, max_expansion)`` as fractions of ``L``.
+
+    Note (Vietnamese): Giới hạn co/giãn = min(trần ±10%, sức chứa sinh lý của các part).
+    """
     cap_up = sum(cfg.rules[p.label].cap_up * p.n for p in parts)
     cap_dn = sum(cfg.rules[p.label].cap_dn * p.n for p in parts)
     return min(cfg.max_change, cap_dn / L), min(cfg.max_change, cap_up / L)
 
 
 # --------------------------------------------------------------------------
-# Phân nhóm độ dài
+# Length grouping
 # --------------------------------------------------------------------------
 
 
 def _estimate_target(Ls: np.ndarray, method: str) -> float:
+    """Estimate the target interval length using the configured method."""
     if method == "mean":
         return float(np.mean(Ls))
     if method == "geomean":
@@ -281,11 +365,20 @@ def _estimate_target(Ls: np.ndarray, method: str) -> float:
         from scipy.stats import gaussian_kde
         grid = np.linspace(Ls.min(), Ls.max(), 400)
         return float(grid[np.argmax(gaussian_kde(Ls)(grid))])
-    return float(np.median(Ls))  # median: cực tiểu hóa tổng |ln(T/L)|
+    return float(np.median(Ls))  # Median minimizes the sum of |ln(T/L)|.
 
 
 def _stab(idx: List[int], lo: np.ndarray, hi: np.ndarray) -> List[List[int]]:
-    """Số nhóm tối thiểu sao cho mỗi nhóm có chung ít nhất một độ dài đích hợp lệ."""
+    """Group indices with a common valid target length using a greedy stab.
+
+    Args:
+        idx: Candidate sample indices.
+        lo: Lower bound of the valid target interval per sample.
+        hi: Upper bound of the valid target interval per sample.
+
+    Returns:
+        A list of groups; every group shares at least one valid target length.
+    """
     rem = sorted(idx, key=lambda i: hi[i])
     out = []
     while rem:
@@ -296,6 +389,7 @@ def _stab(idx: List[int], lo: np.ndarray, hi: np.ndarray) -> List[List[int]]:
 
 
 def _group_target(members, L, lo, hi, method) -> Optional[float]:
+    """Estimate a target length clipped to a group of valid intervals."""
     a, b = lo[members].max(), hi[members].min()
     if a > b:
         return None
@@ -303,7 +397,20 @@ def _group_target(members, L, lo, hi, method) -> Optional[float]:
 
 
 def group_lengths(L: np.ndarray, lo: np.ndarray, hi: np.ndarray, cfg: Config):
-    """Trả về (groups: list[list[idx]], targets: list[int])."""
+    """Assign segments to length groups with a common feasible target length.
+
+    Args:
+        L: Original segment lengths.
+        lo: Lower bound of the allowed target length per segment.
+        hi: Upper bound of the allowed target length per segment.
+        cfg: Grouping configuration.
+
+    Returns:
+        Tuple ``(groups, targets)`` where ``groups`` is a list of index lists
+        and ``targets`` holds the rounded target length for each group.
+
+    Note (Vietnamese): Trả về (groups: list[list[idx]], targets: list[int]).
+    """
     n = len(L)
     order = np.argsort(L)
     m = cfg.max_change
@@ -318,6 +425,7 @@ def group_lengths(L: np.ndarray, lo: np.ndarray, hi: np.ndarray, cfg: Config):
     groups.append(cur)
 
     def targets_of(gs):
+        """Estimate the target length for each group of intervals."""
         return [_estimate_target(L[g], cfg.target_method) for g in gs]
 
     prev = None
@@ -339,7 +447,7 @@ def group_lengths(L: np.ndarray, lo: np.ndarray, hi: np.ndarray, cfg: Config):
         for i, gi in assign.items():
             new[gi].append(i)
         new = [g for g in new if g]
-        if orphans:  # chuyển sang nhóm mới nếu không nhóm nào chứa nổi
+        if orphans:  # Create a new group when no existing group can hold them.
             new += _stab(orphans, lo, hi)
         key = sorted(map(sorted, new))
         groups = new
@@ -347,14 +455,14 @@ def group_lengths(L: np.ndarray, lo: np.ndarray, hi: np.ndarray, cfg: Config):
             break
         prev = key
 
-    # sửa chữa: nhóm không còn giao khoảng hợp lệ -> tách lại bằng stabbing
+    # Repair: groups without a common valid interval are split again by stabbing.
     fixed = []
     for g in groups:
         g = np.array(g)
         fixed += [list(map(int, s)) for s in _stab(list(g), lo, hi)] if lo[g].max() > hi[g].min() else [list(map(int, g))]
     groups = fixed
 
-    # gộp nhóm quá nhỏ vào nhóm gần nhất nếu vẫn hợp lệ
+    # Merge undersized groups into the nearest group when the result is valid.
     changed = True
     while changed:
         changed = False
@@ -382,13 +490,22 @@ def group_lengths(L: np.ndarray, lo: np.ndarray, hi: np.ndarray, cfg: Config):
 
 
 # --------------------------------------------------------------------------
-# Co giãn phi tuyến theo part
+# Non-linear per-part stretching
 # --------------------------------------------------------------------------
 
 
 def _allocate(parts: Sequence[Part], delta: int, cfg: Config):
-    """Phân bổ |delta| mẫu cho các part theo trọng số ưu tiên, có trần (water-filling).
-    Trả về (alloc có dấu theo từng part, phần dư không phân bổ được)."""
+    """Distribute ``|delta|`` samples across parts by capped water-filling.
+
+    Args:
+        parts: Delineated parts of the segment.
+        delta: Signed number of samples to add (positive) or remove (negative).
+        cfg: Stretch configuration holding part rules.
+
+    Returns:
+        Tuple ``(allocation, residue)`` where ``allocation`` is one signed
+        value per part and ``residue`` cannot be distributed within the caps.
+    """
     sign = 1 if delta > 0 else -1
     rem = float(abs(delta))
     rules = [cfg.rules[p.label] for p in parts]
@@ -419,6 +536,7 @@ def _allocate(parts: Sequence[Part], delta: int, cfg: Config):
 
 
 def _flatness(xs: np.ndarray) -> np.ndarray:
+    """Compute a flatness score that suppresses steep signal gradients."""
     dd = np.abs(np.gradient(xs))
     scale = np.percentile(dd, 90) + 1e-12
     f = 1.0 / (1.0 + (dd / (0.15 * scale)) ** 2)
@@ -426,7 +544,19 @@ def _flatness(xs: np.ndarray) -> np.ndarray:
 
 
 def _warp_part(interp, f_ext, s, e, n, L) -> np.ndarray:
-    """Lấy mẫu lại đoạn [s,e) thành n mẫu; phần thêm/bớt dồn vào chỗ phẳng."""
+    """Resample ``[s, e)`` into ``n`` samples, concentrating changes in flat areas.
+
+    Args:
+        interp: Interpolator evaluated at the resampled positions.
+        f_ext: Flatness weight for each sample, with one extra trailing value.
+        s: Inclusive start index of the part.
+        e: Exclusive end index of the part.
+        n: Requested number of output samples.
+        L: Total segment length.
+
+    Returns:
+        Array of ``n`` resampled values.
+    """
     m = e - s
     delta = n - m
     f = f_ext[s:e + 1]
@@ -437,19 +567,36 @@ def _warp_part(interp, f_ext, s, e, n, L) -> np.ndarray:
         if slope.min() >= 0.25:
             break
     u = np.arange(m + 1, dtype=float)
-    v = u + delta * G / G[-1]                      # đơn điệu tăng, v[0]=0, v[m]=n
-    uk = np.interp(np.arange(n), v, u)             # nghịch đảo ánh xạ
+    v = u + delta * G / G[-1]                      # Monotonically increasing; v[0]=0, v[m]=n.
+    uk = np.interp(np.arange(n), v, u)             # Inverse mapping.
     pos = np.clip(s + uk, 0, L - 1)
     return interp(pos)
 
 
 def _flat_indices(y: np.ndarray, a: int, b: int) -> np.ndarray:
+    """Return indices of a segment ordered by increasing gradient magnitude."""
     dd = np.abs(np.gradient(y)) if len(y) > 2 else np.zeros(len(y))
     return a + np.argsort(dd[a:b])
 
 
 @dataclass
 class SegResult:
+    """Normalized output for one segment.
+
+    Attributes:
+        y: Normalized signal samples.
+        gid: Group id of the segment (or of the side before R for ``"r"``).
+        orig_len: Original number of samples.
+        target: Target number of samples after normalization.
+        alloc: Per-part sample changes, optionally prefixed with ``pre:`` or
+            ``post:`` for ``"r"`` segments.
+        padded: Absolute number of samples added or removed as padding.
+        delineation_ok: Whether QRS delineation succeeded.
+        parts: Parts of the original segment.
+        gid_post: Group id of the side after R (``"r"`` segments only).
+        r_index: R-peak position in the output (``"r"`` segments only).
+    """
+
     y: np.ndarray
     gid: int
     orig_len: int
@@ -458,18 +605,41 @@ class SegResult:
     padded: int
     delineation_ok: bool
     parts: List[Part]
-    gid_post: int = -1      # chỉ dùng cho 'r': nhóm của phía sau R (gid = nhóm phía trước R)
-    r_index: int = -1       # chỉ dùng cho 'r': vị trí R trong đầu ra
+    gid_post: int = -1      # Only for 'r': group of the side after R (gid = group before R).
+    r_index: int = -1       # Only for 'r': R position in the output.
 
 
 def r_index(parts: Sequence[Part]) -> int:
-    """Chỉ số đỉnh R của segment 'r' (QRS được tách đôi tại R; fallback: biên giữa 2 part)."""
+    """Return the R-peak index of an ``"r"`` segment.
+
+    QRS is split at the R peak, so its end boundary is used; otherwise the
+    boundary of the first part is returned as a fallback.
+
+    Args:
+        parts: Delineated parts of the segment.
+
+    Returns:
+        Sample index of the R peak in the original segment.
+    """
     qs = [p for p in parts if p.label == "QRS"]
     return qs[0].e if qs else parts[0].e
 
 
 def split_sides(seg: Segment, parts: List[Part]):
-    """'rr' -> 1 phía [toàn bộ]; 'r' -> 2 phía độc lập: trước R [0,r) và sau R [r,L)."""
+    """Split delineated parts into independent sides for normalization.
+
+    An ``"rr"`` segment has one side covering the whole cycle; an ``"r"``
+    segment has two sides, before R ``[0, r)`` and after R ``[r, L)``.
+
+    Args:
+        seg: Source segment.
+        parts: Delineated parts of that segment.
+
+    Returns:
+        List of one or two lists of parts.
+
+    Note (Vietnamese): 'rr' -> 1 phía; 'r' -> 2 phía trước/sau R.
+    """
     L = len(seg.x)
     if seg.kind == "r":
         r = r_index(parts)
@@ -478,7 +648,21 @@ def split_sides(seg: Segment, parts: List[Part]):
 
 
 def _reshape_range(x, parts, new_len, interp, f_ext, L, cfg):
-    """Co giãn các part liên tiếp thành new_len mẫu. Trả về (y, info, resid)."""
+    """Stretch consecutive parts to ``new_len`` samples.
+
+    Args:
+        x: Original signal samples.
+        parts: Consecutive delineated parts to reshape.
+        new_len: Requested output length.
+        interp: Interpolator used for warped parts.
+        f_ext: Flatness weights with one trailing value.
+        L: Total segment length.
+        cfg: Stretch configuration.
+
+    Returns:
+        Tuple ``(signal, per_part_changes, residue)`` where ``residue`` is the
+        part of the length difference handled by padding or trimming.
+    """
     delta = new_len - sum(p.n for p in parts)
     if delta == 0:
         return np.concatenate([x[p.s:p.e] for p in parts]), {}, 0
@@ -492,7 +676,7 @@ def _reshape_range(x, parts, new_len, interp, f_ext, L, cfg):
         if a:
             info[p.label] = info.get(p.label, 0) + int(a)
     y = np.concatenate(out)
-    if resid != 0:  # padding / cắt ở vùng đẳng điện, tại điểm phẳng nhất
+    if resid != 0:  # Pad or trim the isolectric region at its flattest point.
         iso = [b for b in bounds if b[0] in ISO_LABELS and b[2] - b[1] > 2]
         if resid > 0:
             if iso:
@@ -514,7 +698,19 @@ def _reshape_range(x, parts, new_len, interp, f_ext, L, cfg):
 
 
 def reshape_segment(seg: Segment, parts: List[Part], targets: Sequence[int], cfg: Config):
-    """targets = (T,) cho 'rr' ; (T_pre, T_post) cho 'r' (R luôn nằm ở chỉ số T_pre)."""
+    """Reshape each side of a segment to its target length.
+
+    Args:
+        seg: Source segment.
+        parts: Delineated parts of that segment.
+        targets: One target length ``(T,)`` for ``"rr"`` or two
+            ``(T_pre, T_post)`` for ``"r"``; R ends up at index ``T_pre``.
+        cfg: Stretch configuration.
+
+    Returns:
+        Tuple ``(signal, per_part_changes, padded)`` for the concatenated
+        sides.
+    """
     x = np.asarray(seg.x, float)
     L = len(x)
     xs = _lowpass(x, seg.fs, 40)
@@ -532,6 +728,7 @@ def reshape_segment(seg: Segment, parts: List[Part], targets: Sequence[int], cfg
 
 
 def _normalize(y: np.ndarray, mode: str) -> np.ndarray:
+    """Normalize a signal with min-max scaling, z-scoring or no change."""
     if mode == "minmax":
         return (y - y.min()) / (np.ptp(y) + 1e-12)
     if mode == "zscore":
@@ -540,12 +737,27 @@ def _normalize(y: np.ndarray, mode: str) -> np.ndarray:
 
 
 # --------------------------------------------------------------------------
-# API chính
+# Main API
 # --------------------------------------------------------------------------
 
 
 @dataclass
 class GroupInfo:
+    """Summary statistics for one length group.
+
+    Attributes:
+        gid: Group identifier.
+        kind: ``"rr"``, ``"r-pre"`` or ``"r-post"``.
+        fs: Sampling frequency in Hz.
+        target: Target length in samples.
+        members: Indices of the segments in this group.
+        len_min: Shortest original length in the group.
+        len_max: Longest original length in the group.
+        mean_abs_change: Mean absolute relative change toward the target.
+        max_abs_change: Largest absolute relative change toward the target.
+        n_padded: Number of members that needed residual padding or trimming.
+    """
+
     gid: int
     kind: str           # "rr" | "r-pre" | "r-post"
     fs: float
@@ -559,17 +771,37 @@ class GroupInfo:
 
 
 class ECGLengthNormalizer:
-    """
-    - 'rr' : một phía, nhóm theo độ dài cả chu kỳ R-R.
-    - 'r'  : segment cắt quanh đỉnh R => HAI phía độc lập (trước R / sau R). Mỗi phía có
-             giới hạn sinh học và nhóm riêng; sau chuẩn hóa mọi segment cùng cặp nhóm có R
-             nằm đúng cùng một chỉ số (T_pre) và QRS không bị biến dạng.
+    """Normalize variable-length ECG segments by group.
+
+    An ``"rr"`` segment is handled as one side and grouped by the whole R-R
+    cycle length. An ``"r"`` segment (cut around the R peak) is handled as two
+    independent sides with separate limits and groups; after normalization,
+    segments in the same pair of groups share the same R index (``T_pre``) and
+    the QRS shape is not distorted.
+
+    Note (Vietnamese): 'rr' nhóm theo chu kỳ R-R; 'r' tách thành 2 phía trước/sau R.
     """
 
     def __init__(self, cfg: Optional[Config] = None):
+        """Initialize the normalizer.
+
+        Args:
+            cfg: Stretch and grouping configuration; a default :class:`Config`
+                is used when omitted.
+        """
         self.cfg = cfg or Config()
 
     def fit_transform(self, segments: Sequence[Segment]):
+        """Group segments by length and normalize each one to its target length.
+
+        Args:
+            segments: Segments to normalize, possibly mixing ``"rr"`` and
+                ``"r"`` kinds and sampling frequencies.
+
+        Returns:
+            Tuple ``(results, infos)`` with one :class:`SegResult` per input
+            segment and one :class:`GroupInfo` per discovered group.
+        """
         cfg = self.cfg
         n = len(segments)
         parts_all, ok_all, sides_all = [], [], []
@@ -627,26 +859,57 @@ class ECGLengthNormalizer:
 
 
 # --------------------------------------------------------------------------
-# Đánh giá: MAS (Islam et al.) và so sánh với resample đều
+# Evaluation: MAS (Islam et al.) and comparison with uniform resampling
 # --------------------------------------------------------------------------
 
 
 def mas(beats: np.ndarray) -> float:
-    """MAS = 1/err, err = RMS trung bình giữa mọi cặp heartbeat (đã chuẩn hóa 0-1)."""
+    """Compute the morphology alignment score as the inverse mean pairwise error.
+
+    Beats are scaled to ``[0, 1]`` first; the error is the mean Euclidean
+    distance over all pairs divided by the square root of the beat length.
+
+    Args:
+        beats: Array of heartbeat waveforms.
+
+    Returns:
+        ``1 / (error + 1e-12)``; higher values mean more similar beats.
+    """
     b = np.asarray([(y - y.min()) / (np.ptp(y) + 1e-12) for y in beats])
     err = pdist(b, "euclidean").mean() / np.sqrt(b.shape[1])
     return 1.0 / (err + 1e-12)
 
 
 def uniform_resample(x: np.ndarray, n: int) -> np.ndarray:
+    """Resample a signal uniformly to ``n`` samples with cubic interpolation.
+
+    Args:
+        x: Original signal samples.
+        n: Number of output samples.
+
+    Returns:
+        Array of ``n`` resampled samples on a uniform grid.
+    """
     t = np.linspace(0, len(x) - 1, n)
     return CubicSpline(np.arange(len(x)), x)(t)
 
 
 def compare_with_uniform(segments, results, infos):
-    """Trả về các dòng (nhóm, kind, n, độ dài, MAS_uniform, MAS_ours).
-    'rr': baseline = resample đều cả chu kỳ. 'r': baseline = resample đều từng nửa trước/sau R
-    (đã căn R trùng nhau) để chỉ đo lợi ích của co giãn phi tuyến theo part."""
+    """Compare the proposed stretching with uniform resampling using MAS.
+
+    For ``"rr"`` groups the baseline resamples the whole cycle uniformly. For
+    ``"r"`` pairs the baseline resamples the pre-R and post-R halves separately
+    with R aligned, isolating the benefit of non-linear per-part stretching.
+
+    Args:
+        segments: Original input segments.
+        results: Normalized :class:`SegResult` objects from
+            :meth:`ECGLengthNormalizer.fit_transform`.
+        infos: :class:`GroupInfo` objects describing the groups.
+
+    Returns:
+        List of rows ``(group, kind, n, length, MAS_uniform, MAS_ours)``.
+    """
     rows = []
     for g in infos:
         if g.kind != "rr" or len(g.members) < 2:

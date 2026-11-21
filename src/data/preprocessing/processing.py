@@ -14,20 +14,26 @@ def bandpass_filter(
     fs: float,
     order: int = 4,
 ) -> np.ndarray:
-    """
-    Butterworth bandpass filter for signal (T, leads)
+    """Apply a zero-phase Butterworth bandpass filter to a multi-lead signal.
 
     Args:
-        signal: tín hiệu đầu vào, trục 0 là thời gian.
-        lowcut: tần số cắt dưới (Hz).
-        highcut: tần số cắt trên (Hz).
-        fs: tần số lấy mẫu (Hz).
-        order: bậc bộ lọc.
+        signal: Input signal with shape ``(T, leads)``; axis 0 is time.
+        lowcut: Lower cutoff frequency in Hz.
+        highcut: Upper cutoff frequency in Hz.
+        fs: Sampling frequency in Hz.
+        order: Filter order.
+
+    Returns:
+        Filtered signal with the same shape as ``signal``.
+
+    Raises:
+        ValueError: If the cutoffs do not satisfy
+            ``0 < lowcut < highcut < fs / 2``.
     """
     nyquist = fs / 2.0
     if not (0 < lowcut < highcut < nyquist):
         raise ValueError(
-            f"Cần 0 < lowcut < highcut < fs/2, nhận "
+            f"Expected 0 < lowcut < highcut < fs/2, got "
             f"lowcut={lowcut}, highcut={highcut}, fs={fs}"
         )
 
@@ -45,14 +51,14 @@ def normalize(
     signals: np.ndarray,
     scaler: Optional[MinMaxScaler] = None,
 ) -> Tuple[np.ndarray, MinMaxScaler]:
-    """Chuẩn hoá min-max từng lead của một record về khoảng [0, 1].
+    """Min-max scale each lead of a record to ``[0, 1]``.
 
     Args:
-        signals: (T, leads).
-        scaler: scaler đã fit trước đó; nếu None thì fit mới.
+        signals: Signal with shape ``(T, leads)``.
+        scaler: Previously fitted scaler; a new one is fitted when omitted.
 
     Returns:
-        (signals đã chuẩn hoá, scaler).
+        Tuple ``(scaled_signals, scaler)``.
     """
     if scaler is None:
         scaler = MinMaxScaler(feature_range=(0, 1))
@@ -70,10 +76,20 @@ def preprocess_record(
     scaler: Optional[MinMaxScaler] = None,
     return_scaler: bool = False,
 ) -> Union[np.ndarray, Tuple[np.ndarray, MinMaxScaler]]:
-    """Pipeline tiền xử lý một record: band-pass filter -> min-max normalize.
+    """Filter one record with a bandpass and then min-max scale each lead.
 
-    Input: (T, leads) hoặc (T,).
-    Output: (T, leads) float32 trong [0, 1], kèm scaler nếu return_scaler.
+    Args:
+        signal: Input signal with shape ``(T, leads)`` or ``(T,)``.
+        lowcut: Lower cutoff frequency in Hz.
+        highcut: Upper cutoff frequency in Hz.
+        fs: Sampling frequency in Hz.
+        order: Filter order.
+        scaler: Previously fitted scaler; a new one is fitted when omitted.
+        return_scaler: Also return the fitted or supplied scaler.
+
+    Returns:
+        Float32 array with shape ``(T, leads)`` and values in ``[0, 1]``, or a
+        tuple ``(array, scaler)`` when ``return_scaler`` is true.
     """
     signals = np.asarray(signal, dtype=np.float64)
     if signals.ndim == 1:

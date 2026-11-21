@@ -18,7 +18,25 @@ def compute_morphology_metrics(
 
     data: np.ndarray, fs: int = 500, channel: int = 0
 ) -> Dict[str, float]:
-    """Đo PR, QRS, QT và QTc (Bazett) trung bình trên các beat hợp lệ."""
+    """Measure mean PR, QRS, QT and Bazett-corrected QTc intervals per beat.
+
+    Each series is delineated with NeuroKit2. Sample-based intervals are
+    converted to milliseconds and averaged over beats with valid waveform
+    onsets/offsets and a positive RR interval. An empty dictionary is returned
+    when NeuroKit2 is unavailable.
+
+    Args:
+        data: ECG series with shape ``(N, T, C)``.
+        fs: Sampling rate in Hz.
+        channel: Channel index to analyse.
+
+    Returns:
+        Dictionary with mean ``pr_interval_ms``, ``qrs_duration_ms``,
+        ``qt_interval_ms`` and ``qtc_interval_ms`` in milliseconds. A value is
+        ``NaN`` when no valid beat was found.
+
+    Note (Vietnamese): Chỉ lấy các nhịp có đỉnh và khoảng RR hợp lệ.
+    """
     if not AVAILABLE_NK:
         return {}
 
@@ -75,6 +93,7 @@ def compute_morphology_metrics(
             pass
 
     def _safe_mean(values: List[float]) -> float:
+        """Return the arithmetic mean, or NaN for an empty list."""
         return float(np.mean(values)) if values else float("nan")
 
     return {
@@ -88,7 +107,21 @@ def compute_morphology_metrics(
 def compute_hrv_metrics(
     data: np.ndarray, fs: int = 500, channel: int = 0
 ) -> Dict[str, float]:
-    """Tính SDNN, RMSSD, mean RR và pNN50 từ các R-peak."""
+    """Compute mean SDNN, RMSSD, mean RR and pNN50 from detected R-peaks.
+
+    Args:
+        data: ECG series with shape ``(N, T, C)``.
+        fs: Sampling rate in Hz.
+        channel: Channel index to analyse.
+
+    Returns:
+        Dictionary with ``sdnn_ms``, ``rmssd_ms`` and ``mean_rr_ms`` in
+        milliseconds plus ``pnn50_pct`` in percent. Each value is ``NaN`` when
+        no series has at least three R-peaks; an empty dictionary is returned
+        when NeuroKit2 is unavailable.
+
+    Note (Vietnamese): Cần ít nhất ba đỉnh R để tính khoảng RR.
+    """
     if not AVAILABLE_NK:
         return {}
 
@@ -111,6 +144,7 @@ def compute_hrv_metrics(
             pass
 
     def _safe_mean(values: List[float]) -> float:
+        """Return the arithmetic mean, or NaN for an empty list."""
         return float(np.mean(values)) if values else float("nan")
 
     return {
@@ -128,11 +162,26 @@ def hrv_comparison(
     fs: int = 500,
     channel: int = 0,
 ) -> None:
-    """Box-plot so sánh SDNN và RMSSD giữa real và synthetic."""
+    """Save box plots comparing SDNN and RMSSD for real and synthetic series.
+
+    Args:
+        real: Real ECG series with shape ``(N, T, C)``.
+        fake: Synthetic ECG series with shape ``(M, T, C)``.
+        save_path: Destination image path.
+        fs: Sampling rate in Hz.
+        channel: Channel index to analyse.
+
+    Returns:
+        None. The figure is saved to ``save_path`` and closed; nothing is
+        drawn when NeuroKit2 is unavailable.
+
+    Note (Vietnamese): Không vẽ gì nếu NeuroKit2 không khả dụng.
+    """
     if not AVAILABLE_NK:
         return
 
     def collect_hrv(data: np.ndarray) -> Dict[str, List[float]]:
+        """Collect SDNN and RMSSD values from every sample on one channel."""
         sdnn_list, rmssd_list = [], []
         for sample in data:
             sig = sample[:, channel]

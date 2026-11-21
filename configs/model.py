@@ -1,3 +1,5 @@
+"""Registry and hyperparameters for the supported BeatCNN architectures."""
+
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
@@ -16,7 +18,22 @@ __all__ = [
 
 @dataclass
 class BeatCNNConfig:
-    """Hyperparameter của một phiên bản BeatCNN (giữ tương thích checkpoint cũ)."""
+    """Hyperparameters of one BeatCNN variant, kept compatible with old checkpoints.
+
+    Args:
+        version: Registry version string (``v0``, ``v1`` or ``v2``).
+        arch: Architecture key (``paper``, ``paper_bn`` or ``resnet``).
+        channels: Output channels of each convolution or residual stage.
+        kernels: Convolution kernel widths used by the paper architectures.
+        dropout: Dropout probability before the classification head.
+        batch_norm: Whether to use batch normalization (paper ``v0`` only).
+        coord: Whether to append a positional channel to the input.
+        stem_kernel: Kernel width of the initial ResNet convolution.
+        kernel: Kernel width inside ResNet residual blocks.
+        block_dropout: Dropout probability inside ResNet residual blocks.
+        head_dropout: Dropout probability before the ResNet classification head.
+        se: Whether to apply squeeze-and-excitation in ResNet blocks.
+    """
 
     version: str = "v0"
     arch: str = "paper"  # paper | paper_bn | resnet
@@ -25,7 +42,7 @@ class BeatCNNConfig:
     dropout: float = 0.5
     batch_norm: bool = False
     coord: bool = False
-    # resnet-specific (dùng khi arch == "resnet")
+    # ResNet-specific fields, used only when arch == "resnet".
     stem_kernel: int = 15
     kernel: int = 9
     block_dropout: float = 0.1
@@ -34,20 +51,44 @@ class BeatCNNConfig:
 
     @classmethod
     def from_arch(cls, arch: str = "paper", **overrides: Any) -> "BeatCNNConfig":
+        """Build a configuration from a registered architecture name.
+
+        Args:
+            arch: Version key, alias, architecture spec or existing config.
+            **overrides: Field values that replace the registry defaults.
+
+        Returns:
+            A config whose ``arch`` and ``version`` always match the registry.
+
+        Raises:
+            ValueError: If ``arch`` is not a known architecture.
+        """
         spec = resolve_spec(arch)
         data = asdict(spec.config)
         if overrides:
             data.update(overrides)
-        # arch/version luôn do registry quyết định, tránh lệch tên.
+        # The registry always decides arch and version to avoid name drift.
         data["arch"] = spec.arch
         data["version"] = spec.version
         return cls(**data)
 
     def to_dict(self) -> Dict[str, Any]:
+        """Return all configuration fields as a plain dictionary.
+
+        Returns:
+            A new dictionary containing every field of this config.
+        """
         return asdict(self)
 
     def model_kwargs(self) -> Dict[str, Any]:
-        """Chỉ trả các kwargs mà class kiến trúc tương ứng nhận."""
+        """Return only the keyword arguments accepted by the matching model class.
+
+        Returns:
+            Constructor arguments for the selected architecture.
+
+        Raises:
+            ValueError: If ``arch`` is not one of the supported architectures.
+        """
         if self.arch in {"paper", "paper_bn"}:
             kwargs: Dict[str, Any] = {
                 "channels": tuple(self.channels),
@@ -55,7 +96,7 @@ class BeatCNNConfig:
                 "dropout": float(self.dropout),
                 "coord": bool(self.coord),
             }
-            # v0 vẫn nhận batch_norm để đọc checkpoint cũ; v1 luôn bật BN.
+            # v0 still accepts batch_norm for old checkpoints; v1 always enables it.
             if self.arch == "paper":
                 kwargs["batch_norm"] = bool(self.batch_norm)
             return kwargs
@@ -74,7 +115,19 @@ class BeatCNNConfig:
 
 @dataclass(frozen=True)
 class ArchSpec:
-    """Thông tin "danh thiếp" của một phiên bản kiến trúc."""
+    """Descriptive record for one registered architecture version.
+
+    Args:
+        version: Canonical version key such as ``v0``.
+        arch: Architecture key used by model builders.
+        name: Human-readable architecture name.
+        reference: Paper or source that introduced the variant.
+        module: Relative path to the implementation module.
+        class_name: Name of the model class inside that module.
+        aliases: Alternative names accepted by :func:`resolve_spec`.
+        notes: Short description of the architecture's structure.
+        config: Default hyperparameters for this version.
+    """
 
     version: str
     arch: str
@@ -87,6 +140,11 @@ class ArchSpec:
     config: BeatCNNConfig
 
     def to_dict(self) -> Dict[str, Any]:
+        """Serialize the spec and its hyperparameters for run metadata.
+
+        Returns:
+            Dictionary with identity fields, aliases, notes and ``params``.
+        """
         return {
             "version": self.version,
             "arch": self.arch,
@@ -104,7 +162,7 @@ _ARCH_DEFS: Tuple[Dict[str, Any], ...] = (
     {
         "version": "v0",
         "arch": "paper",
-        "name": "Paper gốc (Niroshana CNN)",
+        "name": "Original paper (Niroshana CNN)",
         "reference": "Niroshana et al., Sci. Rep. 13:11039, 2023",
         "module": "src/models/beatcnn/v0_paper.py",
         "class_name": "ECGBeatCNN",
@@ -124,11 +182,11 @@ _ARCH_DEFS: Tuple[Dict[str, Any], ...] = (
         "version": "v1",
         "arch": "paper_bn",
         "name": "Paper + BatchNorm",
-        "reference": "Biến thể của v0 (Niroshana et al., 2023)",
+        "reference": "Variant of v0 (Niroshana et al., 2023)",
         "module": "src/models/beatcnn/v1_paper_bn.py",
         "class_name": "ECGBeatCNNBatchNorm",
         "aliases": ("paper_bn", "v1_paper_bn"),
-        "notes": "Giống v0 nhưng thêm BatchNorm1d sau mỗi conv.",
+        "notes": "Same as v0 with BatchNorm1d after each convolution.",
         "config": BeatCNNConfig(
             version="v1",
             arch="paper_bn",
@@ -143,11 +201,11 @@ _ARCH_DEFS: Tuple[Dict[str, Any], ...] = (
         "version": "v2",
         "arch": "resnet",
         "name": "ResNet pre-act + SE + coord",
-        "reference": "Biến thể tự đề xuất (pre-activation ResNet + squeeze-excitation)",
+        "reference": "Proposed variant (pre-activation ResNet + squeeze-excitation)",
         "module": "src/models/beatcnn/v2_resnet.py",
         "class_name": "ECGBeatResNet",
         "aliases": ("resnet", "v2_resnet"),
-        "notes": "Stem + 5 stage pre-act residual (stride 2) + SE + kênh vị trí.",
+        "notes": "Stem + 5 pre-activation residual stages (stride 2) + SE + position channels.",
         "config": BeatCNNConfig(
             version="v2",
             arch="resnet",
@@ -173,31 +231,48 @@ ARCH_ALIASES: Dict[str, str] = {
     for alias in (spec.version, *spec.aliases)
 }
 
-# Dùng cho argparse: chấp nhận cả tên version (v0...) lẫn tên arch cũ (paper...).
+# For argparse: accept both version names (v0...) and legacy arch names (paper...).
 ARCH_CHOICES: Tuple[str, ...] = tuple(sorted(ARCH_ALIASES))
 
 
 def resolve_spec(arch: str | ArchSpec | BeatCNNConfig) -> ArchSpec:
-    """Đổi tên/alias thành ArchSpec; hỗ trợ truyền thẳng spec/config."""
+    """Resolve a name or alias to its architecture spec.
+
+    Args:
+        arch: Version key, alias, architecture spec or existing config. When a
+            config is passed, its declared ``arch`` takes precedence over a
+            mismatched default ``version``.
+
+    Returns:
+        The matching :class:`ArchSpec` from the registry.
+
+    Raises:
+        ValueError: If the name is not registered.
+    """
     if isinstance(arch, ArchSpec):
         return arch
     if isinstance(arch, BeatCNNConfig):
         spec = ARCH_SPECS.get(arch.version)
-        # Config tự tạo (không qua from_arch) có thể có version mặc định không
-        # khớp arch; trong trường hợp đó ưu tiên arch được khai báo rõ ràng.
+        # Hand-built configs may carry a default version that disagrees with
+        # their declared arch; in that case prefer the explicit arch value.
         if spec is None or (arch.arch and arch.arch != spec.arch and arch.arch in ARCH_ALIASES):
             return resolve_spec(arch.arch)
         return spec
     key = str(arch).strip().lower()
     if key not in ARCH_ALIASES:
         raise ValueError(
-            f"unknown arch '{arch}'. Chọn một trong: {', '.join(ARCH_CHOICES)}"
+            f"unknown arch '{arch}'. Choose one of: {', '.join(ARCH_CHOICES)}"
         )
     return ARCH_SPECS[ARCH_ALIASES[key]]
 
 
 def arch_specs_to_dict() -> Dict[str, Any]:
-    """Snapshot toàn bộ tham số kiến trúc (chưa đếm số tham số mô hình)."""
+    """Snapshot the hyperparameters of every registered architecture.
+
+    Returns:
+        Mapping from version key to serialized spec; model parameter counts
+        are not included.
+    """
     return {version: spec.to_dict() for version, spec in ARCH_SPECS.items()}
 
 

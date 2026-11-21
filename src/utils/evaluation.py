@@ -1,4 +1,5 @@
-"""Helper chung dùng cho evaluation: chuẩn hoá dữ liệu, nhãn, dataset và metric."""
+"""Shared helpers for evaluation: array, label, dataset and metric normalization."""
+
 from __future__ import annotations
 
 import os
@@ -10,7 +11,11 @@ from sklearn.model_selection import train_test_split
 
 
 def _load_tsgm() -> Any:
-    """Import tsgm trễ để tránh phụ thuộc backend ở thời điểm import module."""
+    """Import tsgm lazily so backend setup does not happen at module import time.
+
+    Returns:
+        The imported ``tsgm`` module, or ``None`` when it is not installed.
+    """
     os.environ.setdefault("KERAS_BACKEND", "torch")
     try:
         import tsgm
@@ -21,17 +26,43 @@ def _load_tsgm() -> Any:
 
 
 def _as_3d(data: np.ndarray, name: str = "data") -> np.ndarray:
+    """Coerce an array to shape ``(N, seq_len, features)``.
+
+    Two-dimensional input is treated as a single feature channel.
+
+    Args:
+        data: Array to normalize.
+        name: Label used in the error message.
+
+    Returns:
+        A float32 array with three dimensions.
+
+    Raises:
+        ValueError: If the array cannot be represented as three dimensions.
+    """
     arr = np.asarray(data, dtype=np.float32)
     if arr.ndim == 2:
         arr = arr[..., np.newaxis]
     if arr.ndim != 3:
         raise ValueError(
-            f"{name} phải có shape (N, seq_len, features), nhận {arr.shape}"
+            f"{name} must have shape (N, seq_len, features), got {arr.shape}"
         )
     return arr
 
 
 def _as_labels(labels: np.ndarray, name: str = "labels") -> np.ndarray:
+    """Convert labels to a flat vector of integer class indices.
+
+    Two-dimensional one-hot input is reduced with ``argmax``; higher-rank
+    input uses the first column of the flattened rows.
+
+    Args:
+        labels: Label array, either sparse or one-hot encoded.
+        name: Label used by callers for error context.
+
+    Returns:
+        A one-dimensional ``int64`` array of class indices.
+    """
     arr = np.asarray(labels)
     if arr.ndim > 1:
         arr = (
@@ -43,6 +74,14 @@ def _as_labels(labels: np.ndarray, name: str = "labels") -> np.ndarray:
 
 
 def _as_cfg(cfg: Any) -> Dict[str, Any]:
+    """Convert a mapping-like configuration object to a plain dictionary.
+
+    Args:
+        cfg: Dictionary, mapping-like object, or ``None``.
+
+    Returns:
+        A shallow copy of the configuration, or an empty dictionary.
+    """
     if cfg is None:
         return {}
     if isinstance(cfg, dict):
@@ -60,7 +99,24 @@ def prepare_and_subsample(
     max_samples: int = 500,
     seed: int = 42,
 ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
-    """Chuẩn hoá về (N, seq_len, features), cân bằng số mẫu và lấy mẫu ngẫu nhiên có seed."""
+    """Normalize both arrays to three dimensions and subsample them equally.
+
+    Each array is reduced to at most ``max_samples`` entries using independent
+    permutations of the same seeded generator, keeping real and fake samples
+    aligned with their optional labels.
+
+    Args:
+        real: Real samples with shape ``(N, seq_len)`` or ``(N, seq_len, F)``.
+        fake: Synthetic samples with the same sample count convention.
+        labels_real: Optional labels aligned with ``real``.
+        labels_fake: Optional labels aligned with ``fake``.
+        max_samples: Upper bound on the number of samples kept per array.
+        seed: Seed for the sampling permutations.
+
+    Returns:
+        Tuple of subsampled real data, fake data, real labels and fake labels;
+        label entries are ``None`` when the matching input was ``None``.
+    """
     real = np.asarray(real, dtype=np.float64)
     fake = np.asarray(fake, dtype=np.float64)
 
@@ -106,20 +162,43 @@ _METRIC_ALIASES = {
 
 
 def _normalize_metric(metric: str) -> str:
+    """Map a metric name or alias to its canonical downstream name.
+
+    Args:
+        metric: Metric name such as ``"f1"``, ``"roc_auc"`` or ``"sensitivity"``.
+
+    Returns:
+        Canonical metric key from :data:`_METRIC_ALIASES`.
+
+    Raises:
+        ValueError: If the metric name is not recognized.
+    """
     key = str(metric).lower()
     if key not in _METRIC_ALIASES:
-        raise ValueError(f"Metric downstream không hỗ trợ: {metric}")
+        raise ValueError(f"Unsupported downstream metric: {metric}")
     return _METRIC_ALIASES[key]
 
 
 def _extract_xy(dataset: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Extract feature and label arrays from a supported dataset container.
+
+    Args:
+        dataset: A tsgm ``Dataset``, an ``(X, y)`` tuple/list, a dictionary with
+            ``X``/``y`` (or ``samples``/``labels``) keys, or a bare array.
+
+    Returns:
+        Tuple of features and labels; labels are ``None`` for a bare array.
+
+    Raises:
+        ValueError: If a tuple/list dataset does not contain exactly two items.
+    """
     tsgm = _load_tsgm()
     if tsgm is not None and isinstance(dataset, tsgm.dataset.Dataset):
         return np.asarray(dataset.X), np.asarray(dataset.y)
 
     if isinstance(dataset, (tuple, list)):
         if len(dataset) != 2:
-            raise ValueError("Dataset dạng tuple/list phải là (X, y).")
+            raise ValueError("Tuple/list datasets must contain (X, y).")
         return np.asarray(dataset[0]), np.asarray(dataset[1])
 
     if isinstance(dataset, dict):
@@ -131,11 +210,28 @@ def _extract_xy(dataset: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
 
 
 def _flatten_ts(X: np.ndarray) -> np.ndarray:
+    """Flatten time-series samples into a two-dimensional feature matrix.
+
+    Args:
+        X: Samples with one or more leading dimensions.
+
+    Returns:
+        A float32 array with shape ``(N, features)``.
+    """
     X = np.asarray(X, dtype=np.float32)
     return X.reshape(len(X), -1)
 
 
 def _specificity_macro(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Compute macro-averaged specificity over the observed classes.
+
+    Args:
+        y_true: Ground-truth class indices.
+        y_pred: Predicted class indices.
+
+    Returns:
+        Mean one-versus-rest true-negative rate across all observed labels.
+    """
     labels = np.unique(np.concatenate([y_true, y_pred]))
     cm = confusion_matrix(y_true, y_pred, labels=labels)
     total = cm.sum()
@@ -150,6 +246,16 @@ def _specificity_macro(y_true: np.ndarray, y_pred: np.ndarray) -> float:
 
 
 def _positive_scores(estimator: Any, X: np.ndarray) -> Optional[np.ndarray]:
+    """Obtain per-class scores from an estimator for AUC-style metrics.
+
+    Args:
+        estimator: Fitted estimator exposing ``predict_proba`` or
+            ``decision_function``.
+        X: Feature matrix to score.
+
+    Returns:
+        The score matrix, or ``None`` if the estimator exposes neither method.
+    """
     if hasattr(estimator, "predict_proba"):
         proba = estimator.predict_proba(X)
         return np.asarray(proba)
@@ -160,6 +266,15 @@ def _positive_scores(estimator: Any, X: np.ndarray) -> Optional[np.ndarray]:
 
 
 def _as_tsgm_dataset(X: np.ndarray, y: np.ndarray) -> Any:
+    """Build a tsgm dataset, falling back to a plain tuple if tsgm is absent.
+
+    Args:
+        X: Feature samples.
+        y: Class labels.
+
+    Returns:
+        A ``tsgm.dataset.Dataset`` when available, otherwise ``(X, y)`` arrays.
+    """
     tsgm = _load_tsgm()
     if tsgm is None:
         return (np.asarray(X), np.asarray(y))
@@ -167,6 +282,15 @@ def _as_tsgm_dataset(X: np.ndarray, y: np.ndarray) -> Any:
 
 
 def _concat_datasets(*datasets: Any) -> Any:
+    """Concatenate datasets along the sample axis.
+
+    Args:
+        *datasets: At least one tsgm dataset or ``(X, y)`` pair to combine.
+
+    Returns:
+        A single tsgm dataset when the inputs are tsgm datasets, otherwise a
+        tuple of concatenated ``X`` and ``y`` arrays.
+    """
     tsgm = _load_tsgm()
     if tsgm is not None and isinstance(datasets[0], tsgm.dataset.Dataset):
         combined = datasets[0]
@@ -180,10 +304,23 @@ def _concat_datasets(*datasets: Any) -> Any:
 
 
 def _align_xy(X: np.ndarray, y: np.ndarray, name: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Normalize features and labels and verify their sample counts match.
+
+    Args:
+        X: Feature samples.
+        y: Labels aligned with ``X``.
+        name: Prefix used in the error message.
+
+    Returns:
+        Tuple of normalized three-dimensional features and flat labels.
+
+    Raises:
+        ValueError: If the number of samples differs from the number of labels.
+    """
     X = _as_3d(X, name)
     y = _as_labels(y, f"{name} labels")
     if len(X) != len(y):
-        raise ValueError(f"{name}: số mẫu X ({len(X)}) khác số nhãn ({len(y)}).")
+        raise ValueError(f"{name}: X has {len(X)} samples but there are {len(y)} labels.")
     return X, y
 
 
@@ -195,6 +332,23 @@ def _split_real_if_needed(
     n_splits: int,
     seed: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return train/test arrays, splitting ``real`` when no train split is given.
+
+    An explicit train split is used as-is. Otherwise a stratified split is
+    attempted with a test fraction derived from ``n_splits``, falling back to
+    an unstratified split when a class has fewer than two members.
+
+    Args:
+        real: Full set of real samples used as the test set or split source.
+        labels_real: Labels aligned with ``real``.
+        real_train: Optional explicit training samples.
+        labels_train: Optional labels aligned with ``real_train``.
+        n_splits: Number of cross-validation folds used to choose test size.
+        seed: Random seed for the train/test split.
+
+    Returns:
+        Tuple of ``X_train, y_train, X_test, y_test``.
+    """
     if real_train is not None and labels_train is not None:
         return (
             _as_3d(real_train, "real_train"),
@@ -215,22 +369,38 @@ def _split_real_if_needed(
 
 
 def _labels_to_tsgm_dataset(labels: np.ndarray) -> Any:
+    """Wrap labels in a dummy tsgm dataset for label-only metric calls.
+
+    Args:
+        labels: Class labels, sparse or one-hot encoded.
+
+    Returns:
+        A tsgm dataset with placeholder one-sample feature arrays.
+
+    Raises:
+        ImportError: If tsgm is not installed.
+    """
     tsgm = _load_tsgm()
     if tsgm is None:
-        raise ImportError("Cần cài đặt tsgm để tạo dataset.")
+        raise ImportError("tsgm must be installed to build a tsgm dataset.")
     y = _as_labels(labels)
     X = np.zeros((len(y), 1, 1), dtype=np.float32)
     return tsgm.dataset.Dataset(X, y)
 
 
 class _SklearnDiscriminativeModel:
-    """Adapter để dùng sklearn classifier với ``tsgm.DiscriminativeMetric``.
+    """Adapt a scikit-learn classifier to ``tsgm.DiscriminativeMetric``.
 
-    TSGM gọi ``fit(X, y, epochs=...)`` và ``predict(X)``. Adapter bỏ qua
-    ``epochs`` nhưng giữ đúng interface.
+    TSGM calls ``fit(X, y, epochs=...)`` and ``predict(X)``; the adapter
+    ignores ``epochs`` while preserving that interface.
     """
 
     def __init__(self, seed: int = 42) -> None:
+        """Create the underlying logistic-regression classifier.
+
+        Args:
+            seed: Random seed controlling classifier reproducibility.
+        """
         from sklearn.linear_model import LogisticRegression
 
         self._model = LogisticRegression(max_iter=1000, random_state=seed)
@@ -238,10 +408,28 @@ class _SklearnDiscriminativeModel:
     def fit(
         self, X: Any, y: Any, epochs: Optional[int] = None
     ) -> "_SklearnDiscriminativeModel":
+        """Flatten features and fit the wrapped classifier.
+
+        Args:
+            X: Training features.
+            y: Training labels.
+            epochs: Ignored; kept for compatibility with tsgm's interface.
+
+        Returns:
+            This adapter instance.
+        """
         X = np.asarray(X).reshape(len(X), -1)
         self._model.fit(X, np.asarray(y).reshape(-1))
         return self
 
     def predict(self, X: Any) -> np.ndarray:
+        """Predict class labels for flattened input features.
+
+        Args:
+            X: Samples to classify.
+
+        Returns:
+            Array of predicted class labels.
+        """
         X = np.asarray(X).reshape(len(X), -1)
         return np.asarray(self._model.predict(X))

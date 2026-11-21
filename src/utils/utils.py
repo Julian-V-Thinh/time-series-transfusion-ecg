@@ -1,3 +1,5 @@
+"""File-system and array helpers for segmentation artifacts and checkpoints."""
+
 from __future__ import annotations
 
 import csv
@@ -10,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+from src.utils.logging_utils import log
+
 
 def load_raw_record(
     data_dir: str,
@@ -17,7 +21,20 @@ def load_raw_record(
     dataset_name: str = "mitdb",
     leads: Optional[List[int]] = None,
 ) -> Tuple[np.ndarray, List[str]]:
-    """Đọc bản ghi thô -> (signals (T, leads), lead_names)."""
+    """Read one raw record and return its signals and lead names.
+
+    Args:
+        data_dir: Directory containing the record files.
+        rec_id: Record identifier without a file extension.
+        dataset_name: Dataset reader to use; only ``"mitdb"`` is supported.
+        leads: Optional lead indices to select from the record.
+
+    Returns:
+        Tuple of signals with shape ``(T, leads)`` and ordered lead names.
+
+    Raises:
+        ValueError: If no reader is defined for ``dataset_name``.
+    """
     if dataset_name == "mitdb":
         import wfdb
 
@@ -26,7 +43,7 @@ def load_raw_record(
         signals = record.p_signal              # (T, n_leads)
         lead_names = list(record.sig_name)
     else:
-        raise ValueError(f"Dataset '{dataset_name}' chưa được định nghĩa cách đọc.")
+        raise ValueError(f"No reader is defined for dataset '{dataset_name}'.")
 
     if leads is not None:
         signals = signals[:, leads]
@@ -43,11 +60,23 @@ def shuffle_with_trace(
     trace: List[Dict[str, Any]],
     seed: int = 42,
 ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
-    """Xáo trộn dữ liệu và cập nhật lại segment_idx trong trace."""
+    """Shuffle data in place and rewrite ``segment_idx`` in the matching trace.
+
+    Args:
+        data: Array whose first axis indexes samples.
+        trace: Metadata entries aligned with ``data`` before shuffling.
+        seed: Seed controlling the permutation.
+
+    Returns:
+        Tuple of permuted data and trace entries with refreshed indices.
+
+    Raises:
+        ValueError: If ``data`` and ``trace`` have different lengths.
+    """
     if len(data) == 0:
         return data, trace
     if len(data) != len(trace):
-        raise ValueError(f"data ({len(data)}) và trace ({len(trace)}) không khớp")
+        raise ValueError(f"data has {len(data)} samples but trace has {len(trace)} entries")
 
     rng = np.random.default_rng(seed)
     perm = rng.permutation(len(data))
@@ -61,12 +90,23 @@ def shuffle_with_trace(
     return data[perm], shuffled_trace
 
 # ============================================================================
-# Tên thư mục chạy
+# Run folder names
 # ============================================================================
-# Key của cfg_dict phải trùng với tên field trong ProcessingPipeline (data.py):
+# Keys of cfg_dict must match the field names in ProcessingPipeline:
 #   dataset_cfg | bandpass_filter_cfg | windowing_cfg | segmentation_cfg
 def build_run_folder_name(cfg_dict: Dict[str, Any], timestamp: str) -> str:
-    """Tên thư mục: <source>_<dataset>_<window tag>_bp<low>-<high>_<timestamp>."""
+    """Build a run folder name encoding the source, dataset, window and filter.
+
+    The result has the form
+    ``<source>_<dataset>_<window tag>_bp<low>-<high>_<timestamp>``.
+
+    Args:
+        cfg_dict: Serialized ``ProcessingPipeline`` configuration.
+        timestamp: Timestamp appended as the final name component.
+
+    Returns:
+        A filesystem-safe folder name for the run.
+    """
     ds = cfg_dict["dataset_cfg"]
     s = cfg_dict["segmentation_cfg"]
     w = cfg_dict["windowing_cfg"]
@@ -92,7 +132,7 @@ def build_run_folder_name(cfg_dict: Dict[str, Any], timestamp: str) -> str:
 
 
 # ============================================================================
-# Lưu artifacts
+# Artifact persistence
 # ============================================================================
 def save_segmentation_artifacts(
     save_dir: str,
@@ -103,7 +143,19 @@ def save_segmentation_artifacts(
     cfg_dict: Dict[str, Any],
     timestamp: str,
 ) -> None:
-    """Lưu train.npy, test.npy, {split}_trace.csv và metadata.json."""
+    """Write split arrays, trace CSV files and run metadata to ``save_dir``.
+
+    Empty traces are skipped so no header-only CSV files are produced.
+
+    Args:
+        save_dir: Destination directory, created when missing.
+        train: Training samples written to ``train.npy``.
+        test: Test samples written to ``test.npy``.
+        train_trace: Metadata rows for the training split.
+        test_trace: Metadata rows for the test split.
+        cfg_dict: Serialized pipeline configuration stored in the metadata.
+        timestamp: Run timestamp stored in the metadata.
+    """
     os.makedirs(save_dir, exist_ok=True)
     np.save(os.path.join(save_dir, "train.npy"), train)
     np.save(os.path.join(save_dir, "test.npy"), test)
@@ -149,14 +201,26 @@ def save_checkpoint(
     epoch: int,
     best_metric: float,
 ) -> None:
-    try: 
-        import torch 
-    except:
-        print("Utils: Please install torch for load checkpoint")
+    """Save a checkpoint atomically via a temporary file.
+
+    Writing to ``.tmp`` and then renaming prevents a partially written file
+    if the process is interrupted during the write.
+
+    Args:
+        ckpt_path: Destination path for the checkpoint.
+        diffusion: Model whose state dictionary is stored.
+        optimizer: Optimizer whose state dictionary is stored.
+        epoch: Training epoch recorded in the checkpoint.
+        best_metric: Best metric value recorded in the checkpoint.
+
+    Raises:
+        ImportError: If PyTorch is not installed.
     """
-    Lưu checkpoint an toàn thông qua tệp tạm (.tmp) rồi ghi đè nguyên tử,
-    tránh hỏng tệp khi VM bị ngắt nguồn đột ngột giữa lúc đang ghi đĩa.
-    """
+    try:
+        import torch
+    except ImportError as exc:
+        raise ImportError("PyTorch is required to save checkpoints.") from exc
+
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = ckpt_path.with_suffix(".tmp")
 
@@ -169,41 +233,36 @@ def save_checkpoint(
     torch.save(state, tmp_path)
     tmp_path.replace(ckpt_path)
 
-# # def save_checkpoint(path, model, optimizer, scheduler, scaler,
-# #                     epoch, global_step, best_metric):
-# #     ckpt = {
-# #         "model_state_dict": model.state_dict(),
-# #         "optimizer_state_dict": optimizer.state_dict(),
-# #         "scheduler_state_dict": scheduler.state_dict(),
-# #         "scaler_state_dict": scaler.state_dict() if scaler else None,
-# #         "epoch": epoch,
-# #         "global_step": global_step,
-# #         "best_metric": best_metric,
-# #         "torch_rng_state": torch.get_rng_state(),
-# #         "cuda_rng_state": torch.cuda.get_rng_state_all(),
-# #         "numpy_rng_state": np.random.get_state(),
-# #         "python_rng_state": random.getstate(),
-# #     }
-# #     tmp = path + ".tmp"
-# #     torch.save(ckpt, tmp)
-# #     os.replace(tmp, path)   # atomic write, tránh file hỏng khi ngắt giữa chừng
-
 def load_checkpoint(
     ckpt_path: Path,
     diffusion: torch.nn.Module,
     optimizer: Optional[torch.optim.Optimizer] = None,
     device: str = "cpu",
 ) -> tuple[int, float]:
-    try: 
-        import torch 
-    except:
-        print("Utils: Please install torch for load checkpoint")
+    """Restore model and optimizer state, returning the resume point.
 
-    """Khôi phục trạng thái mô hình, trả về (start_epoch, best_metric)."""
+    Args:
+        ckpt_path: Checkpoint file to read; a missing file returns the initial
+            epoch and an infinite best metric.
+        diffusion: Model to populate with restored weights.
+        optimizer: Optional optimizer to populate with restored state.
+        device: Torch device used as the load map location.
+
+    Returns:
+        Tuple of the next epoch to train and the best metric seen so far.
+
+    Raises:
+        ImportError: If PyTorch is not installed.
+    """
+    try:
+        import torch
+    except ImportError as exc:
+        raise ImportError("PyTorch is required to load checkpoints.") from exc
+
     if not ckpt_path.exists():
         return 0, float("inf")
 
-    print(f"[checkpoint] Đang khôi phục từ: {ckpt_path}")
+    log("checkpoint", f"Restoring state from {ckpt_path}")
     ckpt = torch.load(ckpt_path, map_location=device)
     diffusion.load_state_dict(ckpt["diffusion_state_dict"])
     if optimizer is not None and "diffusion_optim_state_dict" in ckpt:
@@ -211,50 +270,10 @@ def load_checkpoint(
 
     start_epoch = int(ckpt.get("epoch", 0))
     best_metric = float(ckpt.get("best_metric", float("inf")))
-    print(f"[checkpoint] Tiếp tục từ epoch {start_epoch} (best_ftd = {best_metric:.4f})")
+    log("checkpoint", f"Resuming from epoch {start_epoch} (best_ftd = {best_metric:.4f})")
     return start_epoch, best_metric
 
-# def load_checkpoint(path, model, optimizer, scheduler, scaler, device):
-#     ckpt = torch.load(path, map_location=device)
-#     model.load_state_dict(ckpt["model_state_dict"])
-#     optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-#     scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-#     if scaler and ckpt.get("scaler_state_dict"):
-#         scaler.load_state_dict(ckpt["scaler_state_dict"])
-#     torch.set_rng_state(ckpt["torch_rng_state"])
-#     if torch.cuda.is_available():
-#         torch.cuda.set_rng_state_all(ckpt["cuda_rng_state"])
-#     np.random.set_state(ckpt["numpy_rng_state"])
-#     random.setstate(ckpt["python_rng_state"])
-#     return ckpt["epoch"], ckpt["global_step"], ckpt["best_metric"]
-#
-# start_epoch, global_step, best_metric = 0, 0, -1.0
-# resume_path = "ckpt/last.pt"
-#
-# if os.path.exists(resume_path):
-#     start_epoch, global_step, best_metric = load_checkpoint(
-#         resume_path, model, optimizer, scheduler, scaler, device
-#     )
-#     print(f"Resumed from epoch {start_epoch}")
-#
-# for epoch in range(start_epoch, TOTAL_EPOCHS):   # ví dụ TOTAL_EPOCHS=12000
-#     train_one_epoch(...)
-#     val_metric = validate(...)
-#     scheduler.step()
-#
-#     # Lưu "last" mỗi epoch (hoặc mỗi N step)
-#     save_checkpoint("ckpt/last.pt", model, optimizer, scheduler,
-#                     scaler, epoch + 1, global_step, best_metric)
-#
-#     # Lưu "best" khi cải thiện
-#     if val_metric > best_metric:
-#         best_metric = val_metric
-#         save_checkpoint("ckpt/best.pt", model, optimizer, scheduler,
-#                         scaler, epoch + 1, global_step, best_metric)
-#
-#     # Lưu milestone định kỳ (ví dụ mỗi 1000 epoch)
-#     if (epoch + 1) % 1000 == 0:
-#         save_checkpoint(f"ckpt/epoch_{epoch+1}.pt", ...)
 
 def read_aami():
-    """"""
+    """Placeholder for reading AAMI annotation files; currently a no-op."""
+

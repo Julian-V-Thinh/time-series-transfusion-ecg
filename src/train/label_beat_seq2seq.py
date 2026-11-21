@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import logging
 import random
 import sys
 import time
@@ -32,21 +33,52 @@ from src.data.labeling.seq2seq_data import (
     split_train_validation,
 )
 from src.models.seq2seq import build_seq2seq
+from src.utils.logging_utils import log
 
 
 class TorchSequenceDataset(Dataset):
+    """Wrap beat sequences and their labels as a PyTorch dataset.
+
+    Attributes:
+        inputs: Float tensor of shape ``(n_sequences, seq_len, input_depth)``.
+        labels: Long tensor of shape ``(n_sequences, seq_len)``.
+    """
+
     def __init__(self, sequences: SequenceSet) -> None:
+        """Convert a :class:`SequenceSet` into tensors.
+
+        Args:
+            sequences: Sequence inputs and integer labels to wrap.
+        """
         self.inputs = torch.as_tensor(sequences.inputs, dtype=torch.float32)
         self.labels = torch.as_tensor(sequences.labels, dtype=torch.long)
 
     def __len__(self) -> int:
+        """Return the number of sequences in the dataset.
+
+        Returns:
+            Number of stored sequences.
+        """
         return int(len(self.inputs))
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return the input and label tensors at ``index``.
+
+        Args:
+            index: Zero-based sequence index.
+
+        Returns:
+            Tuple of the input tensor and the corresponding label tensor.
+        """
         return self.inputs[index], self.labels[index]
 
 
 def _default_mat_path() -> Path:
+    """Return the first existing AAMI ``.mat`` path, or the preferred default.
+
+    Returns:
+        Path used as the dataset location when ``--mat_path`` is omitted.
+    """
     root = ROOT / "artifacts" / "processed" / "labeling_seq2seq"
     candidates = [
         root / "s2s_mitbih_aami_DS1DS2.mat",
@@ -60,6 +92,14 @@ def _default_mat_path() -> Path:
 
 
 def _resolve_device(value: str) -> torch.device:
+    """Resolve a device string, mapping ``"auto"`` to CUDA when available.
+
+    Args:
+        value: Device specifier such as ``"auto"``, ``"cpu"`` or ``"cuda:0"``.
+
+    Returns:
+        Resolved :class:`torch.device`.
+    """
     if value == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(value)
@@ -70,6 +110,22 @@ def _resolve_splits(
     val_records: int,
     seed: int,
 ) -> Tuple[List[BeatRecord], List[BeatRecord], List[BeatRecord], str]:
+    """Build train/validation/test record splits from an AAMI ``.mat`` file.
+
+    Uses the official DS1/DS2 split when present; otherwise shuffles all
+    records with ``seed`` and applies an 80/10/10 split.
+
+    Args:
+        mat_path: Path to the AAMI dataset file.
+        val_records: Number of validation records carved out of DS1.
+        seed: Random seed controlling shuffling and validation selection.
+
+    Returns:
+        Train, validation and test record lists plus the split name.
+
+    Raises:
+        ValueError: If too few records are available for a random split.
+    """
     splits = load_aami_splits(mat_path)
     if "DS1" in splits and "DS2" in splits:
         train_records, val_records_list = split_train_validation(
@@ -88,11 +144,19 @@ def _resolve_splits(
     val = remaining[-n_val:]
     train = remaining[:-n_val]
     if not train:
-        raise ValueError("Không đủ record để chia train/validation/test.")
+        raise ValueError("Not enough records to build train/validation/test splits.")
     return train, val, test, "record-random-80/10/10"
 
 
 def _class_counts(labels: np.ndarray) -> Dict[str, int]:
+    """Count occurrences of each AAMI class in a label array.
+
+    Args:
+        labels: Integer label array of any shape.
+
+    Returns:
+        Mapping from class name to number of occurrences.
+    """
     flattened = np.asarray(labels, dtype=np.int64).reshape(-1)
     values, counts = np.unique(flattened, return_counts=True)
     return {
@@ -105,6 +169,15 @@ def _compute_class_weights(
     labels: np.ndarray,
     max_weight: float,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute inverse-frequency class weights with an optional cap.
+
+    Args:
+        labels: Integer label array of any shape.
+        max_weight: Upper bound for each weight; ``<= 0`` disables capping.
+
+    Returns:
+        Tuple of float32 weights per AAMI class and the raw per-class counts.
+    """
     flattened = np.asarray(labels, dtype=np.int64).reshape(-1)
     counts = np.bincount(flattened, minlength=len(AAMI_CLASSES)).astype(np.float64)
     safe_counts = np.maximum(counts, 1.0)
@@ -115,6 +188,12 @@ def _compute_class_weights(
 
 
 def _print_metrics(title: str, metrics: Dict[str, Any]) -> None:
+    """Write a formatted classification report for one evaluation split.
+
+    Args:
+        title: Human-readable name of the split, used as the report header.
+        metrics: Metric dictionary produced by :func:`classification_metrics`.
+    """
     print(f"\n=== {title} ===", flush=True)
     print(
         f"n={metrics['n_samples']} accuracy={metrics['accuracy']:.4f} "
@@ -141,6 +220,19 @@ def _train_epoch(
     grad_clip: float,
     class_weights: Optional[torch.Tensor] = None,
 ) -> Tuple[float, float]:
+    """Run one training epoch with teacher forcing and gradient clipping.
+
+    Args:
+        model: Sequence-to-sequence model to train.
+        loader: DataLoader yielding input and label batches.
+        optimizer: Optimizer used to update model parameters.
+        device: Device on which to run the epoch.
+        grad_clip: Gradient-norm cap; ``<= 0`` disables clipping.
+        class_weights: Optional per-class loss weights.
+
+    Returns:
+        Mean loss per label and accuracy over all predicted labels.
+    """
     model.train()
     total_loss = 0.0
     total_correct = 0
@@ -175,6 +267,17 @@ def _evaluate_teacher_forcing(
     device: torch.device,
     class_weights: Optional[torch.Tensor] = None,
 ) -> Dict[str, Any]:
+    """Evaluate the model on a loader using teacher-forced decoding.
+
+    Args:
+        model: Model to evaluate.
+        loader: DataLoader yielding input and label batches.
+        device: Device on which to run evaluation.
+        class_weights: Optional per-class loss weights.
+
+    Returns:
+        Classification metrics plus the mean loss under the ``"loss"`` key.
+    """
     model.eval()
     total_loss = 0.0
     total_items = 0
@@ -206,6 +309,16 @@ def _evaluate_autoregressive(
     loader: DataLoader,
     device: torch.device,
 ) -> Dict[str, Any]:
+    """Evaluate the model by generating labels step by step.
+
+    Args:
+        model: Model exposing a :meth:`generate` method.
+        loader: DataLoader yielding input and label batches.
+        device: Device on which to run evaluation.
+
+    Returns:
+        Classification metrics computed from the generated labels.
+    """
     model.eval()
     predictions: List[np.ndarray] = []
     targets_all: List[np.ndarray] = []
@@ -231,6 +344,21 @@ def _checkpoint_payload(
     val_metrics: Dict[str, Any],
     class_weights: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
+    """Build the serializable checkpoint payload for the selected model.
+
+    Args:
+        model: Model whose state dictionary is stored.
+        model_config: Architecture configuration to record.
+        args: Parsed CLI arguments supplying sequence and channel settings.
+        mat_path: Path of the source AAMI dataset file.
+        mat_sha256: Digest of the source dataset file.
+        epoch: Epoch at which this checkpoint was selected.
+        val_metrics: Validation metrics achieved at ``epoch``.
+        class_weights: Optional per-class weights used during training.
+
+    Returns:
+        Dictionary ready to be written with :func:`torch.save`.
+    """
     return {
         "model_state_dict": {
             key: value.detach().cpu() for key, value in model.state_dict().items()
@@ -265,6 +393,14 @@ def _checkpoint_payload(
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse command-line arguments for seq2seq label training.
+
+    Args:
+        argv: Argument strings to parse; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Parsed arguments as an :class:`argparse.Namespace`.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mat_path", type=Path, default=_default_mat_path())
     parser.add_argument(
@@ -303,24 +439,37 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip_autoregressive_test",
         action="store_true",
-        help="bỏ đánh giá sinh nhãn tự hồi quy trên test",
+        help="Skip autoregressive label generation evaluation on the test set",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Train, select and evaluate the beat-level seq2seq label model.
+
+    Args:
+        argv: Argument strings to parse; defaults to ``sys.argv[1:]``.
+
+    Returns:
+        Exit code ``0`` on success.
+
+    Raises:
+        FileNotFoundError: If the AAMI ``.mat`` file does not exist.
+        ValueError: If a numeric CLI argument is invalid.
+        RuntimeError: If validation never produced a checkpoint to save.
+    """
     args = parse_args(argv)
     mat_path = Path(args.mat_path).resolve()
     if not mat_path.exists():
-        raise FileNotFoundError(f"Không thấy file AAMI .mat: {mat_path}")
+        raise FileNotFoundError(f"AAMI .mat file not found: {mat_path}")
     if args.input_depth % args.n_channels != 0:
-        raise ValueError("input_depth phải chia hết cho n_channels.")
+        raise ValueError("input_depth must be divisible by n_channels.")
     if args.seq_len < 1:
-        raise ValueError("seq_len phải >= 1.")
+        raise ValueError("seq_len must be >= 1.")
     if args.stride < 0:
-        raise ValueError("stride phải >= 0.")
+        raise ValueError("stride must be >= 0.")
     if args.epochs < 1:
-        raise ValueError("epochs phải >= 1.")
+        raise ValueError("epochs must be >= 1.")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -355,17 +504,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed=args.seed + 2,
     )
 
-    print(f"[label-train] mat      : {mat_path}", flush=True)
-    print(f"[label-train] split    : {split_name}", flush=True)
-    print(
-        f"[label-train] records  : train={len(train_records)} "
+    log("label", f"mat      : {mat_path}")
+    log("label", f"split    : {split_name}")
+    log(
+        "label",
+        f"records  : train={len(train_records)} "
         f"val={len(val_records)} test={len(test_records)}",
-        flush=True,
     )
-    print(
-        f"[label-train] sequences: train={len(train_set)} val={len(val_set)} "
+    log(
+        "label",
+        f"sequences: train={len(train_set)} val={len(val_set)} "
         f"test={len(test_set)} (seq_len={args.seq_len}, stride={stride})",
-        flush=True,
     )
 
     loaders = {
@@ -411,21 +560,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         loss_class_weights = torch.as_tensor(
             weights_with_go, dtype=torch.float32, device=device
         )
-        print(
-            "[label-train] class weights: "
+        log(
+            "label",
+            "class weights: "
             + ", ".join(
                 f"{name}={float(weight):.3f}"
                 for name, weight in zip(AAMI_CLASSES, class_weights_np)
             ),
-            flush=True,
         )
-        print(
-            "[label-train] train counts : "
+        log(
+            "label",
+            "train counts : "
             + ", ".join(
                 f"{name}={int(count)}"
                 for name, count in zip(AAMI_CLASSES, train_class_counts)
             ),
-            flush=True,
         )
 
     model = build_seq2seq(model_config).to(device)
@@ -469,14 +618,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "seconds": elapsed,
             }
         )
-        print(
-            f"[label-train] epoch {epoch}/{args.epochs} "
+        log(
+            "label",
+            f"epoch {epoch}/{args.epochs} "
             f"train_loss={train_loss:.4f} train_acc={train_accuracy:.4f} "
             f"val_loss={val_metrics['loss']:.4f} "
             f"val_acc={val_metrics['accuracy']:.4f} "
             f"val_macro_f1={val_metrics['macro_f1']:.4f} "
             f"({elapsed:.1f}s)",
-            flush=True,
         )
         save_json(output_dir / "history.json", history)
 
@@ -501,15 +650,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             epochs_without_improvement += 1
             if args.patience > 0 and epochs_without_improvement >= args.patience:
-                print(
-                    f"[label-train] early stop tại epoch {epoch} "
-                    f"(best epoch={best_epoch})",
-                    flush=True,
+                log(
+                    "label",
+                    f"early stop at epoch {epoch} (best epoch={best_epoch})",
                 )
                 break
 
     if best_state is None:
-        raise RuntimeError("Không có checkpoint nào được lưu.")
+        raise RuntimeError("No checkpoint was saved.")
     model.load_state_dict(best_state)
     model.eval()
 
@@ -616,12 +764,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     checkpoint["history"] = history
     torch.save(checkpoint, checkpoint_path)
 
-    print(f"\n[label-train] checkpoint: {checkpoint_path}", flush=True)
-    print(f"[label-train] report    : {output_dir / 'training_report.json'}", flush=True)
+    log("label", f"checkpoint: {checkpoint_path}")
+    log("label", f"report    : {output_dir / 'training_report.json'}")
     return 0
 
 
-# TODO: bổ sung thêm AUROC để đánh giá khi dữ liệu mất cân bằng 
+# TODO: Add AUROC for evaluation on imbalanced data.
+# Vietnamese: Bổ sung AUROC để đánh giá khi dữ liệu mất cân bằng.
 
 if __name__ == "__main__":
     raise SystemExit(main())

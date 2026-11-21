@@ -48,11 +48,11 @@ def _frechet_distance_from_features(
     if X_f.ndim == 1:
         X_f = X_f[:, np.newaxis]
     if X_r.ndim != 2 or X_f.ndim != 2:
-        raise ValueError("Features phải có shape (N, D) sau khi flatten.")
+        raise ValueError("Features must have shape (N, D) after flattening.")
     if X_r.shape[1] != X_f.shape[1]:
         raise ValueError(
-            "real_features và fake_features phải có cùng số chiều, "
-            f"nhận {X_r.shape[1]} và {X_f.shape[1]}."
+            "real_features and fake_features must have the same dimension, "
+            f"got {X_r.shape[1]} and {X_f.shape[1]}."
         )
     if len(X_r) == 0 or len(X_f) == 0:
         return float("nan")
@@ -85,7 +85,7 @@ def _encode_context_features(
     """Encode time series with a TS2Vec-like or generic sequence encoder."""
     data = _as_3d(data, "data")
     if encoder is None:
-        raise ValueError("Cần cung cấp encoder để sinh context embedding.")
+        raise ValueError("An encoder is required to produce context embeddings.")
 
     if hasattr(encoder, "encode"):
         try:
@@ -127,7 +127,7 @@ def _encode_context_features(
     if callable(encoder):
         return np.asarray(encoder(data), dtype=np.float64)
 
-    raise TypeError(f"Không hỗ trợ encoder kiểu {type(encoder)!r}.")
+    raise TypeError(f"Unsupported encoder type: {type(encoder)!r}.")
 
 
 
@@ -142,31 +142,34 @@ def compute_ks_test_score(
     seed: int = 42,
     return_details: bool = False,
 ) -> Union[float, Dict[str, Any]]:
-    """Two-sample Kolmogorov-Smirnov (KS) statistic between real and synthetic.
+    """Compute a two-sample KS statistic comparing real and synthetic data.
 
-    For continuous features the statistic is computed with
-    :func:`scipy.stats.ks_2samp`. For categorical/discrete features the
-    Syntheval convention is followed: the total-variation distance is used as
-    the test statistic and its null distribution is obtained by a permutation
-    test. The returned scalar is the average statistic over all selected
-    features; use ``return_details=True`` for per-feature statistics and
-    p-values.
+    Continuous features use :func:`scipy.stats.ks_2samp`. Discrete/categorical
+    features follow the Syntheval convention: the total-variation distance is
+    the statistic and its null distribution comes from a permutation test. The
+    returned scalar averages the statistic over all selected features.
 
-    Parameters
-    ----------
-    real, fake:
-        Either pandas ``DataFrame`` objects or arrays with shape
-        ``(N, T, C)``. ``features`` selects DataFrame columns or channel
-        indices for array inputs (all features when ``None``).
-    categorical_features:
-        Columns (DataFrame) or channel indices (array) treated as discrete.
-    n_permutations:
-        Number of permutations for discrete features.
-    alpha:
-        Significance level used to count significant tests.
-    return_details:
-        Return a dictionary with average statistic, standard error, average
-        p-value and per-feature results instead of a single float.
+    Args:
+        real: Pandas DataFrame or array with shape ``(N, T, C)``.
+        fake: Pandas DataFrame or array with shape ``(M, T, C)``.
+        features: DataFrame column names or array channel indices to test; all
+            shared columns/channels when ``None``.
+        categorical_features: Columns or channel indices treated as discrete.
+        n_permutations: Number of permutations for discrete features.
+        alpha: Significance level used to count significant tests.
+        seed: Random seed for the permutation tests.
+        return_details: If true, return per-feature results and aggregate error
+            estimates instead of a single float.
+
+    Returns:
+        Average test statistic, or a dictionary when ``return_details`` is
+        true. The dictionary has keys ``avg_stat``, ``stat_err``, ``avg_ks``,
+        ``ks_err``, ``avg_tvd``, ``tvd_err``, ``avg_pval``, ``pval_err``,
+        ``num_significant``, ``fraction_significant`` and ``per_feature``.
+
+    Raises:
+        KeyError: A requested DataFrame column is missing from an input.
+        IndexError: A requested channel index is out of range.
 
     References
     ----------
@@ -192,6 +195,7 @@ def compute_ks_test_score(
     from scipy.stats import ks_2samp, permutation_test
 
     def _total_variation_distance(x: Sequence[Any], y: Sequence[Any]) -> float:
+        """Compute the total variation distance between two discrete samples."""
         counts_x, counts_y = Counter(x), Counter(y)
         keys = counts_x.keys() | counts_y.keys()
         return float(
@@ -205,6 +209,7 @@ def compute_ks_test_score(
     def _discrete_ks(
         x: Sequence[Any], y: Sequence[Any], rng: np.random.Generator
     ) -> Tuple[float, float]:
+        """Run a permutation test using total variation distance as statistic."""
         result = permutation_test(
             (x, y),
             _total_variation_distance,
@@ -232,7 +237,7 @@ def compute_ks_test_score(
         )
         for column in columns:
             if column not in real.columns or column not in fake.columns:
-                raise KeyError(f"Không tìm thấy cột {column!r} trong cả hai DataFrame.")
+                raise KeyError(f"Column {column!r} not found in both DataFrames.")
             x = real[column].to_numpy()
             y = fake[column].to_numpy()
             is_categorical = column in categorical or not (
@@ -261,8 +266,8 @@ def compute_ks_test_score(
         fake_arr = _as_3d(np.asarray(fake), "fake")
         if real_arr.shape[1:] != fake_arr.shape[1:]:
             raise ValueError(
-                "real và fake phải có cùng shape (T, C), nhận "
-                f"{real_arr.shape[1:]} và {fake_arr.shape[1:]}."
+                "real and fake must have the same (T, C) shape; got "
+                f"{real_arr.shape[1:]} and {fake_arr.shape[1:]}."
             )
         n_channels = real_arr.shape[2]
         channel_indices = (
@@ -272,7 +277,7 @@ def compute_ks_test_score(
         )
         for channel in channel_indices:
             if not 0 <= channel < n_channels:
-                raise IndexError(f"Channel index {channel} nằm ngoài phạm vi.")
+                raise IndexError(f"Channel index {channel} is out of range.")
             x = real_arr[:, :, channel].reshape(-1)
             y = fake_arr[:, :, channel].reshape(-1)
             if channel in categorical:
@@ -294,6 +299,7 @@ def compute_ks_test_score(
             }
 
     def _mean_and_se(values: Sequence[float]) -> Tuple[float, float]:
+        """Return the sample mean and standard error, or NaN values if empty."""
         if not values:
             return float("nan"), float("nan")
         mean_value = float(np.mean(values))

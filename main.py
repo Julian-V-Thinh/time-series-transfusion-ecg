@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Entry point chạy pipeline theo cấu trúc hiện tại của project.
+"""Dispatch entry point for the project's pipeline scripts.
 
-    python main.py <stage> [options]                  # pipeline sinh (GN)
-    python main.py gn <stage> [options]              # tường minh, như trên
-    python main.py beat-cnn <stage> [options]         # pipeline BeatCNN/CF
-    python main.py cf <stage> [options]               # alias của beat-cnn
+    python main.py <stage> [options]                  # generative (GN) pipeline
+    python main.py gn <stage> [options]              # explicit form of the above
+    python main.py beat-cnn <stage> [options]         # BeatCNN/classification pipeline
+    python main.py cf <stage> [options]               # alias of beat-cnn
 
-Nếu không truyền flow, mặc định là ``gn`` để giữ tương thích với lệnh cũ
-`python main.py all ...`.
+When no flow is supplied, ``gn`` is used to keep the legacy command
+``python main.py all ...`` working.
 """
 
 from __future__ import annotations
@@ -15,6 +15,8 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+
+from src.utils.logging_utils import log
 
 FLOW_SCRIPTS = {
     "gn": "run_pipeline.py",
@@ -27,6 +29,12 @@ DEFAULT_FLOW = "gn"
 
 
 def main() -> None:
+    """Select the pipeline script, normalize the stage argument and exec it.
+
+    The flow prefix is optional and defaults to ``"gn"``. If the first
+    remaining argument is not a known stage, ``"all"`` is inserted so that
+    option-only invocations still run the full pipeline.
+    """
     root_dir = Path(__file__).resolve().parent
 
     python_exe = os.environ.get("PYTHON")
@@ -45,8 +53,8 @@ def main() -> None:
     script_path = root_dir / "scripts" / FLOW_SCRIPTS[flow]
     args = [python_exe, str(script_path)]
 
-    # pipelines nhận stage là argument đầu tiên. Giữ hành vi cũ của `main.py`:
-    # nếu người dùng chỉ truyền options thì mặc định chạy stage `all`.
+    # Pipelines expect the stage as their first argument. Preserve the legacy
+    # behavior: option-only invocations default to the "all" stage.
     known_stages = {
         "all", "segment", "train_label", "train", "label", "evaluate", "adaptive",
     }
@@ -54,7 +62,7 @@ def main() -> None:
         argv.insert(0, "all")
     args.extend(argv)
 
-    print(f"[main] flow={flow} script={script_path.name} args={' '.join(args[2:])}", flush=True)
+    log("main", f"flow={flow} script={script_path.name} args={' '.join(args[2:])}")
     os.execv(python_exe, args)
 
 

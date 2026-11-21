@@ -1,1 +1,1 @@
-"""Cấu hình tập trung cho pipeline: dataset, tiền xử lý, augmentation, model."""
+"""Centralized configuration for the pipeline: datasets, preprocessing, augmentation, and models."""

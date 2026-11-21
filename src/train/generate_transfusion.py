@@ -1,7 +1,17 @@
+"""Train a 1D Transfusion diffusion model for ECG signal synthesis.
+
+The script prepares (or reuses) segmented data, trains the diffusion model,
+checkpoints it on graceful shutdown, and writes synthetic samples plus
+evaluation artifacts to a timestamped experiment directory.
+
+Note (Vietnamese): Huấn luyện mô hình khuếch tán Transfusion để tổng hợp tín hiệu ECG.
+"""
+
 from __future__ import annotations
 
 import gc
 import json
+import logging
 import os
 import signal
 import sys
@@ -40,11 +50,19 @@ from src.models.transfusion import TransEncoder, GaussianDiffusion1D
 from src.data.loader.loader_gn import load_data
 from src.data.segmentation.segment_gen import segment
 from src.evaluation.evl_gen import evaluate_training_step
+from src.utils.logging_utils import log
 from src.utils.utils import load_checkpoint, save_checkpoint
 
 
 class GracefulKiller:
+    """Request a clean stop from termination and interrupt signals.
+
+    The handler only sets :attr:`stop_requested` instead of exiting at once,
+    allowing the training loop to finish the current step and save a checkpoint.
+    """
+
     def __init__(self):
+        """Register handlers for SIGTERM, SIGINT and SIGUSR1 when available."""
         self.stop_requested = False
         try:
             signal.signal(signal.SIGTERM, self._handler)
@@ -55,12 +73,27 @@ class GracefulKiller:
             pass
 
     def _handler(self, signum, frame):
+        """Mark a stop as requested after receiving a signal.
+
+        Args:
+            signum: Numeric identifier of the received signal.
+            frame: Current stack frame supplied by :mod:`signal`.
+        """
         sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
-        print(f"\n[signal] Nhận tín hiệu {sig_name}! Sẽ lưu checkpoint và thoát ngay sau bước hiện tại...")
+        log(
+            "generate",
+            f"Received {sig_name}; saving a checkpoint and exiting after the current step.",
+            logging.WARNING,
+        )
         self.stop_requested = True
 
 
 def parse_args():
+    """Parse command-line arguments for Transfusion training.
+
+    Returns:
+        Parsed arguments as an :class:`argparse.Namespace`.
+    """
     parser = argparse.ArgumentParser()
 
     parser.add_argument('--dataset_name', choices=['mitdb', 'ptbxl', 'cinc'], default='mitdb', type=str)
@@ -93,14 +126,22 @@ def parse_args():
     parser.add_argument('--segment', action='store_true', default=True)
     parser.add_argument('--no_segment', action='store_true', default=False)
     parser.add_argument('--max_train_batches', default=0, type=int,
-                        help='giới hạn số batch mỗi epoch (0 = không giới hạn)')
+                        help='Maximum number of batches per epoch (0 = unlimited)')
     parser.add_argument('--max_eval_samples', default=250, type=int,
-                        help='số mẫu tối đa dùng cho eval/sampling cuối')
+                        help='Maximum number of samples used for final evaluation/sampling')
 
     return parser.parse_args()
 
 
 def load_config(args=None):
+    """Build the preprocessing pipeline configuration for training.
+
+    Args:
+        args: Parsed CLI arguments; defaults to ``None`` for built-in values.
+
+    Returns:
+        Configured :class:`ProcessingPipeline` instance.
+    """
     cfg = ProcessingPipeline(
         dataset_cfg=MITBIHDataset(
             data_dir=args.data_dir if args and args.data_dir else "./datasets/mitdb/1.0.0",
@@ -113,6 +154,15 @@ def load_config(args=None):
 
 
 def trainer(cfg, args):
+    """Train the diffusion model and write checkpoints, samples and metrics.
+
+    Args:
+        cfg: Preprocessing/data configuration describing the dataset.
+        args: Parsed CLI arguments controlling the model, optimisation and I/O.
+
+    Raises:
+        ValueError: If no processed-data directory can be found.
+    """
     killer = GracefulKiller()
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
@@ -130,7 +180,9 @@ def trainer(cfg, args):
                 processed_path = str(candidates[-1])
 
     if processed_path is None:
-        raise ValueError("Không tìm thấy đường dẫn dữ liệu đã xử lý. Vui lòng cung cấp --processed_dir hoặc chạy với segmentation.")
+        raise ValueError(
+            "No processed-data path found. Provide --processed_dir or run with segmentation enabled."
+        )
 
     train_loader, test_loader, metadata = load_data(
         args.dataset_name,
@@ -277,7 +329,10 @@ def trainer(cfg, args):
                     save_checkpoint(ckpt_dir / "last.pt", diffusion, optimizer, epoch, best_metric=best_ftd)
                     writer.flush()
                     writer.close()
-                    print(f"[signal] Đã lưu trạng thái tại epoch {epoch} vào {ckpt_dir / 'last.pt'}. Thoát an toàn.")
+                    log(
+                        "generate",
+                        f"Saved state at epoch {epoch} to {ckpt_dir / 'last.pt'}; exiting safely.",
+                    )
                     sys.exit(0)
 
             mean_loss = epoch_loss / max(1, num_batches)
@@ -285,7 +340,10 @@ def trainer(cfg, args):
             writer.add_scalar("train/loss", mean_loss, current_epoch)
 
             if current_epoch % args.log_every == 0 or current_epoch == 1:
-                tqdm.write(f"Epoch [{current_epoch}/{args.training_epoch}] | Mean Loss: {mean_loss:.6f}")
+                log(
+                    "generate",
+                    f"Epoch {current_epoch}/{args.training_epoch} - mean loss: {mean_loss:.6f}",
+                )
 
             if current_epoch % args.eval_every == 0 or current_epoch == args.training_epoch:
                 diffusion.eval()
@@ -342,9 +400,9 @@ def trainer(cfg, args):
                     if current_ftd < best_ftd:
                         best_ftd = current_ftd
                         save_checkpoint(ckpt_dir / "best.pt", diffusion, optimizer, current_epoch, best_metric=best_ftd)
-                        tqdm.write(f"  --> [Best Model] Cập nhật FTD mới tốt nhất: {best_ftd:.4f} tại epoch {current_epoch}")
+                        log("generate", f"New best FTD: {best_ftd:.4f} at epoch {current_epoch}")
                 except Exception as e:
-                    print(f"[WARN] Đánh giá bước {current_epoch} thất bại: {e}")
+                    log("generate", f"Step evaluation at epoch {current_epoch} failed: {e}", logging.WARNING)
 
                 save_checkpoint(ckpt_dir / "last.pt", diffusion, optimizer, current_epoch, best_metric=best_ftd)
                 del synth_tensor, synth_np, synth_np_eval
@@ -354,7 +412,7 @@ def trainer(cfg, args):
 
     except Exception:
         if (ckpt_dir / "last.pt").exists():
-            print(f"[checkpoint] Đã có checkpoint gần nhất tại {ckpt_dir / 'last.pt'}")
+            log("generate", f"Latest checkpoint is available at {ckpt_dir / 'last.pt'}")
         raise
 
     save_checkpoint(ckpt_dir / f"{run_id}-final.pt", diffusion, optimizer, args.training_epoch, best_metric=best_ftd)
@@ -375,11 +433,11 @@ def trainer(cfg, args):
                 final_samples_out = final_samples
             np.save(exp_dir / "final_best_synthetic.npy", final_samples_out)
     except Exception as e:
-        print(f"[WARN] Final sampling/eval thất bại: {e}")
+        log("generate", f"Final sampling/evaluation failed: {e}", logging.WARNING)
 
     writer.close()
 
-    print(f"[Hoàn tất] Toàn bộ kết quả và trọng số được lưu tại: {exp_dir}")
+    log("generate", f"All results and weights were saved to: {exp_dir}")
 
 
 

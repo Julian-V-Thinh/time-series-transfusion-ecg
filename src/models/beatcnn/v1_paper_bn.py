@@ -1,7 +1,10 @@
-"""v1 - Paper của Niroshana kèm BatchNorm.
+"""v1 - Niroshana's paper architecture with BatchNorm.
 
-Biến thể này giữ nguyên 5 lớp conv/pool của v0 nhưng chèn BatchNorm1d sau
-mỗi Conv1d. Nằm ở file riêng để dễ bật/tắt khi so sánh (xem ARCH_SPECS).
+This variant keeps the five conv/pool layers of v0 but inserts BatchNorm1d
+after each Conv1d. It lives in a separate file so it can be toggled easily
+when comparing architectures (see ARCH_SPECS).
+
+Note (Vietnamese): Biến thể này giữ nguyên v0 và chèn BatchNorm sau mỗi conv.
 """
 
 from __future__ import annotations
@@ -14,7 +17,14 @@ __all__ = ["ECGBeatCNNBatchNorm"]
 
 
 class ECGBeatCNNBatchNorm(ECGBeatCNN):
-    """v1: v0 + BatchNorm1d sau mỗi conv."""
+    """v0 architecture with BatchNorm1d after every convolution.
+
+    Args:
+        channels: Output channels of the five convolutional stages.
+        kernels: Kernel widths of the five convolutional stages; must be odd.
+        dropout: Dropout probability applied before the classification head.
+        coord: Whether to append a positional ramp channel to the input.
+    """
 
     arch = "paper_bn"
     version = "v1"
@@ -26,6 +36,14 @@ class ECGBeatCNNBatchNorm(ECGBeatCNN):
         dropout: float = 0.5,
         coord: bool = False,
     ):
+        """Construct a ECGBeatCNNBatchNorm instance.
+
+        Args:
+            channels: Output channels of the five convolutional stages.
+            kernels: Kernel widths of the five convolutional stages; must be odd.
+            dropout: Dropout probability applied before the classification head.
+            coord: Whether to append a positional ramp channel to the input.
+        """
         super().__init__(
             channels=channels,
             kernels=kernels,

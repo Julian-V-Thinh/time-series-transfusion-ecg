@@ -21,10 +21,25 @@ from src.data.labeling.seq2seq_data import (
     sha256_file,
 )
 from src.models.seq2seq import BeatSeq2Seq, build_seq2seq
+from src.utils.logging_utils import log
 
 
 @dataclass(frozen=True)
 class LabelModelBundle:
+    """Loaded label model together with its checkpoint metadata.
+
+    Attributes:
+        model: Seq2seq model in evaluation mode.
+        checkpoint: Raw checkpoint dictionary.
+        checkpoint_path: Resolved path of the checkpoint file.
+        classes: Class names in label-index order.
+        input_depth: Number of samples expected per beat frame.
+        n_channels: Number of channels recorded in the checkpoint.
+        trained_seq_len: Sequence length used during training.
+        synthetic_normalization: Normalization expected for synthetic inputs.
+        device: Device the model runs on.
+    """
+
     model: BeatSeq2Seq
     checkpoint: Dict[str, Any]
     checkpoint_path: Path
@@ -37,6 +52,7 @@ class LabelModelBundle:
 
 
 def _resolve_device(value: str) -> torch.device:
+    """Resolve the requested compute device, including ``auto``."""
     if value == "auto":
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
     return torch.device(value)
@@ -46,9 +62,25 @@ def load_label_model(
     checkpoint_path: str | Path,
     device: str = "auto",
 ) -> LabelModelBundle:
+    """Load a trained seq2seq label model and its configuration.
+
+    Args:
+        checkpoint_path: Path to the model checkpoint.
+        device: ``"auto"`` selects CUDA when available, otherwise a torch
+            device string such as ``"cpu"``.
+
+    Returns:
+        :class:`LabelModelBundle` holding the model in evaluation mode and the
+        metadata needed to preprocess synthetic inputs.
+
+    Raises:
+        FileNotFoundError: If the checkpoint does not exist.
+        TypeError: If the checkpoint is not a dictionary.
+        ValueError: If the model config or state dict is missing.
+    """
     path = Path(checkpoint_path).resolve()
     if not path.exists():
-        raise FileNotFoundError(f"Không thấy label model checkpoint: {path}")
+        raise FileNotFoundError(f"Label model checkpoint not found: {path}")
 
     torch_device = _resolve_device(device)
     try:
@@ -56,11 +88,11 @@ def load_label_model(
     except TypeError:
         checkpoint = torch.load(path, map_location=torch_device)
     if not isinstance(checkpoint, dict):
-        raise TypeError(f"Checkpoint phải là dict, nhận {type(checkpoint)!r}.")
+        raise TypeError(f"Checkpoint must be a dict, got {type(checkpoint)!r}.")
 
     model_config = checkpoint.get("model_config") or checkpoint.get("config")
     if not isinstance(model_config, dict):
-        raise ValueError("Checkpoint thiếu model_config để khởi tạo kiến trúc.")
+        raise ValueError("Checkpoint is missing model_config needed to build the architecture.")
     classes = tuple(checkpoint.get("classes") or AAMI_CLASSES)
     config = dict(model_config)
     config["n_classes"] = len(classes)
@@ -71,7 +103,7 @@ def load_label_model(
         or checkpoint.get("model")
     )
     if not isinstance(state, dict):
-        raise ValueError("Checkpoint thiếu model_state_dict/state_dict.")
+        raise ValueError("Checkpoint is missing model_state_dict/state_dict.")
 
     model = build_seq2seq(config)
     model.load_state_dict(state)
@@ -102,6 +134,24 @@ def predict_frames(
     global_mean: Optional[float] = None,
     global_std: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Predict one AAMI label per synthetic window.
+
+    Args:
+        bundle: Loaded label model and its preprocessing metadata.
+        data: Synthetic windows with shape ``(N, seq_len)`` or
+            ``(N, seq_len, channels)``.
+        batch_size: Number of frames forwarded per batch.
+        channel: Channel index for three-dimensional input.
+        normalize: Normalization override; the checkpoint default is used when
+            omitted.
+        global_mean: Mean for ``"global"`` normalization.
+        global_std: Standard deviation for ``"global"`` normalization.
+
+    Returns:
+        Tuple ``(labels, probabilities, logits, frames, preprocessing)`` where
+        the first three arrays have one row per window and the last two hold
+        the prepared inputs and their metadata.
+    """
     method = normalize or bundle.synthetic_normalization
     frames, preprocessing = prepare_synthetic_frames(
         data,
@@ -155,6 +205,7 @@ def predict_frames(
 
 
 def _checkpoint_metadata(bundle: LabelModelBundle) -> Dict[str, Any]:
+    """Collect training metadata from the label-model checkpoint."""
     checkpoint = bundle.checkpoint
     keys = (
         "best_epoch",
@@ -183,6 +234,7 @@ def _confidence_summary(
     probabilities: np.ndarray,
     classes: Sequence[str],
 ) -> Dict[str, Any]:
+    """Summarize prediction confidence per class."""
     if len(labels) == 0:
         return {
             "mean": None,
@@ -222,6 +274,7 @@ def _write_predictions_csv(
     probabilities: np.ndarray,
     classes: Sequence[str],
 ) -> None:
+    """Write per-beat predictions and probabilities to a CSV file."""
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(
@@ -259,9 +312,32 @@ def generate_synthetic_labels(
     copy_model: bool = True,
     device: str = "auto",
 ) -> Dict[str, Any]:
+    """Label synthetic windows and write predictions and metadata to disk.
+
+    Args:
+        synthetic_path: Path to the synthetic signal array.
+        checkpoint_path: Path to the trained label model checkpoint.
+        output_dir: Directory for prediction arrays, CSV and metadata.
+        batch_size: Number of frames per inference batch.
+        channel: Channel index for three-dimensional input.
+        normalize: Normalization override for synthetic inputs.
+        global_mean: Mean for ``"global"`` normalization.
+        global_std: Standard deviation for ``"global"`` normalization.
+        copy_model: Copy the checkpoint into ``output_dir`` when true.
+        device: Device selector passed to :func:`load_label_model`.
+
+    Returns:
+        Metadata dictionary describing the model, input, predictions and
+        output files.
+
+    Raises:
+        FileNotFoundError: If the synthetic data file does not exist.
+        RuntimeError: If the number of labels differs from the number of
+            synthetic windows.
+    """
     synthetic_file = Path(synthetic_path).resolve()
     if not synthetic_file.exists():
-        raise FileNotFoundError(f"Không thấy synthetic data: {synthetic_file}")
+        raise FileNotFoundError(f"Synthetic data not found: {synthetic_file}")
 
     output_path = Path(output_dir).resolve()
     output_path.mkdir(parents=True, exist_ok=True)
@@ -279,7 +355,8 @@ def generate_synthetic_labels(
     )
     if len(labels) != len(data):
         raise RuntimeError(
-            f"Số nhãn ({len(labels)}) khác số mẫu synthetic ({len(data)})."
+            f"Label count ({len(labels)}) does not match synthetic sample count "
+            f"({len(data)})."
         )
 
     class_names = np.asarray([bundle.classes[int(label)] for label in labels])
@@ -347,28 +424,35 @@ def generate_synthetic_labels(
             "predictions_csv": str(csv_path),
         },
         "warnings": [
-            "Mỗi cửa sổ synthetic được resample thành một beat và coi là "
-            "sequence length 1; chưa có căn chỉnh R-peak.",
-            "Nhãn synthetic là dự đoán của label model, không phải ground truth.",
+            "Each synthetic window is resampled to one beat and treated as "
+            "sequence length 1; no R-peak alignment is applied.",
+            "Synthetic labels are predictions from the label model, not ground truth.",
         ],
     }
     metadata["metadata_path"] = str(metadata_path)
     save_json(metadata_path, metadata)
 
-    print(f"[label] synthetic : {synthetic_file}", flush=True)
-    print(f"[label] checkpoint: {bundle.checkpoint_path}", flush=True)
-    print(f"[label] samples   : {len(labels)}", flush=True)
-    print(f"[label] counts    : {confidence['class_counts']}", flush=True)
-    print(
-        f"[label] confidence: mean={confidence['mean']} "
-        f"median={confidence['median']}",
-        flush=True,
+    log("label", f"synthetic: {synthetic_file}")
+    log("label", f"checkpoint: {bundle.checkpoint_path}")
+    log("label", f"samples: {len(labels)}")
+    log("label", f"class counts: {confidence['class_counts']}")
+    log(
+        "label",
+        f"confidence: mean={confidence['mean']} median={confidence['median']}",
     )
-    print(f"[label] output    : {output_path}", flush=True)
+    log("label", f"output: {output_path}")
     return metadata
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse command-line arguments for synthetic label generation.
+
+    Args:
+        argv: Argument list; ``sys.argv[1:]`` is used when omitted.
+
+    Returns:
+        Parsed argument namespace.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--synthetic", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
@@ -386,6 +470,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the synthetic labeling CLI.
+
+    Args:
+        argv: Argument list; ``sys.argv[1:]`` is used when omitted.
+
+    Returns:
+        Process exit code (always zero on success).
+    """
     args = parse_args(argv)
     generate_synthetic_labels(
         synthetic_path=args.synthetic,

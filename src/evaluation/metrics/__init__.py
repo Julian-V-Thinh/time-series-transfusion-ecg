@@ -1,3 +1,5 @@
+"""Public metric and plotting helpers for generative ECG evaluation."""
+
 from __future__ import annotations
 
 from .clinical_validity import compute_hrv_metrics, compute_morphology_metrics, hrv_comparison

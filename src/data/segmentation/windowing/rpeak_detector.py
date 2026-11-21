@@ -1,23 +1,26 @@
-"""Phát hiện đỉnh R bằng Hamilton-Tompkins — thay thế tạm thời cho BeatCNN.
+"""Hamilton-Tompkins R-peak detection, a temporary stand-in for BeatCNN.
 
-CNN phân loại nhịp hiện chưa có checkpoint dùng được, nên luồng adaptive cần
-một "predictor" khác. Ở đây ``HamiltonTompkinsDetector`` đóng vai trò ``f^p()``
-(có nhịp trong cửa sổ hay không) và ``f^c()`` (vị trí critical point) của
-Niroshana et al. 2023:
+The beat classifier has no usable checkpoint yet, so the adaptive pipeline
+needs another predictor. :class:`HamiltonTompkinsDetector` plays the role of
+``f^p()`` (is there a beat in the window?) and ``f^c()`` (where is the critical
+point?) from Niroshana et al. 2023:
 
-    1. band-pass 5-15 Hz (loại baseline wander + nhiễu cơ)
-    2. derivative -> square (nhấn mạnh thành phần tần số cao của QRS)
-    3. moving-window integration (~150 ms) -> envelope năng lượng QRS
-    4. ngưỡng thích ứng SPKI/NPKI + refractory 200 ms + search-back
+    1. band-pass 5-15 Hz (remove baseline wander and muscle noise)
+    2. derivative -> squaring (emphasize high-frequency QRS content)
+    3. moving-window integration (~150 ms) -> QRS energy envelope
+    4. adaptive SPKI/NPKI thresholding + 200 ms refractory + search-back
 
-API chính::
+Main API::
 
     det = HamiltonTompkinsDetector(fs=360)
-    peaks = det.detect(signal)              # np.ndarray[int] vị trí đỉnh R
+    peaks = det.detect(signal)              # np.ndarray[int] R-peak positions
 
-Detector được chạy **một lần trên toàn tín hiệu** rồi đưa dãy R-peak cho
-``AdaptiveRRIntervalSegmenter``; không chạy trên từng cửa sổ ngắn vì đó tạo
-đỉnh giả do band-pass ở biên cửa sổ.
+The detector runs once on the whole signal and its peak sequence is passed to
+``AdaptiveRRIntervalSegmenter``. Running it on short windows creates spurious
+peaks from band-pass edge effects.
+
+Note (Vietnamese): Detector chạy một lần trên toàn tín hiệu, không chạy trên
+từng cửa sổ ngắn để tránh đỉnh giả ở biên band-pass.
 """
 
 from __future__ import annotations
@@ -36,37 +39,73 @@ __all__ = [
 
 @dataclass(frozen=True)
 class HamiltonTompkinsConfig:
-    """Tham số của detector. Mặc định theo Pan/Hamilton-Tompkins kinh điển."""
+    """Detector parameters, defaulting to classic Pan/Tompkins values.
+
+    Attributes:
+        lowcut: Lower band-pass cutoff in Hz.
+        highcut: Upper band-pass cutoff in Hz.
+        order: Butterworth order applied twice by ``filtfilt`` (effective 4).
+        integration_ms: Moving-window integration length in milliseconds.
+        refractory_ms: Minimum spacing between two accepted peaks.
+        noise_gain: Weight of NPKI in ``TH1 = NPKI + noise_gain*(SPKI-NPKI)``.
+        search_back_factor: Interval multiple that triggers search-back.
+        search_back_gain: Fraction of ``TH1`` used as the search-back threshold
+            ``TH2``.
+        min_rr_s: Shortest plausible RR interval in seconds.
+        max_rr_s: Longest plausible RR interval in seconds.
+        init_seconds: Length of the initialization window in seconds.
+    """
 
     lowcut: float = 5.0
     highcut: float = 15.0
-    order: int = 2  # filtfilt áp dụng 2 lần -> thực tế bậc 4
+    order: int = 2
     integration_ms: float = 150.0
     refractory_ms: float = 200.0
-    noise_gain: float = 0.25  # TH1 = NPKI + 0.25*(SPKI-NPKI)
+    noise_gain: float = 0.25
     search_back_factor: float = 1.66
-    search_back_gain: float = 0.5  # TH2 = 0.5*TH1
+    search_back_gain: float = 0.5
     min_rr_s: float = 0.2
     max_rr_s: float = 2.0
     init_seconds: float = 2.0
 
 
 class HamiltonTompkinsDetector:
-    """Detector QRS thích ứng, trả về vị trí đỉnh R (sample index)."""
+    """Adaptive QRS detector returning R-peak sample indices."""
 
     def __init__(self, fs: float = 360.0, config: Optional[HamiltonTompkinsConfig] = None):
+        """Initialize the detector.
+
+        Args:
+            fs: Sampling rate in Hz.
+            config: Detector parameters; defaults are used when omitted.
+
+        Raises:
+            ValueError: If ``fs`` is not positive.
+        """
         if fs <= 0:
-            raise ValueError("fs phải > 0")
+            raise ValueError("fs must be > 0")
         self.fs = float(fs)
         self.cfg = config or HamiltonTompkinsConfig()
 
     # ------------------------------------------------------------------ core
     def _filtered_chain(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Band-pass filter the signal and build the QRS energy envelope.
+
+        Args:
+            x: One-dimensional ECG signal.
+
+        Returns:
+            A pair ``(filtered, integrated)`` with the band-passed signal and
+            its squared-and-integrated envelope.
+
+        Raises:
+            ValueError: If the configured cutoffs are invalid for ``fs``.
+        """
         cfg = self.cfg
         nyq = self.fs / 2.0
         low, high = max(cfg.lowcut / nyq, 1e-6), min(cfg.highcut / nyq, 1 - 1e-6)
         if not 0 < low < high < 1:
-            raise ValueError(f"lowcut/highcut không hợp lệ cho fs={self.fs}")
+            raise ValueError(f"Invalid lowcut/highcut for fs={self.fs}")
         b, a = butter(cfg.order, [low, high], btype="bandpass")
         filtered = filtfilt(b, a, x)
         deriv = np.diff(filtered, prepend=filtered[0])
@@ -77,18 +116,34 @@ class HamiltonTompkinsDetector:
 
     @staticmethod
     def _candidate_peaks(y: np.ndarray) -> np.ndarray:
-        """Các cực đại địa phương (đoạn đang tăng -> đang giảm)."""
+        """Return local maxima of an envelope (rising slope -> falling slope).
+
+        Args:
+            y: One-dimensional QRS energy envelope.
+
+        Returns:
+            Sorted unique indices of the envelope maxima.
+        """
         rising = np.diff(y) > 0
         cand = np.where(rising[:-1] & ~rising[1:])[0] + 1
         cand = np.concatenate((cand, [int(np.argmax(y))])) if y.size else cand
         return np.unique(cand)
 
     def _refine_rpeak(self, filtered: np.ndarray, idx: int, win: int) -> int:
-        """Tìm lại đỉnh R quanh cực đại envelope.
+        """Refine the R-peak location around an envelope maximum.
 
-        Dùng ``convolve(..., mode="same")`` nên envelope được căn giữa: cực đại
-        của nó đi *trước* đỉnh R khoảng 0-0.5*win samples, không phải sau
-        win/2 như bản causal. Vì vậy cửa sổ tìm kiếm lệch về phía trước.
+        Because ``convolve(..., mode="same")`` centers the envelope, its
+        maximum precedes the R peak by roughly 0-0.5*win samples rather than
+        following it by win/2 as with a causal filter. The search window is
+        therefore shifted backwards.
+
+        Args:
+            filtered: Band-pass filtered signal.
+            idx: Index of the envelope maximum.
+            win: Integration window length in samples.
+
+        Returns:
+            Sample index of the largest absolute filtered value nearby.
         """
         back = max(2, int(round(0.01 * self.fs)))
         ahead = max(8, int(round(0.45 * win)))
@@ -99,7 +154,16 @@ class HamiltonTompkinsDetector:
         return int(lo + np.argmax(np.abs(filtered[lo:hi])))
 
     def detect(self, signal: np.ndarray, fs: Optional[float] = None) -> np.ndarray:
-        """Trả về mảng vị trí đỉnh R đã sắp xếp, không trùng."""
+        """Detect unique, sorted R peaks in an ECG signal.
+
+        Args:
+            signal: ECG signal; any leading axes are flattened.
+            fs: Optional sampling rate overriding the one set at construction.
+
+        Returns:
+            Sorted array of R-peak sample indices, empty when the signal is
+            too short.
+        """
         if fs is not None:
             self.fs = float(fs)
         x = np.asarray(signal, dtype=np.float64).reshape(-1)
@@ -118,7 +182,7 @@ class HamiltonTompkinsDetector:
         init_n = min(y.size, max(1, int(cfg.init_seconds * self.fs)))
         spki = 0.6 * float(np.max(y[:init_n])) + 1e-12
         npki = 0.01 * spki
-        rr_avg = int(round(self.fs))  # khởi đầu 60 bpm
+        rr_avg = int(round(self.fs))  # initialize at 60 bpm
 
         peaks: list[int] = []
         last_peak = -refractory
@@ -135,7 +199,8 @@ class HamiltonTompkinsDetector:
             if val >= th1:
                 chosen, peak_val = p, val
             elif val >= th2 and (p - last_peak) > cfg.search_back_factor * rr_avg:
-                # search-back: tìm QRS bị ngưỡng cao bỏ sót trong khoảng chờ
+                # search-back: recover a QRS missed by the high threshold during
+                # the refractory wait interval
                 lo, hi = max(0, last_peak + refractory), min(y.size, p + 1)
                 if lo >= hi:
                     npki = 0.125 * val + 0.875 * npki

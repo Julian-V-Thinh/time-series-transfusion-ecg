@@ -1,3 +1,7 @@
+"""Preprocess signals and create training samples (Eq. 1-4, Fig. 3-6 of the paper).
+
+Note (Vietnamese): Tiền xử lý & tạo mẫu huấn luyện (Eq. 1-4, Fig. 3-6 của bài báo).
+"""
 from __future__ import annotations
 
 from typing import List, Union
@@ -16,13 +20,20 @@ M = _CFG.length
 N_POS = _CFG.pos_sample
 N_ALT = 2 * N_POS
 
-"""Tiền xử lý & tạo mẫu huấn luyện (Eq. 1-4, Fig. 3-6 của bài báo)."""
-
 
 # ----------------------------------------------------------------------------
-# Eq. (1)-(3): đưa đoạn tín hiệu v(m) về độ dài M, căn giữa, chuẩn hoá min-max
+# Eq. (1)-(3): fit signal v(m) to length M, center it, and min-max scale it
 # ----------------------------------------------------------------------------
 def fit_length(v: np.ndarray, m: int = M) -> np.ndarray:
+    """Truncate or interpolate a signal to exactly ``m`` samples.
+
+    Args:
+        v: Input signal of arbitrary length.
+        m: Target number of samples.
+
+    Returns:
+        Float32 array of length ``m``; short inputs are returned unchanged.
+    """
     v = np.asarray(v, dtype=np.float32).reshape(-1)
     if len(v) <= m:
         return v
@@ -32,6 +43,15 @@ def fit_length(v: np.ndarray, m: int = M) -> np.ndarray:
 
 
 def align(v: np.ndarray, m: int = M) -> np.ndarray:
+    """Center a signal in a length-``m`` window using edge padding.
+
+    Args:
+        v: Input signal of arbitrary length.
+        m: Target number of samples.
+
+    Returns:
+        Float32 array of length ``m`` with the signal centered.
+    """
     v = fit_length(v, m)
     L = len(v)
     left = int(np.ceil((m - L) / 2))
@@ -40,6 +60,14 @@ def align(v: np.ndarray, m: int = M) -> np.ndarray:
 
 
 def minmax(w: np.ndarray) -> np.ndarray:
+    """Scale a signal to ``[0, 1]`` using its own minimum and maximum.
+
+    Args:
+        w: Input signal.
+
+    Returns:
+        Float32 array scaled to ``[0, 1]``; constant inputs become all zeros.
+    """
     w = np.asarray(w, dtype=np.float32)
     lo, hi = float(w.min()), float(w.max())
     if hi - lo < 1e-8:
@@ -53,10 +81,18 @@ def prepare_segment(
     return_tensor: bool = False,
     return_array: bool = False,
 ) -> Union[np.ndarray, "torch.Tensor"]:
-    """f^a(): align + min-max -> x_{i,j} (Eq. 3).
+    """Apply the alignment and min-max transform ``f^a`` from Eq. 3.
 
-    - mặc định/training: có thể trả tensor 1D nếu `return_tensor=True`
-    - BeatCNN scorer/adaptive windowing: dùng `return_array=True` (1D np.float32)
+    Args:
+        v: Input signal segment.
+        m: Target number of samples.
+        return_tensor: Return a 1D ``torch.Tensor`` instead of an array; used
+            during training.
+        return_array: Kept for backward compatibility with callers such as the
+            BeatCNN scorer; a 1D ``np.float32`` array is already the default.
+
+    Returns:
+        Transformed 1D array, or tensor when ``return_tensor`` is true.
     """
     x = minmax(align(v, m)).astype(np.float32)
     if return_tensor:
@@ -65,13 +101,23 @@ def prepare_segment(
 
 
 # ----------------------------------------------------------------------------
-# Fig. 4: 12 mẫu dương
+# Fig. 4: 12 positive samples
 # ----------------------------------------------------------------------------
 SHIFT_PCTS = (0.04, 0.08, 0.12)
 TRIM_PCTS = (0.08, 0.16, 0.20, 0.24, 0.30)
 
 
 def positive_bounds(cpl, cpm, cpr):
+    """Build the ``N_POS`` positive windows around a beat (Fig. 4).
+
+    Args:
+        cpl: Critical point of the preceding beat.
+        cpm: Critical point of the current beat.
+        cpr: Critical point of the following beat.
+
+    Returns:
+        List of ``(start, end)`` sample bounds for positive samples.
+    """
     d1, d2 = cpm - cpl, cpr - cpm
     L, R = 0.5 * d1, 0.6 * d2
     s = L + R
@@ -87,9 +133,19 @@ def positive_bounds(cpl, cpm, cpr):
 
 
 # ----------------------------------------------------------------------------
-# Fig. 5: 12 mẫu âm
+# Fig. 5: 12 negative samples
 # ----------------------------------------------------------------------------
 def negative_bounds(cpl, cpm, cpr):
+    """Build the negative windows around a beat (Fig. 5).
+
+    Args:
+        cpl: Critical point of the preceding beat.
+        cpm: Critical point of the current beat.
+        cpr: Critical point of the following beat.
+
+    Returns:
+        List of ``(start, end)`` sample bounds for negative samples.
+    """
     d1, d2 = cpm - cpl, cpr - cpm
     L, R = 0.5 * d1, 0.6 * d2
     s = L + R
@@ -113,10 +169,32 @@ def negative_bounds(cpl, cpm, cpr):
 
 
 def alternative_bounds(cpl, cpm, cpr):
+    """Combine positive and negative window bounds for one beat.
+
+    Args:
+        cpl: Critical point of the preceding beat.
+        cpm: Critical point of the current beat.
+        cpr: Critical point of the following beat.
+
+    Returns:
+        List of ``N_ALT`` ``(start, end)`` sample bounds.
+    """
     return positive_bounds(cpl, cpm, cpr) + negative_bounds(cpl, cpm, cpr)
 
 
 def extract_alternative(signal: np.ndarray, start: float, end: float, min_len: int = 8):
+    """Extract and prepare an alternative window from a signal.
+
+    Args:
+        signal: Full signal to slice.
+        start: Requested start sample (clipped at zero).
+        end: Requested end sample (clipped at the signal length).
+        min_len: Minimum acceptable window length in samples.
+
+    Returns:
+        Prepared 1D array, or ``None`` when the window is shorter than
+        ``min_len``.
+    """
     a = int(round(max(0, start)))
     b = int(round(min(len(signal), end)))
     if b - a < min_len:

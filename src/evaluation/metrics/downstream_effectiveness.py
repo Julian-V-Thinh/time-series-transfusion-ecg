@@ -42,6 +42,8 @@ try:
     AVAILABLE_TSGM = True
 except Exception:
     class BaseDownstreamEvaluator:  # type: ignore
+        """Fallback base class used when TSGM is not installed."""
+
         pass
     DownstreamPerformanceMetric = None
     AVAILABLE_TSGM = False
@@ -52,6 +54,7 @@ except Exception:
 # ============================================================================
 
 def _import_from_path(path: str) -> Any:
+    """Import an object from a ``module:attr`` or ``module.attr`` path."""
     if ":" in path:
         module_name, attr = path.split(":", 1)
     else:
@@ -61,16 +64,18 @@ def _import_from_path(path: str) -> Any:
 
 
 def _resolve_builder(builder: Any) -> Optional[Callable]:
+    """Resolve a callable model builder from a callable or import path."""
     if builder is None:
         return None
     if callable(builder):
         return builder
     if isinstance(builder, str):
         return _import_from_path(builder)
-    raise TypeError(f"model_builder không hợp lệ: {type(builder)!r}")
+    raise TypeError(f"Invalid model_builder: {type(builder)!r}")
 
 
 def _looks_like_state_dict(obj: Any) -> bool:
+    """Check whether an object looks like a PyTorch state dictionary."""
     if not isinstance(obj, dict) or not obj:
         return False
     values = list(obj.values())
@@ -82,19 +87,40 @@ def _load_trained_model(
     cfg: Any = None,
     device: Optional[str] = None,
 ) -> Any:
-    """Load model đã train từ checkpoint .pt/.pth, .pkl/.joblib hoặc .keras/.h5."""
+    """Load a trained model from a checkpoint or from configuration.
+
+    Supported formats are PyTorch (``.pt``/``.pth``/``.ckpt``/``.bin``),
+    joblib (``.pkl``/``.pickle``/``.joblib``) and Keras
+    (``.keras``/``.h5``/``.hdf5``). When no path is given, the model is taken
+    from ``cfg``.
+
+    Args:
+        model_path: Checkpoint path, or ``None`` to use ``cfg["model"]`` or
+            ``cfg["labels_model"]``.
+        cfg: Configuration that may provide ``model``, ``labels_model``,
+            ``model_builder``, ``model_kwargs`` and related options.
+        device: Torch device override; auto-detected when omitted.
+
+    Returns:
+        The loaded model, in evaluation mode for PyTorch modules.
+
+    Raises:
+        ValueError: No model is configured, the format is unsupported, or the
+            checkpoint has no state dict.
+        FileNotFoundError: The checkpoint path does not exist.
+    """
     cfg = _as_cfg(cfg)
     if model_path is None:
         model = cfg.get("model") or cfg.get("labels_model")
         if model is None:
             raise ValueError(
-                "Cần truyền model hoặc labels_model_path/model_builder trong cfg."
+                "Provide a model or labels_model_path/model_builder in cfg."
             )
         return model
 
     path = Path(model_path)
     if not path.exists():
-        raise FileNotFoundError(f"Không tìm thấy label model: {path}")
+        raise FileNotFoundError(f"Label model not found: {path}")
 
     suffix = path.suffix.lower()
 
@@ -107,7 +133,7 @@ def _load_trained_model(
         return keras.models.load_model(path)
 
     if suffix not in {".pt", ".pth", ".ckpt", ".bin"}:
-        raise ValueError(f"Không hỗ trợ định dạng checkpoint: {suffix}")
+        raise ValueError(f"Unsupported checkpoint format: {suffix}")
 
     import torch
 
@@ -131,8 +157,8 @@ def _load_trained_model(
 
     if builder is None:
         raise ValueError(
-            "Checkpoint không chứa model object. Hãy truyền cfg['model_builder'] "
-            "và cfg['model_kwargs'] để khởi tạo kiến trúc trước khi load state_dict."
+            "Checkpoint does not contain a model object. Pass cfg['model_builder'] "
+            "and cfg['model_kwargs'] to build the architecture before loading the state_dict."
         )
 
     model = builder(**model_kwargs)
@@ -146,14 +172,22 @@ def _load_trained_model(
         if state is None and _looks_like_state_dict(obj):
             state = obj
         if state is None:
-            raise ValueError("Không tìm thấy state_dict trong checkpoint.")
+            raise ValueError("No state_dict found in checkpoint.")
         model.load_state_dict(state)
 
     return model.to(device).eval()
 
 
 def _infer_torch_layout(model: Any, data: np.ndarray) -> str:
-    """Trả về 'nct' nếu model nhận (N, C, T), ngược lại 'ntc'."""
+    """Infer whether a torch model expects ``(N, C, T)`` or ``(N, T, C)`` input.
+
+    Args:
+        model: Torch module exposing ``parameters()``.
+        data: Input array with shape ``(N, T, C)``.
+
+    Returns:
+        ``"nct"`` for channel-first models, otherwise ``"ntc"``.
+    """
     seq_len, n_features = int(data.shape[1]), int(data.shape[2])
     for param in model.parameters():
         if param.ndim == 3:
@@ -169,12 +203,14 @@ def _infer_torch_layout(model: Any, data: np.ndarray) -> str:
 
 
 def _to_layout(data: np.ndarray, layout: str) -> np.ndarray:
+    """Transpose array axes to the requested ``nct`` layout when needed."""
     if layout == "nct":
         return np.transpose(data, (0, 2, 1))
     return data
 
 
 def _logits_to_probabilities(logits: Any) -> np.ndarray:
+    """Convert binary or multiclass logits to probabilities."""
     arr = np.asarray(logits, dtype=np.float64)
     if arr.ndim == 3:
         arr = arr.reshape(arr.shape[0], -1)
@@ -189,6 +225,7 @@ def _logits_to_probabilities(logits: Any) -> np.ndarray:
 def _probabilities_to_labels(
     probabilities: Any, threshold: float = 0.5, label_offset: int = 0
 ) -> np.ndarray:
+    """Convert predicted probabilities to integer class labels."""
     arr = np.asarray(probabilities)
     if arr.ndim == 3:
         arr = arr.reshape(arr.shape[0], -1)
@@ -202,6 +239,7 @@ def _probabilities_to_labels(
 def _logits_to_labels(
     logits: Any, threshold: float = 0.5, label_offset: int = 0
 ) -> np.ndarray:
+    """Convert logits to integer class labels."""
     arr = np.asarray(logits)
     if arr.ndim == 3:
         arr = arr.reshape(arr.shape[0], -1)
@@ -221,6 +259,7 @@ def _predict_torch(
     device: Optional[str],
     return_scores: bool = False,
 ) -> np.ndarray:
+    """Run batched inference with a PyTorch model."""
     import torch
 
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -267,6 +306,7 @@ def _predict_sklearn(
     cfg: Dict[str, Any],
     return_scores: bool = False,
 ) -> np.ndarray:
+    """Run inference with a scikit-learn estimator."""
     x = data.reshape(len(data), -1) if cfg.get("sklearn_flatten", True) else data
 
     if return_scores:
@@ -276,7 +316,7 @@ def _predict_sklearn(
             scores = np.asarray(model.decision_function(x))
             return _logits_to_probabilities(scores)
         raise ValueError(
-            "Sklearn label model không hỗ trợ predict_proba/decision_function."
+            "Sklearn label model does not support predict_proba/decision_function."
         )
 
     scores = _positive_scores(model, x)
@@ -304,6 +344,7 @@ def _predict_keras(
     batch_size: int,
     return_scores: bool = False,
 ) -> np.ndarray:
+    """Run batched inference with a Keras model."""
     layout = str(cfg.get("input_layout", "auto")).lower()
     if layout in {"auto", "nct", "channel_first", "cf"}:
         layout = "nct" if data.shape[2] == 1 else "ntc"
@@ -329,18 +370,35 @@ def generate_labels_from_data(
     device: Optional[str] = None,
     return_probabilities: bool = False,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Optional[np.ndarray]]]:
-    """Sinh nhãn cho dữ liệu tổng hợp bằng một trained model.
+    """Label synthetic series with a trained model.
 
-    Model có thể là:
-      * torch.nn.Module đã train, hoặc checkpoint .pt kèm cfg["model_builder"];
-      * sklearn estimator (đã fit) hoặc file .pkl/.joblib;
-      * keras model hoặc file .keras/.h5;
-      * callable nhận numpy array và trả về logits/probabilities.
+    The model can be a trained ``torch.nn.Module`` (or a ``.pt`` checkpoint
+    with ``cfg["model_builder"]``), a fitted sklearn estimator (or a
+    ``.pkl``/``.joblib`` file), a Keras model (or ``.keras``/``.h5`` file), or a
+    plain callable mapping a NumPy array to logits/probabilities.
 
-    Các key cfg hữu ích:
-      labels_model_path, model, model_builder, model_kwargs, input_layout
-      ("auto" | "ntc" | "nct"), threshold, label_offset, sklearn_flatten,
-      keras_outputs_logits (mặc định False vì keras.predict trả probabilities).
+    Useful ``cfg`` keys: ``labels_model_path``, ``model``, ``model_builder``,
+    ``model_kwargs``, ``input_layout`` (``"auto"``/``"ntc"``/``"nct"``),
+    ``threshold``, ``label_offset``, ``sklearn_flatten`` and
+    ``keras_outputs_logits`` (false by default because ``keras.predict``
+    returns probabilities already).
+
+    Args:
+        data: Series to label with shape ``(N, T, C)``.
+        cfg: Model selection and inference configuration.
+        model: Pre-loaded model; loaded from ``cfg`` when omitted.
+        batch_size: Mini-batch size for torch and Keras models.
+        device: Torch device override.
+        return_probabilities: If true, return ``(labels, probabilities)``.
+
+    Returns:
+        Integer labels with shape ``(N,)``, or a tuple of labels and class
+        probabilities; probabilities may be ``None`` for some sklearn models.
+
+    Raises:
+        TypeError: The model type is not supported.
+
+    Note (Vietnamese): Dùng model đã train để gán nhãn dữ liệu tổng hợp.
     """
     cfg = _as_cfg(cfg)
     data = _as_3d(data, "synthetic data")
@@ -408,7 +466,7 @@ def generate_labels_from_data(
                 return labels, probabilities
             labels = _predict_sklearn(model, data, cfg)
     else:
-        raise TypeError(f"Không hỗ trợ label model kiểu {type(model)!r}")
+        raise TypeError(f"Unsupported label model type: {type(model)!r}")
 
     return labels
 
@@ -420,7 +478,18 @@ def make_sklearn_classifier(
     seed: int = 42,
     classifier_kwargs: Optional[Dict[str, Any]] = None,
 ) -> Any:
-    """Tạo sklearn classifier cho downstream task."""
+    """Create a sklearn classifier for a downstream evaluation task.
+
+    Args:
+        classifier_type: ``"svm"``, ``"rf"`` or any other value (which selects
+            k-nearest neighbours).
+        seed: Random seed for estimators that accept one.
+        classifier_kwargs: Extra constructor arguments; sensible defaults are
+            filled in for each supported estimator.
+
+    Returns:
+        An unfitted sklearn classifier.
+    """
     from sklearn.ensemble import RandomForestClassifier
     from sklearn.neighbors import KNeighborsClassifier
     from sklearn.svm import SVC
@@ -447,7 +516,12 @@ def make_sklearn_classifier(
 
 
 class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
-    """Evaluator cho TSGM DownstreamPerformanceMetric, dùng sklearn classifier."""
+    """Sklearn-backed evaluator for TSGM ``DownstreamPerformanceMetric``.
+
+    ``evaluate_all`` fits a classifier and returns a dictionary of scores,
+    while ``evaluate`` returns only the configured scalar metric. Without a
+    test set, stratified cross-validation is run on the supplied dataset.
+    """
 
     def __init__(
         self,
@@ -459,6 +533,16 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
         classifier: Any = None,
         n_splits: int = 5,
     ) -> None:
+        """Configure the classifier, reported metric and CV settings.
+
+        Args:
+            classifier_type: Name passed to :func:`make_sklearn_classifier`.
+            metric: Metric name normalised by ``_normalize_metric``.
+            seed: Random seed for the classifier and cross-validation.
+            classifier_kwargs: Extra classifier constructor arguments.
+            classifier: Optional estimator instance, cloned before each fit.
+            n_splits: Requested number of cross-validation folds.
+        """
         self.classifier_type = classifier_type
         self.metric = _normalize_metric(metric)
         self.seed = seed
@@ -467,6 +551,7 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
         self.n_splits = n_splits
 
     def _new_classifier(self) -> Any:
+        """Create a fresh clone or a new classifier of the configured type."""
         if self.classifier is not None:
             return clone(self.classifier)
         return make_sklearn_classifier(
@@ -478,6 +563,7 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
     def _scores(
         self, estimator: Any, X_test: np.ndarray, y_test: np.ndarray
     ) -> Dict[str, float]:
+        """Compute classification scores for one fitted estimator."""
         X_test = _flatten_ts(X_test)
         y_pred = estimator.predict(X_test)
         y_true = _as_labels(y_test)
@@ -536,12 +622,26 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
     def evaluate_all(
         self, dataset: Any, dataset_test: Optional[Any] = None
     ) -> Dict[str, float]:
+        """Fit the classifier and compute all supported scores.
 
+        Args:
+            dataset: Dataset exposing ``(X, y)`` through ``_extract_xy``.
+            dataset_test: Optional held-out dataset. When omitted, stratified
+                cross-validation is run on ``dataset``.
+
+        Returns:
+            Dictionary with accuracy, macro F1/precision/recall/specificity,
+            ROC AUC and average precision, averaged over folds when present.
+
+        Raises:
+            ValueError: Labels are missing, or too few samples per class are
+                available for cross-validation.
+        """
         from sklearn.model_selection import StratifiedKFold
 
         X, y = _extract_xy(dataset)
         if y is None:
-            raise ValueError("Downstream evaluator cần dataset có nhãn y.")
+            raise ValueError("Downstream evaluator requires a dataset with labels y.")
         X = _as_3d(X, "downstream X")
         y = _as_labels(y)
 
@@ -552,7 +652,7 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
                 int(self.n_splits), int(np.min(np.unique(y, return_counts=True)[1]))
             )
             if n_splits < 2:
-                raise ValueError("Không đủ mẫu mỗi lớp để chạy cross-validation.")
+                raise ValueError("Not enough samples per class for cross-validation.")
             skf = StratifiedKFold(
                 n_splits=n_splits, shuffle=True, random_state=self.seed
             )
@@ -570,13 +670,22 @@ class SklearnDownstreamEvaluator(BaseDownstreamEvaluator):
 
         X_test, y_test = _extract_xy(dataset_test)
         if y_test is None:
-            raise ValueError("Downstream test set cần có nhãn y.")
+            raise ValueError("Downstream test set requires labels y.")
         estimator.fit(_flatten_ts(X), y)
         return self._scores(
             estimator, _as_3d(X_test, "downstream X_test"), _as_labels(y_test)
         )
 
     def evaluate(self, dataset: Any, dataset_test: Optional[Any] = None) -> float:
+        """Return only the configured scalar metric from ``evaluate_all``.
+
+        Args:
+            dataset: Dataset with labels.
+            dataset_test: Optional held-out dataset.
+
+        Returns:
+            The selected metric as a float.
+        """
         scores = self.evaluate_all(dataset, dataset_test)
         return float(scores[self.metric])
 
@@ -598,15 +707,42 @@ def evaluate_downstream_effectiveness(
     classifier_kwargs: Optional[Dict[str, Any]] = None,
     include_all_metrics: bool = True,
 ) -> Dict[str, Any]:
-    """Luồng downstream effectiveness hoàn chỉnh theo hướng dẫn của TSGM.
+    """Run the full TSGM-style downstream effectiveness pipeline.
 
-    Các kịch bản được đánh giá:
-      * TRTR: train trên real train, test trên real test.
-      * TSTR: train chỉ trên synthetic, test trên real test.
-      * Real + Synthetic: train trên real train hợp nhất synthetic, test trên real test.
-      * TSGM gain: DownstreamPerformanceMetric(evaluator)(d_real, d_syn, d_test).
+    Scenarios: TRTR (real train -> real test), TSTR (synthetic -> real test),
+    Real + Synthetic (merged train -> real test), and TSGM gain computed by
+    ``DownstreamPerformanceMetric(evaluator)(d_real, d_syn, d_test)``. Missing
+    synthetic labels are generated with ``label_model`` and ``label_cfg``.
 
-    Nếu synthetic_labels chưa có, hàm sẽ dùng label_model/label_cfg để sinh nhãn.
+    Args:
+        real_train_data: Real training series with shape ``(N, T, C)``.
+        real_train_labels: Labels for ``real_train_data``.
+        real_test_data: Real test series with shape ``(K, T, C)``.
+        real_test_labels: Labels for ``real_test_data``.
+        synthetic_data: Synthetic series with shape ``(M, T, C)``.
+        synthetic_labels: Optional labels for synthetic series; generated when
+            omitted.
+        label_model: Model or checkpoint used for synthetic label generation.
+        label_cfg: Configuration for synthetic label generation.
+        classifier_types: Classifier names to evaluate.
+        metric: Metric name reported for each scenario.
+        n_splits: Requested cross-validation folds.
+        seed: Random seed for classifiers and label generation.
+        classifier_kwargs: Extra classifier constructor arguments.
+        include_all_metrics: If true, store every score under ``all_metrics``
+            for each classifier instead of only the selected metric.
+
+    Returns:
+        Dictionary with the metric name, label source, dataset sizes, synthetic
+        label counts and one block per classifier holding ``trtr``, ``tstr``,
+        ``real_plus_synthetic``, ``tsgm_gain``, ``tstr_gain_vs_trtr`` and
+        ``augmentation_gain_vs_trtr``.
+
+    Raises:
+        ValueError: Synthetic labels cannot be obtained, or their count differs
+            from the number of synthetic series.
+
+    Note (Vietnamese): Nếu thiếu nhãn tổng hợp thì dùng model để sinh nhãn.
     """
     metric_name = _normalize_metric(metric)
     real_train_data, real_train_labels = _align_xy(
@@ -621,8 +757,8 @@ def evaluate_downstream_effectiveness(
     if synthetic_labels is None:
         if label_model is None and not _as_cfg(label_cfg).get("labels_model_path"):
             raise ValueError(
-                "Cần synthetic_labels hoặc label_model/label_cfg['labels_model_path'] "
-                "để sinh nhãn cho dữ liệu tổng hợp."
+                "Provide synthetic_labels or label_model/label_cfg['labels_model_path'] "
+                "to label the synthetic data."
             )
         synthetic_labels = generate_labels_from_data(
             synthetic_data, cfg=label_cfg, model=label_model
@@ -632,7 +768,8 @@ def evaluate_downstream_effectiveness(
 
     if len(synthetic_data) != len(synthetic_labels):
         raise ValueError(
-            f"synthetic: số mẫu ({len(synthetic_data)}) khác số nhãn ({len(synthetic_labels)})."
+            f"synthetic: sample count ({len(synthetic_data)}) differs from "
+            f"label count ({len(synthetic_labels)})."
         )
 
     d_real = _as_tsgm_dataset(real_train_data, real_train_labels)
@@ -710,21 +847,43 @@ def compute_downstream_effectiveness_tstr(
     seed: int = 42,
     return_details: bool = False,
 ) -> Union[float, Dict[str, Any]]:
-    """Entrypoint tương thích cũ; mặc định trả về TSTR score (float).
+    """Backward-compatible entry point returning the TSTR score by default.
 
-    Truyền return_details=True để nhận toàn bộ luồng TRTR/TSTR/augmentation/TSGM gain.
+    Args:
+        real: Real series with shape ``(N, T, C)``.
+        fake: Synthetic series with shape ``(M, T, C)``.
+        labels_real: Labels for the real series.
+        labels_fake: Optional labels for the synthetic series.
+        classifier_type: Classifier name to evaluate.
+        n_splits: Requested cross-validation folds.
+        labels_model: Deprecated alias of ``label_model``.
+        label_model: Model used to label synthetic series when needed.
+        real_train: Optional dedicated real training split.
+        labels_train: Labels paired with ``real_train``.
+        label_cfg: Configuration for synthetic label generation.
+        metric: Metric name to report.
+        seed: Random seed.
+        return_details: If true, return the full TRTR/TSTR/augmentation/TSGM
+            results dictionary instead of the TSTR score.
+
+    Returns:
+        TSTR score as a float, or the full results dictionary when
+        ``return_details`` is true.
+
+    Raises:
+        ValueError: Real or synthetic labels are missing when required.
     """
     if labels_model is None:
         labels_model = label_model
     if labels_real is None:
-        raise ValueError("compute_downstream_effectiveness_tstr cần labels_real.")
+        raise ValueError("compute_downstream_effectiveness_tstr requires labels_real.")
     if (
         labels_fake is None
         and labels_model is None
         and not _as_cfg(label_cfg).get("labels_model_path")
     ):
         raise ValueError(
-            "Cần labels_fake hoặc labels_model/label_cfg để sinh nhãn cho dữ liệu tổng hợp."
+            "Provide labels_fake or labels_model/label_cfg to label the synthetic data."
         )
 
     X_train, y_train, X_test, y_test = _split_real_if_needed(
@@ -763,6 +922,23 @@ def compute_downstream_tstr(
     labels_model: Any = None,
     **kwargs: Any,
 ) -> Union[float, Dict[str, Any]]:
+    """Alias of :func:`compute_downstream_effectiveness_tstr`.
+
+    Args:
+        real: Real series with shape ``(N, T, C)``.
+        fake: Synthetic series with shape ``(M, T, C)``.
+        labels_real: Labels for the real series.
+        labels_fake: Optional labels for the synthetic series.
+        classifier_type: Classifier name to evaluate.
+        n_splits: Requested cross-validation folds.
+        labels_model: Model used to label synthetic series when needed.
+        **kwargs: Extra arguments forwarded to
+            :func:`compute_downstream_effectiveness_tstr`.
+
+    Returns:
+        TSTR score as a float, or the full results dictionary when
+        ``return_details=True`` is passed in ``kwargs``.
+    """
     return compute_downstream_effectiveness_tstr(
         real,
         fake,

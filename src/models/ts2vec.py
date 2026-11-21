@@ -30,8 +30,20 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from src.utils.logging_utils import log
+
 
 class SamePadConv(nn.Module):
+    """1D convolution that preserves the input length for odd receptive fields.
+
+    Args:
+        in_channels: Number of input channels.
+        out_channels: Number of output channels.
+        kernel_size: Width of the convolution kernel.
+        dilation: Spacing between kernel taps.
+        groups: Number of grouped convolution channels.
+    """
+
     def __init__(
         self,
         in_channels: int,
@@ -40,6 +52,15 @@ class SamePadConv(nn.Module):
         dilation: int = 1,
         groups: int = 1,
     ) -> None:
+        """Construct a SamePadConv instance.
+
+        Args:
+            in_channels: Number of input channels.
+            out_channels: Number of output channels.
+            kernel_size: Width of the convolution kernel.
+            dilation: Spacing between kernel taps.
+            groups: Number of grouped convolution channels.
+        """
         super().__init__()
         self.receptive_field = (kernel_size - 1) * dilation + 1
         padding = self.receptive_field // 2
@@ -54,6 +75,14 @@ class SamePadConv(nn.Module):
         self.remove = 1 if self.receptive_field % 2 == 0 else 0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Convolve the input and trim an extra sample for even kernels.
+
+        Args:
+            x: Tensor with shape ``(B, in_channels, L)``.
+
+        Returns:
+            Tensor with shape ``(B, out_channels, L)``.
+        """
         out = self.conv(x)
         if self.remove > 0:
             out = out[:, :, : -self.remove]
@@ -61,6 +90,16 @@ class SamePadConv(nn.Module):
 
 
 class ConvBlock(nn.Module):
+    """Dilated residual block with two convolutions and a skip projection.
+
+    Args:
+        in_channels: Number of input channels.
+        out_channels: Number of output channels.
+        kernel_size: Width of both convolution kernels.
+        dilation: Spacing between kernel taps.
+        final: Whether to project the residual even when channel counts match.
+    """
+
     def __init__(
         self,
         in_channels: int,
@@ -69,6 +108,15 @@ class ConvBlock(nn.Module):
         dilation: int,
         final: bool = False,
     ) -> None:
+        """Construct a ConvBlock instance.
+
+        Args:
+            in_channels: Number of input channels.
+            out_channels: Number of output channels.
+            kernel_size: Width of both convolution kernels.
+            dilation: Spacing between kernel taps.
+            final: Whether to project the residual even when channel counts match.
+        """
         super().__init__()
         self.conv1 = SamePadConv(
             in_channels, out_channels, kernel_size, dilation=dilation
@@ -83,6 +131,14 @@ class ConvBlock(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the residual block to an input tensor.
+
+        Args:
+            x: Tensor with shape ``(B, in_channels, L)``.
+
+        Returns:
+            Tensor with shape ``(B, out_channels, L)``.
+        """
         residual = x if self.projector is None else self.projector(x)
         x = F.gelu(x)
         x = self.conv1(x)
@@ -92,9 +148,24 @@ class ConvBlock(nn.Module):
 
 
 class DilatedConvEncoder(nn.Module):
+    """Stack of residual blocks with exponentially increasing dilation.
+
+    Args:
+        in_channels: Number of input channels.
+        channels: Output channel count of each residual block.
+        kernel_size: Width of the convolution kernels in every block.
+    """
+
     def __init__(
         self, in_channels: int, channels: list[int], kernel_size: int
     ) -> None:
+        """Construct a DilatedConvEncoder instance.
+
+        Args:
+            in_channels: Number of input channels.
+            channels: Output channel count of each residual block.
+            kernel_size: Width of the convolution kernels in every block.
+        """
         super().__init__()
         self.net = nn.Sequential(
             *[
@@ -110,10 +181,28 @@ class DilatedConvEncoder(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Pass the input through the dilated residual stack.
+
+        Args:
+            x: Tensor with shape ``(B, in_channels, L)``.
+
+        Returns:
+            Tensor with shape ``(B, channels[-1], L)``.
+        """
         return self.net(x)
 
 
 class TSEncoder(nn.Module):
+    """TS2Vec encoder that maps time series to timestamp-wise representations.
+
+    Args:
+        input_dims: Number of channels in the time series.
+        output_dims: Dimensionality of the learned representation.
+        hidden_dims: Width of the projection and convolutional blocks.
+        depth: Number of dilated residual blocks before the output block.
+        mask_mode: Default timestamp masking mode used during training.
+    """
+
     def __init__(
         self,
         input_dims: int,
@@ -122,6 +211,15 @@ class TSEncoder(nn.Module):
         depth: int = 10,
         mask_mode: str = "binomial",
     ) -> None:
+        """Construct a TSEncoder instance.
+
+        Args:
+            input_dims: Number of channels in the time series.
+            output_dims: Dimensionality of the learned representation.
+            hidden_dims: Width of the projection and convolutional blocks.
+            depth: Number of dilated residual blocks before the output block.
+            mask_mode: Default timestamp masking mode used during training.
+        """
         super().__init__()
         self.input_dims = input_dims
         self.output_dims = output_dims
@@ -135,6 +233,21 @@ class TSEncoder(nn.Module):
         self.repr_dropout = nn.Dropout(p=0.1)
 
     def forward(self, x: torch.Tensor, mask: Optional[str] = None) -> torch.Tensor:
+        """Encode a batch, zeroing masked and NaN timestamps before convolution.
+
+        Args:
+            x: Tensor with shape ``(B, T, input_dims)``.
+            mask: Mask mode override; supported values are ``"binomial"``,
+                ``"continuous"``, ``"all_true"``, ``"all_false"``, and
+                ``"mask_last"``. Defaults to ``mask_mode`` while training and
+                ``"all_true"`` otherwise.
+
+        Returns:
+            Tensor with shape ``(B, T, output_dims)``.
+
+        Raises:
+            ValueError: If ``mask`` is not a supported mode.
+        """
         x = x.clone()
         nan_mask = ~torch.isnan(x).any(dim=-1)
         x[~nan_mask] = 0.0
@@ -177,6 +290,15 @@ class TSEncoder(nn.Module):
 
 
 def instance_contrastive_loss(z1: torch.Tensor, z2: torch.Tensor) -> torch.Tensor:
+    """Contrast each sample in one view against all samples in both views.
+
+    Args:
+        z1: Representations from the first view with shape ``(B, T, D)``.
+        z2: Representations from the second view with the same shape.
+
+    Returns:
+        Scalar instance-contrastive loss, or zero when ``B == 1``.
+    """
     batch_size, _ = z1.size(0), z1.size(1)
     if batch_size == 1:
         return z1.new_tensor(0.0)
@@ -193,6 +315,15 @@ def instance_contrastive_loss(z1: torch.Tensor, z2: torch.Tensor) -> torch.Tenso
 
 
 def temporal_contrastive_loss(z1: torch.Tensor, z2: torch.Tensor) -> torch.Tensor:
+    """Contrast each timestamp against timestamps at other positions.
+
+    Args:
+        z1: Representations from the first view with shape ``(B, T, D)``.
+        z2: Representations from the second view with the same shape.
+
+    Returns:
+        Scalar temporal-contrastive loss, or zero when ``T == 1``.
+    """
     _, time_len = z1.size(0), z1.size(1)
     if time_len == 1:
         return z1.new_tensor(0.0)
@@ -213,6 +344,18 @@ def hierarchical_contrastive_loss(
     alpha: float = 0.5,
     temporal_unit: int = 0,
 ) -> torch.Tensor:
+    """Combine instance and temporal losses over progressively pooled scales.
+
+    Args:
+        z1: Representations from the first view with shape ``(B, T, D)``.
+        z2: Representations from the second view with the same shape.
+        alpha: Weight of the instance-contrastive term; the temporal term uses
+            ``1 - alpha``.
+        temporal_unit: First pooling level at which the temporal term applies.
+
+    Returns:
+        Scalar loss averaged over the evaluated scales.
+    """
     loss = torch.tensor(0.0, device=z1.device)
     unit = 0
     while z1.size(1) > 1:
@@ -230,6 +373,16 @@ def hierarchical_contrastive_loss(
 
 
 def _take_per_row(A: torch.Tensor, indx: np.ndarray, num_elem: int) -> torch.Tensor:
+    """Gather a contiguous slice of ``num_elem`` timestamps per batch row.
+
+    Args:
+        A: Tensor with shape ``(B, T, D)``.
+        indx: Starting index for each row with shape ``(B,)``.
+        num_elem: Number of consecutive timestamps to gather.
+
+    Returns:
+        Tensor with shape ``(B, num_elem, D)``.
+    """
     all_indx = indx[:, None] + np.arange(num_elem)
     row_indx = torch.arange(all_indx.shape[0], device=A.device)[:, None]
     col_indx = torch.as_tensor(all_indx, device=A.device, dtype=torch.long)
@@ -237,21 +390,17 @@ def _take_per_row(A: torch.Tensor, indx: np.ndarray, num_elem: int) -> torch.Ten
 
 
 class TS2Vec:
-    """TS2Vec encoder for Context-FID.
+    """TS2Vec encoder used to compute Context-FID representations.
 
-    Parameters
-    ----------
-    input_dims:
-        Number of channels in the time series.
-    output_dims:
-        Dimensionality of the learned representation.
-    hidden_dims, depth:
-        Width and number of dilated residual blocks.
-    device:
-        Torch device (``None`` selects CUDA when available).
-    lr, batch_size, temporal_unit:
-        Optimisation hyper-parameters following the TS2Vec reference
-        implementation.
+    Args:
+        input_dims: Number of channels in the time series.
+        output_dims: Dimensionality of the learned representation.
+        hidden_dims: Width of the projection and convolutional blocks.
+        depth: Number of dilated residual blocks before the output block.
+        device: Torch device; ``None`` selects CUDA when available.
+        lr: Learning rate of the AdamW optimiser.
+        batch_size: Default batch size for fitting and encoding.
+        temporal_unit: First pooling level that contributes a temporal loss.
     """
 
     def __init__(
@@ -265,6 +414,18 @@ class TS2Vec:
         batch_size: int = 16,
         temporal_unit: int = 0,
     ) -> None:
+        """Construct a TS2Vec instance.
+
+        Args:
+            input_dims: Number of channels in the time series.
+            output_dims: Dimensionality of the learned representation.
+            hidden_dims: Width of the projection and convolutional blocks.
+            depth: Number of dilated residual blocks before the output block.
+            device: Torch device; ``None`` selects CUDA when available.
+            lr: Learning rate of the AdamW optimiser.
+            batch_size: Default batch size for fitting and encoding.
+            temporal_unit: First pooling level that contributes a temporal loss.
+        """
         if isinstance(device, int):
             device = f"cuda:{device}"
         if device is None:
@@ -293,10 +454,24 @@ class TS2Vec:
         n_iters: Optional[int] = None,
         verbose: bool = False,
     ) -> list[float]:
-        """Fit the encoder with hierarchical contrastive learning."""
+        """Fit the encoder with hierarchical contrastive learning.
+
+        Args:
+            train_data: Samples with shape ``(N, T, C)``.
+            n_epochs: Maximum number of epochs; runs until ``n_iters`` when both
+                limits are omitted.
+            n_iters: Maximum number of optimiser steps, counted across epochs.
+            verbose: Whether to log the average loss at the end of each epoch.
+
+        Returns:
+            Mean loss per completed epoch.
+
+        Raises:
+            ValueError: If ``train_data`` is not a 3D array.
+        """
         data = np.asarray(train_data, dtype=np.float32)
         if data.ndim != 3:
-            raise ValueError("train_data phải có shape (N, T, C).")
+            raise ValueError("train_data must have shape (N, T, C).")
 
         if n_epochs is None and n_iters is None:
             n_iters = 200 if data.size <= 100_000 else 600
@@ -373,10 +548,7 @@ class TS2Vec:
 
             loss_log.append(cumulative_loss / n_epoch_iters)
             if verbose:
-                print(
-                    f"[TS2Vec] epoch {self.n_epochs}: "
-                    f"loss={loss_log[-1]:.6f}"
-                )
+                log("ts2vec", f"epoch {self.n_epochs}: loss={loss_log[-1]:.6f}")
             self.n_epochs += 1
 
         return loss_log
@@ -389,10 +561,26 @@ class TS2Vec:
         encoding_window: Optional[Union[str, int]] = "full_series",
         batch_size: Optional[int] = None,
     ) -> np.ndarray:
-        """Encode fixed-length time series into representation vectors."""
+        """Encode fixed-length time series into representation vectors.
+
+        Args:
+            data: Samples with shape ``(N, T, C)``.
+            mask: Mask mode passed to :meth:`TSEncoder.forward`.
+            encoding_window: ``"full_series"`` pools over time, an integer
+                applies temporal max pooling with that kernel width, and any
+                other value keeps every timestamp.
+            batch_size: Batch size override; defaults to the configured value.
+
+        Returns:
+            Representations with shape ``(N, D)`` when ``encoding_window`` is
+            ``"full_series"``, otherwise ``(N, T', D)``.
+
+        Raises:
+            ValueError: If ``data`` is not a 3D array.
+        """
         X = np.asarray(data, dtype=np.float32)
         if X.ndim != 3:
-            raise ValueError("data phải có shape (N, T, C).")
+            raise ValueError("data must have shape (N, T, C).")
 
         old_training = self.net.training
         self.net.eval()

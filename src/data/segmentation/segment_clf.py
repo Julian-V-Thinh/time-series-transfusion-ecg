@@ -1,4 +1,4 @@
-"""Compatibility wrapper: chuẩn hoá đoạn cho BeatCNN/CF (f^a)."""
+"""Compatibility wrapper for segment normalization used by BeatCNN/CF (f^a)."""
 
 from __future__ import annotations
 

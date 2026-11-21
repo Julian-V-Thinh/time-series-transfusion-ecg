@@ -18,15 +18,23 @@ root_dir = curr_dir.parents[3]
 if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
+from src.utils.logging_utils import log
+
 
 #%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 # Static Batching
 
 class ECGDataset(Dataset):
-    """Đọc <processed_dir>/{split}.npy, shape (N, seq_len, leads) hoặc object array
-    chứa các segment dài khác nhau. __getitem__ -> (leads, seq_len) nếu channel_first,
-    ngược lại (seq_len, leads)."""
+    """Read processed ECG windows from ``<processed_dir>/{split}.npy``.
+
+    The array can be dense with shape ``(N, seq_len, leads)`` or an object
+    array of variable-length ``(seq_len, leads)`` segments. ``__getitem__``
+    returns ``(leads, seq_len)`` when ``channel_first`` is true and
+    ``(seq_len, leads)`` otherwise.
+
+    Note (Vietnamese): Đọc <processed_dir>/{split}.npy; hỗ trợ segment dài khác nhau.
+    """
 
     def __init__(
         self,
@@ -34,6 +42,19 @@ class ECGDataset(Dataset):
         split: Literal["train", "test"] = "train",
         channel_first: bool = True,
     ):
+        """Load the numpy array, trace table and metadata for one split.
+
+        Args:
+            processed_dir: Directory holding ``{split}.npy``, the trace CSV
+                and an optional ``metadata.json``.
+            split: Split name, either ``"train"`` or ``"test"``.
+            channel_first: Whether to transpose samples to ``(leads, seq_len)``.
+
+        Raises:
+            FileNotFoundError: If the split's ``.npy`` file is missing.
+            ValueError: If the array has an unsupported shape, is empty, or
+                the trace table length does not match the data.
+        """
         self.processed_dir = str(processed_dir)
         self.split = split
         self.channel_first = channel_first
@@ -43,19 +64,19 @@ class ECGDataset(Dataset):
         meta_path = os.path.join(self.processed_dir, "metadata.json")
 
         if not os.path.exists(npy_path):
-            raise FileNotFoundError(f"Không thấy dữ liệu: {npy_path}")
+            raise FileNotFoundError(f"Data not found: {npy_path}")
 
         self.data = np.load(npy_path, allow_pickle=True)
         self._ragged = self.data.ndim == 1 and self.data.dtype == object
 
         if self._ragged:
             if len(self.data) == 0:
-                raise ValueError(f"{npy_path}: dữ liệu rỗng")
+                raise ValueError(f"{npy_path}: data is empty")
             for i, sample in enumerate(self.data):
                 arr = np.asarray(sample)
                 if arr.ndim != 2:
                     raise ValueError(
-                        f"{npy_path}[{i}]: cần (seq_len, leads), nhận {arr.shape}"
+                        f"{npy_path}[{i}]: expected (seq_len, leads), got {arr.shape}"
                     )
             self.seq_len = max(int(np.asarray(s).shape[0]) for s in self.data)
             self.num_leads = int(np.asarray(self.data[0]).shape[1])
@@ -65,8 +86,8 @@ class ECGDataset(Dataset):
             self.num_leads = int(self.data.shape[2])
         else:
             raise ValueError(
-                f"{npy_path}: cần (N, seq_len, leads) hoặc object array, "
-                f"nhận {self.data.shape}"
+                f"{npy_path}: expected (N, seq_len, leads) or an object array, "
+                f"got {self.data.shape}"
             )
 
         self.trace = []
@@ -75,7 +96,8 @@ class ECGDataset(Dataset):
                 self.trace = list(csv.DictReader(f))
             if len(self.trace) != len(self.data):
                 raise ValueError(
-                    f"{split}: trace ({len(self.trace)}) không khớp data ({len(self.data)})"
+                    f"{split}: trace has {len(self.trace)} rows but data has "
+                    f"{len(self.data)} samples"
                 )
 
         self.metadata: Dict[str, Any] = {}
@@ -96,6 +118,7 @@ class ECGDataset(Dataset):
         self.lengths = self._resolve_lengths()
 
     def _resolve_lengths(self) -> np.ndarray:
+        """Return the effective length of every sample, including ragged batches."""
         n = len(self.data)
         if n == 0:
             return np.empty(0, dtype=np.int64)
@@ -125,9 +148,19 @@ class ECGDataset(Dataset):
         return np.clip(lengths, 1, self.seq_len)
 
     def __len__(self) -> int:
+        """Return the number of windows in this split."""
         return len(self.data)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
+        """Return one window as a tensor in the requested channel layout.
+
+        Args:
+            idx: Window index in ``[0, len(self))``.
+
+        Returns:
+            Tensor of shape ``(leads, seq_len)`` when ``channel_first`` is true,
+            otherwise ``(seq_len, leads)``.
+        """
         sample = self.data[idx]
         arr = np.asarray(sample, dtype=np.float32) if self._ragged else sample
         x = torch.from_numpy(arr)                     # (seq_len, leads)
@@ -136,20 +169,32 @@ class ECGDataset(Dataset):
         return x
 
     def get_lengths(self) -> np.ndarray:
-        """Độ dài hiệu dụng của từng segment, dùng cho dynamic batching."""
+        """Return the effective length of each segment for dynamic batching.
+
+        Returns:
+            Integer array of lengths clipped to ``[1, seq_len]``.
+        """
         return self.lengths
 
     def get_trace(self, idx: int) -> Dict[str, Any]:
-        """Truy ngược sample idx về record gốc và vị trí sample."""
+        """Return the trace row that maps a window to its source record.
+
+        Args:
+            idx: Window index in ``[0, len(self))``.
+
+        Returns:
+            Dictionary of trace fields, empty when no trace CSV was provided.
+        """
         return self.trace[idx]
 
 # Dynamic Batching
 
 class ECGDynamicBatchSampler(Sampler):
-    """Batch sampler cho adaptive segmentation.
+    """Batch sampler for adaptive segmentation.
 
-    Gom các segment có độ dài gần nhau để giảm padding, cho phép số mẫu mỗi
-    batch thay đổi theo ngân sách token (`max_tokens`) thay vì cố định.
+    Groups segments of similar length to reduce padding and lets the number of
+    samples per batch vary with a token budget (``max_tokens``) instead of
+    staying fixed.
     """
 
     def __init__(
@@ -161,11 +206,28 @@ class ECGDynamicBatchSampler(Sampler):
         seed: int = 2021,
         drop_last: bool = False,
     ):
+        """Configure the batching budget and shuffling behavior.
+
+        Args:
+            lengths: Effective length of every sample.
+            max_batch_size: Upper bound on samples per batch.
+            max_tokens: Upper bound on ``batch_size * max_length``; defaults to
+                ``max_batch_size`` times the median length.
+            shuffle: Whether to sort by length and shuffle the resulting
+                batches each epoch.
+            seed: Base random seed, incremented once per epoch.
+            drop_last: Whether to discard a final batch that is smaller than
+                ``max_batch_size``.
+
+        Raises:
+            ValueError: If ``lengths`` is not a non-empty 1D array or contains
+                non-positive values.
+        """
         lengths = np.asarray(lengths, dtype=np.int64)
         if lengths.ndim != 1 or len(lengths) == 0:
-            raise ValueError("lengths phải là mảng 1 chiều không rỗng")
+            raise ValueError("lengths must be a non-empty 1D array")
         if (lengths <= 0).any():
-            raise ValueError("lengths phải > 0")
+            raise ValueError("lengths must be positive")
 
         self.lengths = lengths
         self.max_batch_size = max(1, int(max_batch_size))
@@ -178,6 +240,14 @@ class ECGDynamicBatchSampler(Sampler):
         self.epoch = 0
 
     def _build_batches(self, order: np.ndarray) -> list[list[int]]:
+        """Group indices in ``order`` into batches under both size budgets.
+
+        Args:
+            order: Sample indices, usually sorted by length.
+
+        Returns:
+            List of batches, each a list of sample indices.
+        """
         batches: list[list[int]] = []
         current: list[int] = []
         current_max = 0
@@ -201,6 +271,7 @@ class ECGDynamicBatchSampler(Sampler):
         return batches
 
     def __iter__(self):
+        """Yield batches for the current epoch and advance the epoch counter."""
         rng = np.random.default_rng(self.seed + self.epoch)
         self.epoch += 1
 
@@ -214,6 +285,7 @@ class ECGDynamicBatchSampler(Sampler):
         return iter(batches)
 
     def __len__(self) -> int:
+        """Return the number of batches produced for one epoch."""
         order = np.arange(len(self.lengths))
         if self.shuffle:
             order = order[np.argsort(self.lengths[order], kind="stable")]
@@ -224,13 +296,21 @@ def ecg_collate_fn(
     batch: list[torch.Tensor],
     channel_first: bool = True,
 ) -> torch.Tensor:
-    """Stack batch; tự padding theo trục thời gian nếu các segment khác độ dài.
+    """Stack a batch, padding along the time axis when lengths differ.
 
-    batch: list tensor shape (leads, seq_len) nếu channel_first, ngược lại
-    (seq_len, leads). Trả về tensor đã stack cùng shape.
+    Args:
+        batch: Tensors of shape ``(leads, seq_len)`` when ``channel_first`` is
+            true, otherwise ``(seq_len, leads)``.
+        channel_first: Layout of the inputs; selects the padding axis.
+
+    Returns:
+        A single tensor containing all samples padded to the longest one.
+
+    Raises:
+        ValueError: If ``batch`` is empty.
     """
     if not batch:
-        raise ValueError("Batch rỗng")
+        raise ValueError("Batch is empty")
 
     shapes = {tuple(x.shape) for x in batch}
     if len(shapes) == 1:
@@ -256,10 +336,21 @@ def dataloader(
     processed_data_dir,
     cfg,
 ) -> Tuple[DataLoader, DataLoader, Dict[str, Any]]:
-    """
-    - Fixed segmentation: batch_size cố định, shuffle thông thường.
-    - Adaptive segmentation: dynamic batching theo độ dài segment, batch size
-      thay đổi giữa các epoch và collate tự padding.
+    """Build train and test loaders for fixed or adaptive segmentation.
+
+    Fixed segmentation uses a constant batch size and regular shuffling.
+    Adaptive segmentation batches by segment length; the batch size can vary
+    between epochs and the collate function pads each batch.
+
+    Args:
+        processed_data_dir: Directory with processed ``train.npy``/``test.npy``.
+        cfg: Configuration with ``channel_first``, ``pin_memory``,
+            ``random_seed``, ``batch_size``, ``shuffle_train`` and
+            ``num_workers`` fields.
+
+    Returns:
+        Tuple ``(train_loader, test_loader, metadata)`` where ``metadata`` also
+        reports the selected ``"batching"`` mode.
     """
     train_dataset = ECGDataset(processed_data_dir, split="train", channel_first=cfg.channel_first)
     test_dataset = ECGDataset(processed_data_dir, split="test", channel_first=cfg.channel_first)
@@ -315,9 +406,10 @@ def dataloader(
 
     metadata = dict(train_dataset.metadata)
     metadata["batching"] = "dynamic" if dynamic else "static"
-    print(
-        f"[loader] windowing={train_dataset.windowing_method or 'unknown'} "
-        f"-> {metadata['batching']} batching"
+    log(
+        "loader",
+        f"windowing={train_dataset.windowing_method or 'unknown'} -> "
+        f"{metadata['batching']} batching",
     )
     return train_loader, test_loader, metadata
 
@@ -326,12 +418,23 @@ def load_data(
     processed_data_dir,
     cfg,
 ) -> Tuple[DataLoader, DataLoader, Dict[str, Any]]:
-    
+    """Dispatch to the data loader for a named dataset.
+
+    Args:
+        dataset_name: Dataset identifier; only ``"mitdb"`` is supported.
+        processed_data_dir: Directory with processed data, or ``None``.
+        cfg: Configuration object forwarded to :func:`dataloader`.
+
+    Returns:
+        Tuple ``(train_loader, test_loader, metadata)``.
+
+    Raises:
+        ValueError: If ``processed_data_dir`` is ``None`` or the dataset name
+            is unknown.
+    """
     if processed_data_dir is None:
-        raise ValueError(f" [LOAD_DATA] Not found processed data at: {processed_data_dir}")
+        raise ValueError(f"Processed data not found: {processed_data_dir}")
     if dataset_name == "mitdb":
-        print("******************** LOADING MIT-BIH Dataset ********************")
+        log("loader", "Loading MIT-BIH dataset")
         return dataloader(processed_data_dir, cfg)
-    raise ValueError(f"[LOAD_DATA] Unknown dataset: {dataset_name}") 
-
-
+    raise ValueError(f"Unknown dataset: {dataset_name}")
