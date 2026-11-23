@@ -66,6 +66,17 @@ python scripts/compare_beatcnn_archs.py --runs artifacts/beatcnn_v0 artifacts/be
 ## Running
 
 ```bash
+# Data processing only: load raw records -> filter -> windows -> artifacts
+python scripts/run_data_processing.py --seq_len 512 --stride 512
+# or: python main.py data --seq_len 512
+
+# Adaptive windowing needs a trained BeatCNN checkpoint
+python scripts/run_data_processing.py --windowing adaptive \
+  --cnn_checkpoint artifacts/beatcnn/cnn_fold0.pt
+
+# Show the resolved config without processing anything
+python scripts/run_data_processing.py --dry_run --max_records 2
+
 # BeatCNN: train the classifier, then evaluate adaptive windowing
 python scripts/run_beat_cnn_pipeline.py all --epochs 15 --k 10
 # or: python main.py beat-cnn all --epochs 15 --k 10
@@ -81,7 +92,10 @@ python scripts/check_pipeline.py
 ```
 
 Inter-stage state is stored in `artifacts/beatcnn_pipeline_state.json` (CF)
-and `artifacts/pipeline_state.json` (GN).
+and `artifacts/pipeline_state.json` (GN). The standalone data-processing runner
+writes `artifacts/data_processing_state.json`; its `processed_dir` points to
+`train.npy` / `test.npy` / `metadata.json` / `*_trace.csv`, ready for
+`python scripts/fit_context_fid.py --data <processed_dir>/train.npy`.
 
 ## Adaptive RR-interval segmentation (Hamilton-Tompkins simulation)
 
@@ -133,12 +147,53 @@ spans = res.segments_I                    # [(start, end), ...] per RR interval
 windows, spans = AdaptiveRRWindower(seg, method="I").apply(ecg_2d)
 ```
 
+## Pretrained Context-FID (ECG)
+
+Context-FID used to fit a fresh TS2Vec encoder on the real batch at every
+evaluation call. The encoder and the reference Gaussian statistics (mean and
+covariance of the real embeddings) are now trained **once** and cached in
+`artifacts/context_fid/ts2vec_ecg.pt`. Later calls load that checkpoint and only
+encode the synthetic windows, so scores are fast and comparable across runs.
+
+```bash
+# 1. Pretrain once on real ECG windows (N, T, C)
+python scripts/fit_context_fid.py \
+  --data artifacts/data/processed/real/<run>/train.npy \
+  --n_iters 600 --max_samples 2000
+
+# 2. Normal training / evaluation: the checkpoint is auto-loaded if it exists
+python scripts/run_pipeline.py all --epochs 5 --seq_len 512
+python scripts/run_pipeline.py evaluate
+
+# 3. Explicit checkpoint (optional, also available for Transfusion training)
+python scripts/run_pipeline.py evaluate --context_fid_checkpoint artifacts/context_fid/ts2vec_ecg.pt
+python src/train/generate_transfusion.py --context_fid_checkpoint artifacts/context_fid/ts2vec_ecg.pt ...
+```
+
+```python
+from src.evaluation.metrics import ContextFID, compute_context_fid
+
+# Fit once and save (skipped automatically if the default checkpoint exists)
+scorer = ContextFID.fit(real_ecg, n_iters=600)
+scorer.save()
+
+# Every later evaluation only encodes the new fake data
+score = compute_context_fid(real_ecg, fake_ecg)                 # auto-load
+score = compute_context_fid(real_ecg, fake_ecg, checkpoint=scorer)  # in-memory
+score = compute_context_fid(
+    real_ecg, fake_ecg, checkpoint="my_cf.pt", force_fit=True
+)  # deliberately refit
+
+# Refresh only the reference statistics on a different real split (no training)
+scorer.score(fake_ecg, real=other_real_ecg, recompute_reference=True)
+```
+
 ## Status
 
 - Fixed segments (512 samples), training and seq2seq labeling: available in the pipeline.
 - Adaptive segmentation (Hamilton-Tompkins in place of `f^p()/f^c()`): see above.
 - BeatCNN: three architectures (`v0` paper, `v1` +BatchNorm, `v2` ResNet/SE).
-- TS2vec: not implemented.
+- TS2vec: implemented and used by the pretrained Context-FID metric (see above).
 
 Check structural consistency after each file/import change:
 

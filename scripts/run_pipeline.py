@@ -498,6 +498,7 @@ def stage_evaluate(args: argparse.Namespace, state: Dict[str, Any]) -> None:
         labels_fake=labels_fake,
         fs=fs,
         max_samples=args.max_samples,
+        context_fid_checkpoint=args.context_fid_checkpoint,
     )
     if label_metadata is not None:
         metrics["label_generation"] = label_metadata
@@ -592,6 +593,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--timesteps", type=int, default=1000)
     parser.add_argument("--eval_every", type=int, default=50)
     parser.add_argument("--max_samples", type=int, default=1000)
+    parser.add_argument(
+        "--context_fid_checkpoint", default=None,
+        help="pretrained Context-FID checkpoint (default: artifacts/context_fid/ts2vec_ecg.pt)",
+    )
     parser.add_argument("--max_records", type=int, default=0,
                         help="limit the number of records per split (0 = all)")
     parser.add_argument("--max_train_batches", type=int, default=0,

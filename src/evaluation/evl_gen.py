@@ -12,13 +12,20 @@ from src.utils.evaluation import prepare_and_subsample
 from src.utils.logging_utils import log
 
 from .metrics import (
+    ContextFID,
     compute_context_fid,
     compute_hrv_metrics,
     compute_mmd,
     compute_morphology_metrics,
+    compute_spectral_entropy_diff,
     plot_fft_spectrum,
     plot_pca_tsne,
     plot_sample_traces,
+)
+from .metrics.fidelity import (
+    compute_alpha_precision,
+    compute_autocorr_mae,
+    compute_fft_mae,
 )
 try:
     from .metrics.downstream_effectiveness import evaluate_downstream_effectiveness
@@ -41,6 +48,7 @@ def evaluate_training_step(
     fs: int = 500,
     max_samples: int = 250,
     writer: Any = None,
+    context_fid_checkpoint: Optional[ContextFID | str] = None,
 ) -> Dict[str, float]:
     """Run a fast evaluation after a training stage and save diagnostic plots.
 
@@ -58,6 +66,9 @@ def evaluate_training_step(
         max_samples: Maximum number of series kept from each set.
         writer: Optional TensorBoard-like writer exposing ``add_scalar`` and
             ``add_figure``.
+        context_fid_checkpoint: Path to a pretrained Context-FID checkpoint or
+            a ready :class:`ContextFID` scorer. Reused across calls so TS2Vec
+            is fitted only once.
 
     Returns:
         Dictionary with the ``mmd`` and ``context_fid`` scores.
@@ -71,9 +82,17 @@ def evaluate_training_step(
         real_data, synthetic_data, max_samples=max_samples
     )
     
+    alpha_details = compute_alpha_precision(real, fake, return_details=True)
     metrics = {
         "mmd": compute_mmd(real, fake),
-        "context_fid": compute_context_fid(real, fake),
+        "context_fid": compute_context_fid(
+            real, fake, checkpoint=context_fid_checkpoint
+        ),
+        "spectral_entropy_diff": compute_spectral_entropy_diff(real, fake),
+        "fft_mae": compute_fft_mae(real, fake),
+        "alpha_prediction": float(alpha_details["alpha_precision"]),
+        "beta_recall": float(alpha_details["beta_recall"]),
+        "autocorrelation": compute_autocorr_mae(real, fake),
     }
 
 
@@ -113,6 +132,7 @@ def evaluate_final_checkpoint(
     downstream_metric: str = "accuracy",
     n_splits: int = 5,
     seed: int = 42,
+    context_fid_checkpoint: Optional[ContextFID | str] = None,
 ) -> Dict[str, Any]:
     """Evaluate a final checkpoint across fidelity, diversity and utility.
 
@@ -140,6 +160,8 @@ def evaluate_final_checkpoint(
         downstream_metric: Metric name used for downstream scoring.
         n_splits: Number of cross-validation folds.
         seed: Random seed for subsampling and downstream splits.
+        context_fid_checkpoint: Pretrained Context-FID checkpoint path or
+            scorer; forwarded to :func:`evaluate_training_step`.
 
     Returns:
         Flat metric dictionary; nested downstream details are stored under
@@ -156,7 +178,13 @@ def evaluate_final_checkpoint(
     )
 
     metrics: Dict[str, Any] = evaluate_training_step(
-        real, fake, out_path, epoch=0, fs=fs, max_samples=max_samples
+        real,
+        fake,
+        out_path,
+        epoch=0,
+        fs=fs,
+        max_samples=max_samples,
+        context_fid_checkpoint=context_fid_checkpoint,
     )
 
     if AVAILABLE_NK:

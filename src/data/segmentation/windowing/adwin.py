@@ -23,7 +23,7 @@ from src.data.preprocessing.augmentation import M, prepare_segment
 FS = int(MITBIHDataset().fs)
 
 # windowing -> standardize -> segments
-# loader = dynamic batching
+# loader = group-aware static batching
 
 # ----------------------------------------------------------------------------
 # f^c(): local critical point (cp) inside a temporary segment (Fig. 7)

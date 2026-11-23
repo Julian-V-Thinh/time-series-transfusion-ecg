@@ -135,45 +135,44 @@ def plot_fft_spectrum(
     return fig
 
 # Visual Clinical Validity 
-
-def hrv_comparison(
-    real: np.ndarray,
-    fake: np.ndarray,
-    save_path: Path,
-    fs: int = 500,
-    channel: int = 0,
-) -> None:
-    """Boxplot comparing SDNN and RMSSD distributions between real and synthetic."""
-    if not AVAILABLE_NK:
-        return
-
-    rr_min, rr_max = ECG_PHYSIOLOGICAL_BOUNDS["rr_ms"]
-
-    def collect_hrv(data: np.ndarray) -> Dict[str, List[float]]:
-        sdnn_list, rmssd_list = [], []
-        for sample in data:
-            sig = sample[:, channel]
-            try:
-                _, info = nk.ecg_peaks(sig, sampling_rate=fs)
-                rri = np.diff(info["ECG_R_Peaks"]) / fs * 1000.0
-                rri = rri[(rri >= rr_min) & (rri <= rr_max)]
-                if len(rri) >= 2:
-                    sdnn_list.append(float(np.std(rri, ddof=1)))
-                    rmssd_list.append(float(np.sqrt(np.mean(np.diff(rri) ** 2))))
-            except Exception:
-                pass
-        return {"SDNN": sdnn_list, "RMSSD": rmssd_list}
-
-    hrv_r = collect_hrv(real)
-    hrv_f = collect_hrv(fake)
-
-    fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-    for ax, key in zip(axes, ["SDNN", "RMSSD"]):
-        ax.boxplot([hrv_r[key], hrv_f[key]], labels=["Real", "Synthetic"])
-        ax.set_title(f"HRV — {key} (ms)")
-
-    fig.suptitle("HRV Distribution — Real vs Synthetic", fontsize=13)
-    fig.tight_layout()
-    fig.savefig(save_path, dpi=120)
-    plt.close(fig)
-
+# def hrv_comparison(
+#     real: np.ndarray,
+#     fake: np.ndarray,
+#     save_path: Path,
+#     fs: int = 500,
+#     channel: int = 0,
+# ) -> None:
+#     """Boxplot comparing SDNN and RMSSD distributions between real and synthetic."""
+#     if not AVAILABLE_NK:
+#         return
+#
+#     rr_min, rr_max = ECG_PHYSIOLOGICAL_BOUNDS["rr_ms"]
+#
+#     def collect_hrv(data: np.ndarray) -> Dict[str, List[float]]:
+#         sdnn_list, rmssd_list = [], []
+#         for sample in data:
+#             sig = sample[:, channel]
+#             try:
+#                 _, info = nk.ecg_peaks(sig, sampling_rate=fs)
+#                 rri = np.diff(info["ECG_R_Peaks"]) / fs * 1000.0
+#                 rri = rri[(rri >= rr_min) & (rri <= rr_max)]
+#                 if len(rri) >= 2:
+#                     sdnn_list.append(float(np.std(rri, ddof=1)))
+#                     rmssd_list.append(float(np.sqrt(np.mean(np.diff(rri) ** 2))))
+#             except Exception:
+#                 pass
+#         return {"SDNN": sdnn_list, "RMSSD": rmssd_list}
+#
+#     hrv_r = collect_hrv(real)
+#     hrv_f = collect_hrv(fake)
+#
+#     fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+#     for ax, key in zip(axes, ["SDNN", "RMSSD"]):
+#         ax.boxplot([hrv_r[key], hrv_f[key]], labels=["Real", "Synthetic"])
+#         ax.set_title(f"HRV — {key} (ms)")
+#
+#     fig.suptitle("HRV Distribution — Real vs Synthetic", fontsize=13)
+#     fig.tight_layout()
+#     fig.savefig(save_path, dpi=120)
+#     plt.close(fig)
+#

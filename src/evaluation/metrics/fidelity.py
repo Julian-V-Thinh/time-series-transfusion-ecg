@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import os
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 import numpy as np
 from scipy.fft import rfft
 from sklearn.decomposition import PCA
 
 from src.utils.evaluation import _as_3d
+
+from .context_fid import ContextFID, DEFAULT_CONTEXT_FID_PATH
+from .mathematic_statistic import _encode_context_features
 
 try:
     os.environ.setdefault("KERAS_BACKEND", "torch")
@@ -19,6 +22,38 @@ try:
 except Exception:
     mmd_metric = None
     AVAILABLE_TSGM = False
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def compute_mmd(
@@ -59,6 +94,10 @@ def compute_context_fid(
     fake: np.ndarray,
     *,
     encoder: Any = None,
+    checkpoint: Optional[Union[str, os.PathLike, ContextFID]] = None,
+    auto_cache: bool = True,
+    force_fit: bool = False,
+    recompute_reference: bool = False,
     output_dims: int = 320,
     hidden_dims: int = 64,
     depth: int = 10,
@@ -74,28 +113,37 @@ def compute_context_fid(
 ) -> Union[float, Dict[str, Any]]:
     """Context-FID: Fréchet distance between learned context embeddings.
 
-    Following Diffusion-TS, a TS2Vec encoder is fitted on the real series and
-    then used to embed both real and synthetic series. The Context-FID is the
-    squared Fréchet distance between the two embedding distributions.
+    A TS2Vec encoder is trained **once** on real ECG windows and its reference
+    statistics are cached. Subsequent calls load the checkpoint (by default
+    ``artifacts/context_fid/ts2vec_ecg.pt``) and only encode the incoming
+    synthetic series, so evaluation no longer refits the encoder on every run.
+    The first call trains and saves the checkpoint automatically.
 
-    If a pretrained ``encoder`` is supplied, it is used directly instead of
-    fitting TS2Vec. Supported encoders are objects exposing ``encode`` (TS2Vec
-    convention), ``transform`` (scikit-learn convention), ``torch.nn.Module``
-    instances or plain callables. This is useful for evaluating with an
-    ECG-specific encoder trained on the downstream task.
+    Passing a pretrained ``encoder`` keeps the legacy behaviour: it is used
+    directly for both sets and no checkpoint is read or written. Supported
+    encoders expose ``encode`` (TS2Vec convention), ``transform`` (scikit-learn
+    convention), or are ``torch.nn.Module`` instances / plain callables.
 
     Args:
-        real: Real series with shape ``(N, T, C)``.
+        real: Real ECG series with shape ``(N, T, C)``.
         fake: Synthetic series with shape ``(M, T, C)``.
-        encoder: Optional pretrained context encoder; when ``None``, TS2Vec is
-            fitted on ``real``.
-        output_dims: TS2Vec embedding dimension.
-        hidden_dims: TS2Vec hidden dimension.
-        depth: Number of TS2Vec residual blocks.
-        n_epochs: Number of TS2Vec training epochs.
-        n_iters: Alternative iteration cap for TS2Vec training.
+        encoder: Optional externally pretrained context encoder; disables the
+            Context-FID checkpoint flow when supplied.
+        checkpoint: Path to a saved checkpoint, or a ready :class:`ContextFID`
+            scorer. Defaults to ``DEFAULT_CONTEXT_FID_PATH``.
+        auto_cache: When no ``checkpoint`` is given, load/save the default
+            checkpoint. Set to ``False`` to fit in memory without touching
+            disk. Explicit checkpoint paths are always loaded.
+        force_fit: Ignore an existing checkpoint and refit the encoder.
+        recompute_reference: Use the loaded encoder but recompute the real
+            statistics from ``real`` (no training).
+        output_dims: TS2Vec embedding dimension used when fitting.
+        hidden_dims: TS2Vec hidden dimension used when fitting.
+        depth: Number of TS2Vec residual blocks used when fitting.
+        n_epochs: Number of TS2Vec training epochs used when fitting.
+        n_iters: Alternative iteration cap used when fitting.
         batch_size: Batch size used for fitting and encoding.
-        lr: TS2Vec learning rate.
+        lr: TS2Vec learning rate used when fitting.
         temporal_unit: Smallest temporal unit used by TS2Vec.
         device: Device for TS2Vec training and inference.
         eps: Numerical stabiliser for the Fréchet covariance computation.
@@ -104,8 +152,8 @@ def compute_context_fid(
 
     Returns:
         Squared Fréchet distance, or a dictionary with ``context_fid``,
-        ``embedding_dim``, ``n_real`` and ``n_synthetic`` when
-        ``return_details`` is true.
+        ``embedding_dim``, ``n_real``, ``n_synthetic``, ``reference``,
+        ``checkpoint`` and ``fit_source`` when ``return_details`` is true.
 
     References
     ----------
@@ -124,42 +172,91 @@ def compute_context_fid(
 
     Implementation follows the MIT-licensed Diffusion-TS implementation:
         https://github.com/Y-debug-sys/Diffusion-TS
+
+    Note (Vietnamese): Lần đầu tự huấn luyện và lưu checkpoint; các lần sau
+    chỉ load và tính điểm, không fit lại TS2Vec.
     """
     real = _as_3d(real, "real")
     fake = _as_3d(fake, "fake")
 
-    np.random.seed(seed)
-    import torch
-
-    torch.manual_seed(seed)
-
-    if encoder is None:
-        from src.models.ts2vec import TS2Vec
-
-        encoder = TS2Vec(
-            input_dims=int(real.shape[-1]),
-            output_dims=int(output_dims),
-            hidden_dims=int(hidden_dims),
-            depth=int(depth),
-            device=device,
-            lr=float(lr),
-            batch_size=int(batch_size),
-            temporal_unit=int(temporal_unit),
+    if encoder is not None:
+        real_embeddings = _encode_context_features(encoder, real, batch_size=batch_size)
+        fake_embeddings = _encode_context_features(encoder, fake, batch_size=batch_size)
+        score = _frechet_distance_from_features(
+            real_embeddings, fake_embeddings, eps=eps
         )
-        encoder.fit(real, n_epochs=n_epochs, n_iters=n_iters, verbose=False)
+        if return_details:
+            return {
+                "context_fid": float(score),
+                "embedding_dim": int(real_embeddings.shape[1]),
+                "n_real": int(len(real_embeddings)),
+                "n_synthetic": int(len(fake_embeddings)),
+                "reference": "computed",
+                "checkpoint": None,
+                "fit_source": "external_encoder",
+            }
+        return float(score)
 
-    real_embeddings = _encode_context_features(encoder, real, batch_size=batch_size)
-    fake_embeddings = _encode_context_features(encoder, fake, batch_size=batch_size)
-    score = _frechet_distance_from_features(real_embeddings, fake_embeddings, eps=eps)
+    path: Optional[str]
+    if checkpoint is None:
+        path = os.fspath(DEFAULT_CONTEXT_FID_PATH) if auto_cache else None
+    elif isinstance(checkpoint, ContextFID):
+        scorer = checkpoint
+        details = scorer.score(
+            fake,
+            real=real,
+            recompute_reference=recompute_reference,
+            eps=eps,
+            return_details=True,
+        )
+        details["fit_source"] = "provided_scorer"
+        if return_details:
+            return details
+        return float(details["context_fid"])
+    elif isinstance(checkpoint, (str, os.PathLike)):
+        path = os.fspath(checkpoint)
+    else:
+        raise TypeError(
+            "checkpoint must be a path, a ContextFID instance or None, "
+            f"got {type(checkpoint)!r}."
+        )
 
+    scorer = None
+    fit_source = "pretrained"
+    if path is not None and os.path.isfile(path) and not force_fit:
+        scorer = ContextFID.load(path, device=device)
+
+    if scorer is None:
+        scorer = ContextFID.fit(
+            real,
+            output_dims=output_dims,
+            hidden_dims=hidden_dims,
+            depth=depth,
+            n_epochs=n_epochs,
+            n_iters=n_iters,
+            batch_size=batch_size,
+            lr=lr,
+            temporal_unit=temporal_unit,
+            device=device,
+            eps=eps,
+            seed=seed,
+        )
+        fit_source = "fitted"
+        if path is not None and auto_cache:
+            scorer.save(path)
+
+    details = scorer.score(
+        fake,
+        real=real,
+        recompute_reference=recompute_reference,
+        eps=eps,
+        return_details=True,
+    )
+    details["fit_source"] = fit_source
+    details["checkpoint"] = path
     if return_details:
-        return {
-            "context_fid": float(score),
-            "embedding_dim": int(real_embeddings.shape[1]),
-            "n_real": int(len(real_embeddings)),
-            "n_synthetic": int(len(fake_embeddings)),
-        }
-    return float(score)
+        return details
+    return float(details["context_fid"])
 
 
 def compute_frechet_timeseries_distiance(
@@ -278,6 +375,7 @@ def compute_frechet_distance(
     )
 
 
+# FFT Reconstruction Error — spectral amplitude difference
 def compute_fft_mae(real: np.ndarray, fake: np.ndarray) -> float:
     half = real.shape[1] // 2
     fft_r = cast(np.ndarray, rfft(real, axis=1))
@@ -305,7 +403,7 @@ def compute_autocorr_mae(
     return float(np.mean(np.abs(_mean_acf(real) - _mean_acf(fake))))
 
 
-# FFT Reconstruction Error — spectral amplitude difference
+
 def compute_alpha_precision(
     real: np.ndarray,
     fake: np.ndarray,

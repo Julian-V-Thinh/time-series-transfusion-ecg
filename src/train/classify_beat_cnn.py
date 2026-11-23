@@ -31,7 +31,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from configs.data import MITBIHDataset
-from src.data.loader.loader_cf import (
+from src.data.loader.loader_clf import (
     BeatAlternativeDataset,
     MITBIH_RECORDS,
     collate_skip_invalid,
@@ -66,10 +66,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     help="Directory where checkpoints and metrics are saved")
     ap.add_argument("--records", nargs="*", default=None,
                     help="List of records; defaults to all MIT-BIH records (except 207)")
+
+    #Model
     ap.add_argument("--arch", choices=ARCH_CHOICES, default="paper",
                     help="v0/paper (original paper), v1/paper_bn, v2/resnet")
     ap.add_argument("--channel", type=int, default=0)
     ap.add_argument("--k", type=int, default=10, help="Number of record-wise folds")
+    
+    #Training
     ap.add_argument("--folds", type=int, nargs="*", default=None,
                     help="Run only these folds (default: all)")
     ap.add_argument("--epochs", type=int, default=15)

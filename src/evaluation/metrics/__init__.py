@@ -10,11 +10,14 @@ from .diversity_coverage import (
     compute_spectral_entropy_diff,
     discriminative_score,
 )
+from .context_fid import ContextFID, DEFAULT_CONTEXT_FID_PATH
 from .fidelity import compute_context_fid, compute_ftd, compute_mmd
 from .mathematic_statistic import compute_ks_test_score
 from .visualization import plot_fft_spectrum, plot_pca_tsne, plot_sample_traces
 
 __all__ = [
+    "ContextFID",
+    "DEFAULT_CONTEXT_FID_PATH",
     "compute_context_fid",
     "compute_coverage",
     "compute_ftd",

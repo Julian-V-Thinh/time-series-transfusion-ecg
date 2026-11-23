@@ -72,6 +72,7 @@ REQUIRED_FILES = [
     "src/utils/utils.py",
     "src/utils/wandb.py",
     "scripts/run_cf_adaptive.py",
+    "scripts/run_data_processing.py",
     "scripts/run_pipeline.py",
     "scripts/run_beat_cnn_pipeline.py",
     "main.py",
@@ -94,6 +95,7 @@ PIPELINE_MODULES = [
     ("src.models.transfusion", "GN transfusion"),
     ("src.train.classify_beat_cnn", "train CF BeatCNN"),
     ("scripts.run_cf_adaptive", "runner CF adaptive"),
+    ("scripts.run_data_processing", "runner data processing"),
     ("scripts.run_pipeline", "runner GN"),
     ("scripts.run_beat_cnn_pipeline", "runner BeatCNN"),
 ]

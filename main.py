@@ -5,6 +5,7 @@
     python main.py gn <stage> [options]              # explicit form of the above
     python main.py beat-cnn <stage> [options]         # BeatCNN/classification pipeline
     python main.py cf <stage> [options]               # alias of beat-cnn
+    python main.py data [options]                     # data processing only (no stage)
 
 When no flow is supplied, ``gn`` is used to keep the legacy command
 ``python main.py all ...`` working.
@@ -24,8 +25,12 @@ FLOW_SCRIPTS = {
     "beat-cnn": "run_beat_cnn_pipeline.py",
     "beatcnn": "run_beat_cnn_pipeline.py",
     "cf": "run_beat_cnn_pipeline.py",
+    "data": "run_data_processing.py",
+    "preprocess": "run_data_processing.py",
 }
 DEFAULT_FLOW = "gn"
+# Data processing takes options directly, without a pipeline stage argument.
+NO_STAGE_FLOWS = frozenset({"data", "preprocess"})
 
 
 def main() -> None:
@@ -33,7 +38,8 @@ def main() -> None:
 
     The flow prefix is optional and defaults to ``"gn"``. If the first
     remaining argument is not a known stage, ``"all"`` is inserted so that
-    option-only invocations still run the full pipeline.
+    option-only invocations still run the full pipeline. The ``data`` flow is
+    exempt because its script has no stage argument.
     """
     root_dir = Path(__file__).resolve().parent
 
@@ -58,7 +64,7 @@ def main() -> None:
     known_stages = {
         "all", "segment", "train_label", "train", "label", "evaluate", "adaptive",
     }
-    if not argv or argv[0] not in known_stages:
+    if flow not in NO_STAGE_FLOWS and (not argv or argv[0] not in known_stages):
         argv.insert(0, "all")
     args.extend(argv)
 

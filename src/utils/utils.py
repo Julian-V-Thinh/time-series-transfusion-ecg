@@ -273,7 +273,3 @@ def load_checkpoint(
     log("checkpoint", f"Resuming from epoch {start_epoch} (best_ftd = {best_metric:.4f})")
     return start_epoch, best_metric
 
-
-def read_aami():
-    """Placeholder for reading AAMI annotation files; currently a no-op."""
-

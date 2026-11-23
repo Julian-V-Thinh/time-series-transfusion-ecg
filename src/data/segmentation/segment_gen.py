@@ -43,8 +43,8 @@ from src.data.segmentation.windowing import (
     FixedWindower,
     windowing,
 )
+from src.data.segmentation.windowing.scores import build_beat_scorer
 from src.utils.logging_utils import log
-from src.utils.scores import build_beat_scorer
 from src.utils.utils import (
     build_run_folder_name,
     load_raw_record,

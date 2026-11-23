@@ -129,6 +129,8 @@ def parse_args():
                         help='Maximum number of batches per epoch (0 = unlimited)')
     parser.add_argument('--max_eval_samples', default=250, type=int,
                         help='Maximum number of samples used for final evaluation/sampling')
+    parser.add_argument('--context_fid_checkpoint', default=None, type=str,
+                        help='Pretrained Context-FID checkpoint path (fit TS2Vec only once)')
 
     return parser.parse_args()
 
@@ -393,14 +395,17 @@ def trainer(cfg, args):
                         fs=int(sampling_rate) if sampling_rate else 360,
                         max_samples=n_eval,
                         writer=writer,
+                        context_fid_checkpoint=args.context_fid_checkpoint,
                     )
                     if HAS_WANDB:
                         log_metrics(current_epoch, step_metrics, prefix="eval/")
-                    current_ftd = step_metrics.get("ftd", float("inf"))
+                    current_ftd = step_metrics.get(
+                        "context_fid", step_metrics.get("ftd", float("inf"))
+                    )
                     if current_ftd < best_ftd:
                         best_ftd = current_ftd
                         save_checkpoint(ckpt_dir / "best.pt", diffusion, optimizer, current_epoch, best_metric=best_ftd)
-                        log("generate", f"New best FTD: {best_ftd:.4f} at epoch {current_epoch}")
+                        log("generate", f"New best context-FID: {best_ftd:.4f} at epoch {current_epoch}")
                 except Exception as e:
                     log("generate", f"Step evaluation at epoch {current_epoch} failed: {e}", logging.WARNING)
 

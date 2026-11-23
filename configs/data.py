@@ -46,19 +46,21 @@ class MITBIHDataset(BaseDatasetConfig):
     data_dir: str = "datasets/mitdb/1.0.0"
     fs: float = 360.0
 
+    # smoke-test
+    # ds1_records: List[str] = field(default_factory=lambda: ['101', '106', '108', '109', '112',])
+    # ds2_records: List[str] = field(default_factory=lambda: ['100', '103', '105', '111', '113',])
+
     # AAMI EC57 splits
-    ds1_records: List[str] = field(default_factory=lambda: ['101', '106', '108', '109', '112',])
-    ds2_records: List[str] = field(default_factory=lambda: ['100', '103', '105', '111', '113',])
-    # ds1_records: List[str] = field(default_factory=lambda: [
-    #     '101', '106', '108', '109', '112', '114', '115', '116', '118', '119',
-    #     '122', '124', '201', '203', '205', '207', '208', '209', '215', '220',
-    #     '223', '230',
-    # ])
-    # ds2_records: List[str] = field(default_factory=lambda: [
-    #     '100', '103', '105', '111', '113', '117', '121', '123', '200', '202',
-    #     '210', '212', '213', '214', '217', '219', '221', '222', '228', '231',
-    #     '232', '233', '234',
-    # ])
+    ds1_records: List[str] = field(default_factory=lambda: [
+        '101', '106', '108', '109', '112', '114', '115', '116', '118', '119',
+        '122', '124', '201', '203', '205', '207', '208', '209', '215', '220',
+        '223', '230',
+    ])
+    ds2_records: List[str] = field(default_factory=lambda: [
+        '100', '103', '105', '111', '113', '117', '121', '123', '200', '202',
+        '210', '212', '213', '214', '217', '219', '221', '222', '228', '231',
+        '232', '233', '234',
+    ])
 
     # paced rhythm records
     paced_record: List[str] = field(default_factory=lambda: [
@@ -99,6 +101,8 @@ class DataLoaderConfig:
         shuffle_train: Whether to shuffle the training split each epoch.
         channel_first: Whether tensors use channels-first layout.
         random_seed: Seed controlling loader reproducibility.
+        num_length_groups: Number of length buckets used by group-aware static
+            batching for adaptive segments (ignored for fixed segmentation).
     """
 
     batch_size: int = 64
@@ -107,3 +111,4 @@ class DataLoaderConfig:
     shuffle_train: bool = True
     channel_first: bool = True
     random_seed: int = 2021
+    num_length_groups: int = 8
