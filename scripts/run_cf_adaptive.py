@@ -159,6 +159,8 @@ def main() -> int:
     log("cf-adaptive",
         f"Annotated={agg['annotated']} detected={agg['detected']}")
 
+    # save to path: dir /experiment/interference
+
     payload = {"records": results, "summary": summary}
     if args.out:
         out = Path(args.out)

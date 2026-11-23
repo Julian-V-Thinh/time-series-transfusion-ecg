@@ -16,7 +16,7 @@ Example:
     python scripts/run_beat_cnn_pipeline.py adaptive --records 100 101
     python scripts/run_beat_cnn_pipeline.py all --epochs 2 --k 2 --max_beats 200
 """
-
+#TODO: after training, return the best checkpoint with the highest score for adaptive windowing to reference when applying for segment.
 from __future__ import annotations
 
 import argparse
