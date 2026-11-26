@@ -1,0 +1,66 @@
+[project]
+name = "adaptive-length-ecg-transfusion"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Johan-V-William", email = "julianvthinh.hello@gmail.com" }
+]
+requires-python = ">=3.11, <3.12"
+dependencies = [
+    # Scientific Computing
+    "numpy>=1.26,<2.3",
+    "scipy>=1.10,<1.17",
+    "scikit-learn>=1.4,<1.8",
+    # Data Processi
+    "pandas>=2.2,<3.0",
+    "wfdb>=4.1",
+    "neurokit2>=0.2.13",
+    #Visualization
+    "matplotlib>=3.8,<4.0",
+    "tensorboard>=2.13,<3.0",
+    # Experiment Tracking
+    "wandb>=0.15,<1.0",
+    "mlflow>=2.11,<4.0",
+    # Logging
+    "rich>=13.0,<15.0",
+    "loguru>=0.7,<1.0",
+    # Utilities
+    "tqdm>=4.66,<5.0",
+    "PyYAML>=6.0,<7.0",
+    "python-dotenv>=1.0,<2.0",
+    # Deep learning framework
+    "torch==2.4.1",
+    "torchvision==0.19.1",
+    "torchaudio==2.4.1",
+    "keras>=3.15.1",
+    "tsgm>=0.1.0",
+    "einops>=0.8.2",
+    "dtw-python>=1.9.0",
+    "prdc>=0.2",
+]
+
+# ---- PyTorch GPU (CUDA 12.1) ----
+[[tool.uv.index]]
+name = "pytorch-cu121"
+url = "https://download.pytorch.org/whl/cu121"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu121" }
+torchvision = { index = "pytorch-cu121" }
+torchaudio = { index = "pytorch-cu121" }
+
+[project.scripts]
+adaptive-length-ecg-transfusion = "adaptive_length_ecg_transfusion:main"
+
+[build-system]
+requires = ["uv_build>=0.12.8,<0.13.0"]
+build-backend = "uv_build"
+
+# ---mypy---
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+
+

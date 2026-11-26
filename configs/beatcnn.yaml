@@ -1,0 +1,23 @@
+
+model:
+  arch: paper
+  coord: false
+
+  # only paper and parer_bn
+  channels: [16, 32, 64, 128, 128]
+  kernels: [49, 25, 15, 9, 9]
+  dropout: 0.5
+
+  # only resnet
+  stem_kernel: 15
+  kernel: 9
+  block_dropout: 0.1
+  head_dropout: 0.5
+  se: true
+
+augmentation:
+  length: 512
+  n_pos: 12 
+
+
+

@@ -1,0 +1,68 @@
+# Shared configuration for the ECG generation pipeline:
+# raw -> preprocessing -> segmentation -> loader -> training -> postprocessing
+#      -> labeling -> evaluation.
+
+dataset:
+  dataset_name: "mitdb"
+  data_dir: "datasets/mitdb/1.0.0"   # used by legacy classifiers; pipeline uses segmentation_cfg.raw_data_dir
+  fs: 360.0
+  leads: [0]                          # null = all leads
+
+preprocessing:
+  bandpass:
+    lowcut: 0.5
+    highcut: 40.0
+    order: 4
+
+  # hard_fixed = fixed windows; rr_adaptive = R-R cycles normalised by length group.
+  windowing_type: "hard_fixed"
+
+  hard_fiwin:
+    seq_len: 512
+    stride: 512
+
+  segmentation:
+    processed_root_dir: "./artifacts/data/processed"
+    data_source: "real"
+    shuffle: true
+    seed: 2021
+    raw_data_dir: "./00_data/mitbih"
+    train_frac: 0.8
+    records: null                      # null = every record in raw_data_dir
+    preprocessed_dir: null             # filled by the pipeline preprocessing stage
+
+dataloader:
+  batch_size: 64
+  num_workers: 0
+  pin_memory: true
+  shuffle_train: true
+  channel_first: true
+  random_seed: 2021
+  num_length_groups: 8
+
+pipeline:
+  output_root: "./artifacts/runs"
+  training_epochs: 2
+  learning_rate: 0.0001
+  timesteps: 1000
+  hidden_dim: 128
+  num_layers: 4
+  n_head: 4
+  objective: "pred_v"
+  loss_type: "l1"
+  beta_schedule: "cosine"
+  max_train_batches: 0
+  label_checkpoint: null               # null = train a label model from raw WFDB annotations
+  pretrained_dir: "./artifacts/pretrained"  # reusable checkpoints live here
+  train_label_model: true
+  label_epochs: 3
+  label_val_records: 2
+  label_seq_len: 10
+  label_input_depth: 280
+  label_n_channels: 10
+  label_beat_before: 100
+  label_beat_after: 180
+  label_batch_size: 64
+  label_max_records: 0                # 0 = use every raw record
+  label_max_beats_per_record: 0
+  evaluation_max_samples: 200
