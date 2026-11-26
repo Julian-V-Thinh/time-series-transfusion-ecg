@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from configs import load_config, update_config  # noqa: E402
+from src.configs.loader import load_config, update_config  # noqa: E402
 from src.data.processing.preprocessing import preprocess_raw_dataset  # noqa: E402
 from src.data.segmentation.seg_gen import run_segmentation  # noqa: E402
 from src.utils.logging_utils import log  # noqa: E402

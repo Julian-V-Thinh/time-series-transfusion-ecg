@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from configs import load_config, update_config  # noqa: E402
+from src.configs.loader import load_config, update_config  # noqa: E402
 from src.data.labeling.label_pipeline import label_synthetic_samples  # noqa: E402
 from src.utils.logging_utils import log  # noqa: E402
 
