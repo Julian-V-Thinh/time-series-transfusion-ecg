@@ -18,7 +18,7 @@ from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Mapping
 
-from configs import MITBIH_SPLITS, get_mitbih_records, load_config
+from .loader import MITBIH_SPLITS, get_mitbih_records, load_config
 
 __all__ = [
     "ARCH_ALIASES",
