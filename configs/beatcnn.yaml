@@ -1,23 +1,63 @@
+version: v0
+arch: original
+name: "Original paper (Niroshana CNN)"
+reference: "Niroshana et al., Sci. Rep. 13:11039, 2023"
+notes: "5 x (Conv1d-ReLU-MaxPool) -> Flatten -> Dropout -> Linear(2)."
 
-model:
-  arch: paper
-  coord: false
-
-  # only paper and parer_bn
+params:
   channels: [16, 32, 64, 128, 128]
   kernels: [49, 25, 15, 9, 9]
   dropout: 0.5
+  batch_norm: false
+  coord: false
 
-  # only resnet
+version: v1
+arch: paper_bn
+name: "Paper + BatchNorm"
+reference: "Variant of v0 (Niroshana et al., 2023)"
+notes: "Same as v0 with BatchNorm1d after each convolution."
+
+params:
+  channels: [16, 32, 64, 128, 128]
+  kernels: [49, 25, 15, 9, 9]
+  dropout: 0.5
+  batch_norm: true
+  coord: false
+
+version: v2
+arch: resnet
+name: "ResNet pre-act + SE + coord"
+reference: "Proposed variant (pre-activation ResNet + squeeze-excitation)"
+notes: "Stem + 5 pre-activation residual stages (stride 2) + SE + position channels."
+
+params:
+  channels: [32, 48, 64, 96, 128]
   stem_kernel: 15
   kernel: 9
   block_dropout: 0.1
   head_dropout: 0.5
   se: true
+  coord: true
 
-augmentation:
-  length: 512
-  n_pos: 12 
+  version: v3
+  arch: original_coord
+  name: "Original paper + coord"
+  reference: "Variant of v0 (Niroshana et al., 2023
+)"
+  notes: "Same as v0 with position channels."
 
+  params:
+    channels: [32, 64, 64, 128, 128]
+    kernels: [15, 7, 5, 3, 3]
+    conv_dropout: 0.2  # Dropout after each convolution 
+    use_batch_norm: true 
+    pool_size: 2
 
+    fc: [256, 128]
+    dropout: 0.5 # Dropout after each fully connected layer - Dense layer
+    n_classes: 2
 
+    in_channels: 1
+    input_length: 512
+
+    

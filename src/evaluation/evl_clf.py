@@ -1,61 +1,26 @@
-"""Evaluation helpers for the BeatCNN VB/NVB classifier."""
-
-from __future__ import annotations
-
-from typing import Any, Dict
-
-import torch
-
-__all__ = ["evaluate"]
 
 
+
+
+
+
+# TODO:  evaluate in training 
+# bổ sung thêm AUC/ROC 
 @torch.no_grad()
-def evaluate(model: torch.nn.Module, loader: Any, device: Any = None) -> Dict[str, Any]:
-    """Compute accuracy and positive-class metrics over a data loader.
-
-    Args:
-        model: BeatCNN producing two class logits.
-        loader: Iterable of ``(signals, labels)`` batches.
-        device: Optional device override for inputs.
-
-    Returns:
-        Dictionary with ``Acc``, ``Precision``, ``Recall``, ``F1`` and ``N``.
-        Empty loaders return zero-valued metrics instead of dividing by zero.
-    """
-    was_training = model.training
+def evaluate(model, loader, device):
+    """Trả về confusion matrix + Se, P+, Sp, F1, Acc như Table 2 (VB = lớp dương) và loss (cross-entropy)."""
     model.eval()
-    tp = fp = tn = fn = 0
-    for signals, labels in loader:
-        if getattr(labels, "numel", lambda: 0)() == 0:
-            continue
-        if device is not None:
-            signals = signals.to(device)
-            labels = labels.to(device)
-        predictions = model(signals).argmax(dim=1)
-        for target, prediction in zip(labels.tolist(), predictions.tolist()):
-            if target == 1 and prediction == 1:
-                tp += 1
-            elif target == 0 and prediction == 1:
-                fp += 1
-            elif target == 0 and prediction == 0:
-                tn += 1
-            else:
-                fn += 1
-    model.train(was_training)
+    tp = tn = fp = fn = 0
+    loss_sum, n = 0.0, 0
+    for x, y in loader:
+        logits = model(x.to(device)).cpu()
+        loss_sum += nn.functional.cross_entropy(logits, y, reduction="sum").item(); n += len(y)
+        pred = logits.argmax(1)
+        tp += int(((pred == 1) & (y == 1)).sum()); tn += int(((pred == 0) & (y == 0)).sum())
+        fp += int(((pred == 1) & (y == 0)).sum()); fn += int(((pred == 0) & (y == 1)).sum())
+    se = tp / max(tp + fn, 1); pr = tp / max(tp + fp, 1); sp = tn / max(tn + fp, 1)
+    return dict(tp=tp, tn=tn, fp=fp, fn=fn, Se=se, Pplus=pr, Sp=sp, loss=loss_sum / max(n, 1),
+                F1=2 * pr * se / max(pr + se, 1e-12), Acc=(tp + tn) / max(tp + tn + fp + fn, 1))
 
-    total = tp + fp + tn + fn
-    accuracy = (tp + tn) / total if total else 0.0
-    precision = tp / (tp + fp) if tp + fp else 0.0
-    recall = tp / (tp + fn) if tp + fn else 0.0
-    f1 = (
-        2.0 * precision * recall / (precision + recall)
-        if precision + recall > 0
-        else 0.0
-    )
-    return {
-        "Acc": float(accuracy),
-        "Precision": float(precision),
-        "Recall": float(recall),
-        "F1": float(f1),
-        "N": int(total),
-    }
+#TODO: evaluate algrothim
+

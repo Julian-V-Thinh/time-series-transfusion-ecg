@@ -1,18 +1,15 @@
-# Shared configuration for the ECG generation pipeline:
-# raw -> preprocessing -> segmentation -> loader -> training -> postprocessing
-#      -> labeling -> evaluation.
-
-dataset:
-  dataset_name: "mitdb"
-  data_dir: "datasets/mitdb/1.0.0"   # used by legacy classifiers; pipeline uses segmentation_cfg.raw_data_dir
-  fs: 360.0
-  leads: [0]                          # null = all leads
+path:
+  root: ./
+  processed: ./artifacts/data/processed
+  experiments: ./artifacts/experiments
+  runs: ./artifacts/runs
 
 preprocessing:
   bandpass:
     lowcut: 0.5
     highcut: 40.0
-    order: 4
+    order: 2 # forward-backward filtering => 2 + 2 = 4 
+  nor_method: "robust_z-score" # robust_z-score | z-score
 
   # hard_fixed = fixed windows; rr_adaptive = R-R cycles normalised by length group.
   windowing_type: "hard_fixed"
@@ -66,3 +63,5 @@ pipeline:
   label_max_records: 0                # 0 = use every raw record
   label_max_beats_per_record: 0
   evaluation_max_samples: 200
+
+

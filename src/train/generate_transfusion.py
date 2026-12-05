@@ -1,15 +1,6 @@
-#!/usr/bin/env python
-"""Train a 1D Transfusion diffusion model for ECG signal synthesis.
-
-The script prepares (or reuses) segmented data, trains the diffusion model,
-checkpoints it on graceful shutdown, and writes synthetic samples plus
-evaluation artifacts to a timestamped experiment directory.
-
-Note (Vietnamese): Huấn luyện mô hình khuếch tán Transfusion để tổng hợp tín hiệu ECG.
-"""
-
 from __future__ import annotations
 
+import argparse
 import gc
 import json
 import logging
@@ -19,16 +10,15 @@ import sys
 import time
 import warnings
 from pathlib import Path
+from typing import Any, Optional
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
-import argparse
-from functools import partial
 
-warnings.filterwarnings('ignore')
+warnings.filterwarnings("ignore")
 
 # W&B is intentionally disabled for this pipeline.
 os.environ.setdefault("WANDB_MODE", "disabled")
@@ -36,20 +26,18 @@ os.environ.setdefault("WANDB_DISABLED", "true")
 HAS_WANDB = False
 wandb = None
 
-curr_dir = Path(__file__).resolve()
-root_dir = curr_dir.parents[2]
 
-if str(root_dir) not in sys.path:
-    sys.path.insert(0, str(root_dir))
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from configs import load_config, normalize_config, update_config
-from src.data.loader.ld_gen import load_data
-from src.data.segmentation.seg_gen import segment
+from configs import load_cfgs
+from src.data.loader.loader_gn import load_data
+from src.data.segmentation.segment_gen import segment
 from src.evaluation.evl_gen import evaluate_training_step
-from src.models.transfusion import TransEncoder, GaussianDiffusion1D
+from src.models.transfusion import GaussianDiffusion1D, TransEncoder
 from src.utils.logging_utils import log
-from src.utils.utils import load_checkpoint, save_checkpoint
-from src.utils.wandb import check_nan, log_metrics, setup_wandb, watch_model
+
 
 class GracefulKiller:
     """Request a clean stop from termination and interrupt signals.
@@ -76,7 +64,9 @@ class GracefulKiller:
             signum: Numeric identifier of the received signal.
             frame: Current stack frame supplied by :mod:`signal`.
         """
-        sig_name = signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
+        sig_name = (
+            signal.Signals(signum).name if hasattr(signal, "Signals") else str(signum)
+        )
         log(
             "generate",
             f"Received {sig_name}; saving a checkpoint and exiting after the current step.",
@@ -85,181 +75,295 @@ class GracefulKiller:
         self.stop_requested = True
 
 
-def parse_args(argv=None):
+def parse_args() -> argparse.Namespace:
     """Parse command-line arguments for Transfusion training.
-
-    Args:
-        argv: Optional argument list; defaults to ``sys.argv[1:]``.
 
     Returns:
         Parsed arguments as an :class:`argparse.Namespace`.
     """
-    parser = argparse.ArgumentParser()
+    _ = load_cfgs()
+    parser = argparse.ArgumentParser(description="Train Transfusion 1D diffusion model.")
 
-    parser.add_argument('--dataset_name', choices=['mitdb', 'ptbxl', 'cinc'], default='mitdb', type=str)
+    parser.add_argument(
+        "--dataset_name", choices=["mitdb", "ptbxl", "cinc"], default="mitdb", type=str
+    )
 
     # model
-    parser.add_argument('--beta_schedule', choices=['cosine', 'linear', 'quadratic', 'sigmoid'], default='cosine', type=str)
-    parser.add_argument('--objective', choices=['pred_x0', 'pred_v', 'pred_noise'], default='pred_v', type=str)
-    parser.add_argument('--loss_type', choices=['l1', 'l2'], default='l2', type=str)
-    parser.add_argument('--batch_size', default=256, type=int)
-    parser.add_argument('--opimizer', choices=['adam', 'adamW'], default='adamW', type=str)
-    parser.add_argument('--n_head', default=8, type=int)
-    parser.add_argument('--hidden_dim', default=256, type=int)
-    parser.add_argument('--num_of_layers', default=6, type=int)
+    parser.add_argument(
+        "--beta_schedule",
+        choices=["cosine", "linear", "quadratic", "sigmoid"],
+        default="cosine",
+        type=str,
+    )
+    parser.add_argument(
+        "--objective",
+        choices=["pred_x0", "pred_v", "pred_noise"],
+        default="pred_v",
+        type=str,
+    )
+    parser.add_argument("--loss_type", choices=["l1", "l2"], default="l2", type=str)
+    parser.add_argument("--batch_size", default=256, type=int)
+    parser.add_argument(
+        "--optimizer",
+        "--opimizer",
+        dest="optimizer",
+        choices=["adam", "adamW", "adamw"],
+        default="adamW",
+        type=str,
+    )
+    parser.add_argument("--n_head", default=8, type=int)
+    parser.add_argument("--hidden_dim", default=256, type=int)
+    parser.add_argument("--num_of_layers", default=6, type=int)
 
     # hyperparams
-    parser.add_argument('--training_epoch', default=5, type=int)
-    parser.add_argument('--timesteps', default=1000, type=int)
-    parser.add_argument('--seq_len', default=512, type=int)
-    parser.add_argument('--features', default=1, type=int)
-    parser.add_argument('--lr', default=1e-4, type=float)
-    parser.add_argument('--log_every', default=10, type=int)
-    parser.add_argument('--eval_every', default=50, type=int)
+    parser.add_argument("--training_epoch", default=5, type=int)
+    parser.add_argument("--timesteps", default=1000, type=int)
+    parser.add_argument("--seq_len", default=512, type=int)
+    parser.add_argument("--features", default=1, type=int)
+    parser.add_argument("--lr", default=1e-4, type=float)
+    parser.add_argument("--log_every", default=10, type=int)
+    parser.add_argument("--eval_every", default=50, type=int)
+    parser.add_argument("--seed", default=42, type=int)
 
     # training
-    parser.add_argument('--checkpoint', default='./checkpoints', type=str)
-    parser.add_argument('--save_dir', default='./artifacts/experiments', type=str)
+    parser.add_argument("--checkpoint", default="./checkpoints", type=str)
+    parser.add_argument("--save_dir", default="./artifacts/experiments", type=str)
+    parser.add_argument("--resume_ckpt", default=None, type=str)
+    parser.add_argument("--data_dir", default="./datasets/mitdb/1.0.0", type=str)
+    parser.add_argument("--processed_dir", default=None, type=str)
+    parser.add_argument("--segment", action="store_true", default=True)
+    parser.add_argument("--no_segment", action="store_true", default=False)
     parser.add_argument(
-        '--output_dir', default=None, type=str,
-        help='Canonical run directory used by the end-to-end pipeline',
+        "--max_train_batches",
+        default=0,
+        type=int,
+        help="Maximum number of batches per epoch (0 = unlimited)",
     )
-    parser.add_argument('--config', default=None, type=str)
-    parser.add_argument('--resume_ckpt', default=None, type=str)
-    parser.add_argument('--data_dir', default='./datasets/mitdb/1.0.0', type=str)
-    parser.add_argument('--processed_dir', default=None, type=str)
-    parser.add_argument('--segment', action='store_true', default=True)
-    parser.add_argument('--no_segment', action='store_true', default=False)
-    parser.add_argument('--max_train_batches', default=0, type=int,
-                        help='Maximum number of batches per epoch (0 = unlimited)')
-    parser.add_argument('--max_eval_samples', default=250, type=int,
-                        help='Maximum number of samples used for final evaluation/sampling')
-    parser.add_argument('--context_fid_checkpoint', default=None, type=str,
-                        help='Pretrained Context-FID checkpoint path (fit TS2Vec only once)')
+    parser.add_argument(
+        "--max_eval_samples",
+        default=250,
+        type=int,
+        help="Maximum number of samples used for final evaluation/sampling",
+    )
+    parser.add_argument(
+        "--context_fid_checkpoint",
+        default=None,
+        type=str,
+        help="Pretrained Context-FID checkpoint path (fit TS2Vec only once)",
+    )
 
-    return parser.parse_args(argv)
-
-
+    return parser.parse_args()
 
 
-def _fit_sequence_length(data: torch.Tensor, seq_len: int) -> torch.Tensor:
-    """Pad or crop a ``(B, C, T)`` batch to the model's fixed sequence length."""
-    if data.ndim == 2:
-        data = data.unsqueeze(1)
-    current = data.shape[-1]
-    if current < seq_len:
-        return F.pad(data, (0, seq_len - current))
-    if current > seq_len:
-        return data[..., :seq_len]
-    return data
+def set_seed(seed: int) -> None:
+    """Set random seeds across Python, NumPy, and PyTorch."""
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def trainer(cfg, args):
-    """Train the diffusion model and write checkpoints, samples and metrics.
+def split_dataset(
+    dataset: Any,
+    train_ratio: float = 0.8,
+    val_ratio: float = 0.1,
+    counts: Optional[tuple[int, int, int]] = None,
+    seed: int = 42,
+) -> tuple[Any, Any, Any]:
+    """Split a dataset into train, validation, and test subsets.
 
-    Args:
-        cfg: Preprocessing/data configuration describing the dataset.
-        args: Parsed CLI arguments controlling the model, optimisation and I/O.
-
-    Raises:
-        ValueError: If no processed-data directory can be found.
+    Supports either explicit sample counts ``(n_train, n_val, n_test)`` or
+    ratio-based splitting.
     """
-    killer = GracefulKiller()
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    n_total = len(dataset)
+    if n_total == 0:
+        raise ValueError("Dataset is empty; cannot split.")
 
-    do_segment = not args.no_segment
-    processed_path = args.processed_dir
-    if do_segment and processed_path is None:
-        segmenter = segment(cfg)
-        _, _, processed_path = segmenter.run()
-    elif processed_path is None:
-        # Try to find the most recent processed run for this configuration.
-        base = Path(cfg.segmentation_cfg.processed_root_dir) / cfg.segmentation_cfg.data_source
-        if base.exists():
-            candidates = sorted(
-                [p for p in base.iterdir() if p.is_dir()],
-                key=lambda x: x.stat().st_mtime,
+    if counts is not None:
+        n_train, n_val, n_test = counts
+        if n_train + n_val + n_test > n_total:
+            raise ValueError(
+                f"Requested split counts ({n_train}, {n_val}, {n_test}) exceed dataset size ({n_total})."
             )
-            if candidates:
-                processed_path = str(candidates[-1])
-
-    if processed_path is None:
-        raise ValueError(
-            "No processed-data path found. Provide --processed_dir or run with segmentation enabled."
+        rng = np.random.default_rng(seed)
+        indices = rng.permutation(n_total)
+        train_idx = indices[:n_train]
+        val_idx = indices[n_train : n_train + n_val]
+        test_idx = indices[n_train + n_val : n_train + n_val + n_test]
+        return (
+            Subset(dataset, train_idx.tolist()),
+            Subset(dataset, val_idx.tolist()),
+            Subset(dataset, test_idx.tolist()),
         )
 
-    loader_cfg = cfg.dataloader
-    loader_cfg.batch_size = int(args.batch_size)
-    train_loader, test_loader, metadata = load_data(
-        args.dataset_name,
-        processed_path,
-        cfg=loader_cfg,
-    )
-    
-    # For evaluation during training, use the test set as real evaluation data.
-    # Adaptive windows may be ragged, so pad/crop every batch to seq_len first.
-    real_eval_list = []
-    for batch in test_loader:
-        data = batch[0] if isinstance(batch, (tuple, list)) else batch
-        real_eval_list.append(_fit_sequence_length(data, args.seq_len))
-    real_eval_data = (
-        torch.cat(real_eval_list, dim=0).cpu().numpy()
-        if real_eval_list
-        else np.empty((0, 1, args.seq_len), dtype=np.float32)
-    )
+    if not (0.0 < train_ratio < 1.0) or not (0.0 <= val_ratio < 1.0):
+        raise ValueError("Invalid train_ratio or val_ratio.")
+    if train_ratio + val_ratio >= 1.0:
+        raise ValueError("train_ratio + val_ratio must be less than 1.0.")
 
-    sampling_rate = metadata.get('fs', getattr(cfg.dataset_cfg, 'fs', 360))
+    n_train = max(1, int(n_total * train_ratio))
+    n_val = max(1, int(n_total * val_ratio)) if n_total - n_train > 1 else 0
+    n_test = max(0, n_total - n_train - n_val)
 
-    architecture = "transfusion"
-    segment_method = getattr(cfg.windowing_cfg, 'method', 'hard_fixed')
-    run_id = (
-        f"{architecture}-{args.dataset_name}-{segment_method}-"
-        f"{args.loss_type}-{args.beta_schedule}-len{args.seq_len}-{args.objective}"
+    rng = np.random.default_rng(seed)
+    indices = rng.permutation(n_total)
+    train_idx = indices[:n_train]
+    val_idx = indices[n_train : n_train + n_val]
+    test_idx = indices[n_train + n_val : n_train + n_val + n_test]
+
+    return (
+        Subset(dataset, train_idx.tolist()),
+        Subset(dataset, val_idx.tolist()),
+        Subset(dataset, test_idx.tolist()),
     )
 
-    if args.resume_ckpt and Path(args.resume_ckpt).exists():
-        exp_dir = Path(args.resume_ckpt).parent.parent
-    else:
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        exp_dir = Path(args.save_dir) / f"{timestamp}_{run_id}"
 
-    ckpt_dir = exp_dir / "checkpoints"
-    eval_dir = exp_dir / "eval_outputs"
-    synth_dir = exp_dir / "synthetic_samples"
-    for d in (ckpt_dir, eval_dir, synth_dir):
-        d.mkdir(parents=True, exist_ok=True)
+def save_checkpoint(
+    ckpt_path: Path,
+    diffusion: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+    best_metric: float,
+) -> None:
+    """Save a checkpoint atomically via a temporary file.
 
-    wandb_run_id = os.environ.get("WANDB_RUN_ID") or run_id
+    Writing to ``.tmp`` and then renaming prevents a partially written file
+    if the process is interrupted during the write.
 
-    params_record = {
-        "train_args": vars(args),
-        "segment_method": segment_method,
-        "sampling_rate": sampling_rate,
-        "processed_path": str(processed_path),
-        "wandb_run_id": wandb_run_id,
+    Args:
+        ckpt_path: Destination path for the checkpoint.
+        diffusion: Model whose state dictionary is stored.
+        optimizer: Optimizer whose state dictionary is stored.
+        epoch: Training epoch recorded in the checkpoint.
+        best_metric: Best metric value recorded in the checkpoint.
+
+    Raises:
+        ImportError: If PyTorch is not installed.
+    """
+    ckpt_path = Path(ckpt_path)
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ckpt_path.with_name(f"{ckpt_path.name}.tmp")
+
+    state = {
+        "epoch": epoch,
+        "best_metric": best_metric,
+        "diffusion_state_dict": diffusion.state_dict(),
+        "diffusion_optim_state_dict": optimizer.state_dict(),
     }
-    with open(exp_dir / "params.json", "w", encoding="utf-8") as f:
-        json.dump(params_record, f, indent=2)
+    torch.save(state, tmp_path)
+    os.replace(tmp_path, ckpt_path)
 
-    writer = SummaryWriter(log_dir=str(exp_dir / "tb_logs"), comment=run_id, flush_secs=45)
 
-    if HAS_WANDB:
-        wb_run = setup_wandb(cfg, args, wandb_run_id, exp_dir, params_record)
+def load_checkpoint(
+    ckpt_path: Path,
+    diffusion: torch.nn.Module,
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    device: str | torch.device = "cpu",
+) -> tuple[int, float]:
+    """Restore model and optimizer state, returning the resume point.
+
+    Args:
+        ckpt_path: Checkpoint file to read; a missing file returns the initial
+            epoch and an infinite best metric.
+        diffusion: Model to populate with restored weights.
+        optimizer: Optional optimizer to populate with restored state.
+        device: Torch device used as the load map location.
+
+    Returns:
+        Tuple of the next epoch to train and the best metric seen so far.
+
+    Raises:
+        ImportError: If PyTorch is not installed.
+    """
+    ckpt_path = Path(ckpt_path)
+    if not ckpt_path.exists():
+        return 0, float("inf")
+
+    log("checkpoint", f"Restoring state from {ckpt_path}")
+    ckpt = torch.load(ckpt_path, map_location=device)
+    diffusion.load_state_dict(ckpt["diffusion_state_dict"])
+    if optimizer is not None and "diffusion_optim_state_dict" in ckpt:
+        optimizer.load_state_dict(ckpt["diffusion_optim_state_dict"])
+
+    start_epoch = int(ckpt.get("epoch", 0))
+    best_metric = float(ckpt.get("best_metric", float("inf")))
+    log("checkpoint", f"Resuming from epoch {start_epoch} (best_ftd = {best_metric:.4f})")
+    return start_epoch, best_metric
+
+
+def _extract_batch_tensor(batch: Any, device: torch.device) -> torch.Tensor:
+    """Extract input signal tensor from tuple/dict/tensor batch outputs."""
+    if isinstance(batch, (tuple, list)):
+        x = batch[0]
+    elif isinstance(batch, dict):
+        x = batch.get("x", batch.get("signal", batch.get("data")))
     else:
-        wb_run = type('Dummy', (), {'finish': lambda self, exit_code=0: None, 'summary': {}})()
+        x = batch
 
-    # Determine features from data
-    features = args.features
-    try:
-        sample_batch = next(iter(train_loader))
-        sb = sample_batch[0] if isinstance(sample_batch, (tuple, list)) else sample_batch
-        if sb.ndim == 3:  # (B, C, L)
-            features = sb.shape[1]
-        elif sb.ndim == 2:  # (B, L)
-            features = 1
-    except Exception:
-        pass
+    if not isinstance(x, torch.Tensor):
+        x = torch.as_tensor(x)
+    return x.to(device=device, dtype=torch.float32)
 
+
+def trainer(args: argparse.Namespace) -> None:
+    killer = GracefulKiller()
+    set_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    run_name = f"{args.dataset_name}_{args.objective}_{args.beta_schedule}_h{args.hidden_dim}_l{args.num_of_layers}"
+    ckpt_dir = Path(args.checkpoint) / run_name
+    save_dir = Path(args.save_dir) / run_name
+    tb_dir = save_dir / "tensorboard"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    tb_dir.mkdir(parents=True, exist_ok=True)
+
+    writer = SummaryWriter(log_dir=str(tb_dir))
+    with open(save_dir / "config.json", "w", encoding="utf-8") as f:
+        json.dump(vars(args), f, indent=2, ensure_ascii=False)
+
+    log("generate", f"Using device: {device} | run_dir: {save_dir}")
+
+    # 1. Load & prepare data
+    use_segment = bool(args.segment and not args.no_segment)
+    raw_data = load_data(
+        dataset_name=args.dataset_name,
+        data_dir=args.data_dir,
+        processed_dir=args.processed_dir,
+    )
+    dataset = (
+        segment(raw_data, seq_len=args.seq_len)
+        if use_segment
+        else raw_data
+    )
+
+    # MIT-BIH reference split (22 train / 4 val / 17 test) when record-level or matching size
+    if args.dataset_name == "mitdb" and len(dataset) >= 43:
+        train_set, val_set, test_set = split_dataset(
+            dataset, counts=(22, 4, 17), seed=args.seed
+        )
+    else:
+        train_set, val_set, test_set = split_dataset(
+            dataset, train_ratio=0.8, val_ratio=0.1, seed=args.seed
+        )
+
+    train_loader = DataLoader(
+        train_set,
+        batch_size=args.batch_size,
+        shuffle=True,
+        drop_last=len(train_set) >= args.batch_size,
+        pin_memory=(device.type == "cuda"),
+    )
+    val_loader = DataLoader(
+        val_set,
+        batch_size=args.batch_size,
+        shuffle=False,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    features = int(args.features)
+
+    # 2. Build model & diffusion
     model = TransEncoder(
         features=features,
         latent_dim=args.hidden_dim,
@@ -276,7 +380,8 @@ def trainer(cfg, args):
         beta_schedule=args.beta_schedule,
     ).to(device)
 
-    if args.opimizer.lower() in ("adamw", "adam_w"):
+    # 3. Optimizer
+    if args.optimizer.lower() in ("adamw", "adam_w"):
         optimizer = torch.optim.AdamW(
             diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99)
         )
@@ -285,194 +390,128 @@ def trainer(cfg, args):
             diffusion.parameters(), lr=args.lr, betas=(0.9, 0.99)
         )
 
+    start_epoch = 0
+    best_metric = float("inf")
+    if args.resume_ckpt:
+        start_epoch, best_metric = load_checkpoint(
+            Path(args.resume_ckpt), diffusion, optimizer=optimizer, device=device
+        )
 
-    if HAS_WANDB and os.environ.get("WANDB_WATCH_GRAD", "0") == "1":
-        try:
-            watch_model(diffusion)
-        except Exception:
-            pass
-
-    last_ckpt_path = Path(args.resume_ckpt) if args.resume_ckpt else (ckpt_dir / "last.pt")
-    start_epoch, best_ftd = load_checkpoint(last_ckpt_path, diffusion, optimizer, device=device)
     global_step = start_epoch * max(1, len(train_loader))
+    latest_ckpt_path = ckpt_dir / "latest.pt"
+    best_ckpt_path = ckpt_dir / "best.pt"
 
+    # 4. Training loop
     try:
-        for epoch in tqdm(range(start_epoch, args.training_epoch), initial=start_epoch, total=args.training_epoch):
+        for epoch in range(start_epoch, args.training_epoch):
+            if killer.stop_requested:
+                break
+
             diffusion.train()
-            epoch_loss = 0.0
-            num_batches = 0
+            epoch_losses: list[float] = []
+            epoch_start = time.time()
 
-            for batch in train_loader:
-                data = batch[0] if isinstance(batch, (tuple, list)) else batch
-                data = _fit_sequence_length(data, args.seq_len).to(
-                    device, non_blocking=True
-                )
-
-                optimizer.zero_grad(set_to_none=True)
-                loss = diffusion(data)
-                if HAS_WANDB and check_nan(loss, global_step):
-                    save_checkpoint(ckpt_dir / f"nan_dump_step{global_step}.pt", diffusion, optimizer, epoch, best_metric=best_ftd)
-                    raise RuntimeError(f"NaN loss at global_step={global_step}")
-
-                loss.backward()
-                optimizer.step()
-
-                epoch_loss += loss.item()
-                num_batches += 1
-                global_step += 1
-
-                if args.max_train_batches and num_batches >= args.max_train_batches:
+            pbar = tqdm(
+                train_loader,
+                desc=f"Epoch {epoch + 1}/{args.training_epoch}",
+                leave=False,
+            )
+            for step_idx, batch in enumerate(pbar):
+                if args.max_train_batches > 0 and step_idx >= args.max_train_batches:
+                    break
+                if killer.stop_requested:
                     break
 
-                if global_step % 50 == 0:
-                    writer.add_scalar("train/loss_step", loss.item(), global_step)
-                    if HAS_WANDB:
-                        log_metrics(global_step, {"loss_step": loss.item()}, prefix="train/")
+                x = _extract_batch_tensor(batch, device)
+                optimizer.zero_grad(set_to_none=True)
+                loss = diffusion(x)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(diffusion.parameters(), max_norm=1.0)
+                optimizer.step()
 
-                if killer.stop_requested:
-                    save_checkpoint(ckpt_dir / "last.pt", diffusion, optimizer, epoch, best_metric=best_ftd)
-                    writer.flush()
-                    writer.close()
-                    log(
-                        "generate",
-                        f"Saved state at epoch {epoch} to {ckpt_dir / 'last.pt'}; exiting safely.",
-                    )
-                    sys.exit(0)
+                loss_val = float(loss.detach().item())
+                epoch_losses.append(loss_val)
+                global_step += 1
 
-            mean_loss = epoch_loss / max(1, num_batches)
-            current_epoch = epoch + 1
-            writer.add_scalar("train/loss", mean_loss, current_epoch)
+                if args.log_every > 0 and global_step % args.log_every == 0:
+                    writer.add_scalar("train/loss", loss_val, global_step)
+                    pbar.set_postfix(loss=f"{loss_val:.4f}")
 
-            if current_epoch % args.log_every == 0 or current_epoch == 1:
-                log(
-                    "generate",
-                    f"Epoch {current_epoch}/{args.training_epoch} - mean loss: {mean_loss:.6f}",
-                )
+                if (
+                    args.eval_every > 0
+                    and global_step % args.eval_every == 0
+                    and len(val_set) > 0
+                ):
+                    diffusion.eval()
+                    with torch.no_grad():
+                        eval_metrics = evaluate_training_step(
+                            diffusion=diffusion,
+                            val_loader=val_loader,
+                            device=device,
+                            max_samples=args.max_eval_samples,
+                            context_fid_checkpoint=args.context_fid_checkpoint,
+                        )
+                    diffusion.train()
 
-            if current_epoch % args.eval_every == 0 or current_epoch == args.training_epoch:
-                diffusion.eval()
-                with torch.no_grad():
-                    n_eval = min(len(real_eval_data), max(1, args.max_eval_samples))
-                    if n_eval == 0:
-                        continue
-                    synth_tensor = diffusion.sample(batch_size=n_eval)
-                    synth_np = synth_tensor.cpu().numpy()
+                    if isinstance(eval_metrics, dict):
+                        for k, v in eval_metrics.items():
+                            if isinstance(v, (int, float)) and np.isfinite(v):
+                                writer.add_scalar(f"val/{k}", float(v), global_step)
+                        metric_val = eval_metrics.get(
+                            "ftd",
+                            eval_metrics.get(
+                                "context_fid", eval_metrics.get("val_loss", float("inf"))
+                            ),
+                        )
+                        if isinstance(metric_val, (int, float)) and metric_val < best_metric:
+                            best_metric = float(metric_val)
+                            save_checkpoint(
+                                best_ckpt_path,
+                                diffusion,
+                                optimizer,
+                                epoch=epoch + 1,
+                                best_metric=best_metric,
+                            )
+                            log(
+                                "checkpoint",
+                                f"New best checkpoint saved ({best_metric:.4f}) at step {global_step}",
+                            )
 
-                    # Canonical evaluation layout is (N, seq_len, features).
-                    if (
-                        synth_np.ndim == 3
-                        and synth_np.shape[1] == features
-                        and synth_np.shape[2] == args.seq_len
-                    ):
-                        synth_np_eval = np.transpose(synth_np, (0, 2, 1))
-                    elif (
-                        synth_np.ndim == 3
-                        and synth_np.shape[2] == features
-                        and synth_np.shape[1] == args.seq_len
-                    ):
-                        synth_np_eval = synth_np
-                    elif synth_np.ndim == 2:
-                        synth_np_eval = synth_np[:, :, np.newaxis]
-                    else:
-                        synth_np_eval = synth_np
+            mean_loss = float(np.mean(epoch_losses)) if epoch_losses else float("nan")
+            elapsed = time.time() - epoch_start
+            writer.add_scalar("train/epoch_loss", mean_loss, epoch + 1)
+            log(
+                "generate",
+                f"Epoch [{epoch + 1}/{args.training_epoch}] done in {elapsed:.1f}s | mean_loss={mean_loss:.4f} | best_metric={best_metric:.4f}",
+            )
 
-                    np.save(synth_dir / f"synth_ep{current_epoch:04d}.npy", synth_np_eval)
+            save_checkpoint(
+                latest_ckpt_path,
+                diffusion,
+                optimizer,
+                epoch=epoch + 1,
+                best_metric=best_metric,
+            )
 
-                    # Prepare real eval data in same format
-                    if real_eval_data.ndim == 3 and real_eval_data.shape[1] == features and real_eval_data.shape[2] == args.seq_len:
-                        real_eval_formatted = np.transpose(real_eval_data[:n_eval], (0, 2, 1))
-                    elif real_eval_data.ndim == 3 and real_eval_data.shape[2] == features and real_eval_data.shape[1] == args.seq_len:
-                        real_eval_formatted = real_eval_data[:n_eval]
-                    else:
-                        real_eval_formatted = real_eval_data[:n_eval]
-                        if real_eval_formatted.ndim == 2:
-                            real_eval_formatted = real_eval_formatted[:, :, np.newaxis]
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
 
-                try:
-                    step_metrics = evaluate_training_step(
-                        real=real_eval_formatted,
-                        generated=synth_np_eval,
-                        cfg=cfg,
-                        output_dir=eval_dir,
-                        step=current_epoch,
-                    )
-                    if HAS_WANDB:
-                        log_metrics(current_epoch, step_metrics, prefix="eval/")
-                    metric_values = step_metrics.get("metrics", {})
-                    current_score = metric_values.get("compute_fft_mae", {}).get("value")
-                    current_ftd = (
-                        float(current_score)
-                        if current_score is not None
-                        else float("inf")
-                    )
-                    if current_ftd < best_ftd:
-                        best_ftd = current_ftd
-                        save_checkpoint(ckpt_dir / "best.pt", diffusion, optimizer, current_epoch, best_metric=best_ftd)
-                        log("generate", f"New best FFT-MAE: {best_ftd:.4f} at epoch {current_epoch}")
-                except Exception as e:
-                    log("generate", f"Step evaluation at epoch {current_epoch} failed: {e}", logging.WARNING)
-
-                save_checkpoint(ckpt_dir / "last.pt", diffusion, optimizer, current_epoch, best_metric=best_ftd)
-                del synth_tensor, synth_np, synth_np_eval
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-
-    except Exception:
-        if (ckpt_dir / "last.pt").exists():
-            log("generate", f"Latest checkpoint is available at {ckpt_dir / 'last.pt'}")
-        raise
-
-    save_checkpoint(ckpt_dir / f"{run_id}-final.pt", diffusion, optimizer, args.training_epoch, best_metric=best_ftd)
-
-    if (ckpt_dir / "best.pt").exists():
-        load_checkpoint(ckpt_dir / "best.pt", diffusion, device=device)
-
-    diffusion.eval()
-    try:
-        with torch.no_grad():
-            final_n = min(len(real_eval_data), max(1, args.max_eval_samples)) if len(real_eval_data) > 0 else 100
-            final_samples = diffusion.sample(batch_size=final_n).cpu().numpy()
-            if final_samples.ndim == 3 and final_samples.shape[1] == features and final_samples.shape[2] == args.seq_len:
-                final_samples_out = np.transpose(final_samples, (0, 2, 1))
-            elif final_samples.ndim == 3 and final_samples.shape[2] == args.seq_len:
-                final_samples_out = final_samples
-            else:
-                final_samples_out = final_samples
-            np.save(exp_dir / "final_best_synthetic.npy", final_samples_out)
-            canonical_dir = Path(args.output_dir).resolve() if args.output_dir else exp_dir
-            canonical_dir.mkdir(parents=True, exist_ok=True)
-            np.save(canonical_dir / "synthetic.npy", final_samples_out)
-            np.save(canonical_dir / "generated_samples.npy", final_samples_out)
-    except Exception as e:
-        log("generate", f"Final sampling/evaluation failed: {e}", logging.WARNING)
-
-    writer.close()
-
-    log("generate", f"All results and weights were saved to: {exp_dir}")
-    return exp_dir
-
-
-def run_training(cfg, args) -> Path:
-    """Train the diffusion model and return its experiment directory."""
-    return Path(trainer(cfg, args)).resolve()
+    finally:
+        save_checkpoint(
+            latest_ckpt_path,
+            diffusion,
+            optimizer,
+            epoch=min(args.training_epoch, start_epoch + 1)
+            if killer.stop_requested
+            else args.training_epoch,
+            best_metric=best_metric,
+        )
+        writer.flush()
+        writer.close()
+        log("generate", f"Finished. Latest checkpoint at {latest_ckpt_path}")
 
 
 if __name__ == "__main__":
-    train_args = parse_args()
-    train_cfg = normalize_config(load_config(train_args.config))
-    overrides = {
-        "dataset_cfg.dataset_name": train_args.dataset_name,
-        "dataset_cfg.data_dir": train_args.data_dir,
-        "windowing_cfg.seq_len": train_args.seq_len,
-        "dataloader.batch_size": train_args.batch_size,
-    }
-    update_config(train_cfg, overrides)
-    if train_args.output_dir:
-        train_args.save_dir = str(Path(train_args.output_dir).parent)
-    trainer(train_cfg, train_args)
-
-
-
-
-    
+    parsed_args = parse_args()
+    trainer(parsed_args)

@@ -1,159 +1,179 @@
-"""Adaptive R-R interval windowing for variable-length ECG segments."""
 
-from __future__ import annotations
+from .base import BaseWindower
 
-from typing import Any, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from math import ceil, exp, inf
+from typing import Callable, List, Optional
 
 import numpy as np
 
-from src.data.segmentation.windowing.fiwin import BaseWindower
-from src.data.segmentation.windowing.utils import (
-    HamiltonTompkinsConfig,
-    HamiltonTompkinsDetector,
-)
 
-FS = 360
-
-
+#TODO:  RRinterval adaptive windowing algorithm 
 class AdaptiveRRintervalWindowing(BaseWindower):
-    """Cut a record into one window per detected R-R cycle.
 
-    Window boundaries are placed at the midpoints between consecutive R peaks,
-    so each segment contains exactly one beat and its length follows the
-    instantaneous heart rate.  The returned object array therefore holds
-    variable-length ``(length, leads)`` windows, which the length-group-aware
-    data loader consumes directly.
+    def __scores(self, seg: np.ndarray) -> float:
+        """Tính f^p() cho một đoạn."""
+        return np.max(seg) - np.min(seg)
 
-    Args:
-        fs: Sampling frequency in Hz.
-        min_rr_s: Shortest accepted R-R interval in seconds.
-        max_rr_s: Longest accepted R-R interval in seconds.
-        max_change: Maximum relative deviation from the representative R-R
-            length; larger cycles are rejected as outliers.
-        target_method: Representative-length estimator (``"median"`` or
-            ``"mean"``), used only for outlier filtering.
-        scorer: Optional callable returning a validity score for a window.
-        score_threshold: Minimum score required when ``scorer`` is provided.
-        detector_config: Optional Pan/Tompkins detector configuration.
+    
+
+
+
+# ----------------------------------------------------------------------------
+# f^c(): điểm critical (cp) cục bộ trong đoạn ζ_tmp  (Fig. 7)
+# ----------------------------------------------------------------------------
+def local_critical_point(seg: np.ndarray) -> int:
+    """Lấy median làm "xu hướng trung tâm", rồi chọn cực đại hoặc cực tiểu cục bộ.
+
+    Lưu ý: câu chữ trong bài ("cp là max nếu median gần max hơn") mâu thuẫn với Fig. 7
+    (nhịp dương -> cp ở đỉnh R dù median nằm sát đường đẳng điện). Ở đây theo hình vẽ:
+    chọn cực trị LỆCH XA median nhất.
     """
+    med = np.median(seg)
+    i_max, i_min = int(np.argmax(seg)), int(np.argmin(seg))
+    return i_max if (seg[i_max] - med) >= (med - seg[i_min]) else i_min
 
-    def __init__(
-        self,
-        fs: float = FS,
-        min_rr_s: float = 0.3,
-        max_rr_s: float = 2.0,
-        max_change: float = 0.10,
-        target_method: str = "median",
-        scorer: Optional[Any] = None,
-        score_threshold: float = 0.5,
-        detector_config: Optional[HamiltonTompkinsConfig] = None,
-    ) -> None:
-        if fs <= 0:
-            raise ValueError("fs must be > 0.")
-        self.fs = float(fs)
-        self.min_rr_s = float(min_rr_s)
-        self.max_rr_s = float(max_rr_s)
-        self.max_change = float(max_change)
-        self.target_method = str(target_method).lower()
-        self.scorer = scorer
-        self.score_threshold = float(score_threshold)
-        self.detector = HamiltonTompkinsDetector(
-            fs=fs,
-            config=detector_config
-            or HamiltonTompkinsConfig(
-                min_rr_s=min_rr_s,
-                max_rr_s=max_rr_s,
-            ),
-        )
-        self.target_length: Optional[int] = None
 
-    def _representative_length(self, lengths: Sequence[int]) -> int:
-        """Return the representative R-R length used for outlier filtering."""
-        values = np.asarray(lengths, dtype=np.float64)
-        if len(values) == 0:
-            return 0
-        if self.target_method == "mean":
-            return int(round(float(values.mean())))
-        return int(round(float(np.median(values))))
+@dataclass
+class Detection:
+    cp: int                              # vị trí critical point của nhịp j (mẫu)
+    bl: int; br: int                     # biên nhịp j  (method I, ngay lập tức)
+    prev_cp: Optional[int] = None        # nhịp j-1
+    prev_bl: Optional[int] = None        # biên nhịp j-1 (method II, sau khi thấy nhịp j)
+    prev_br: Optional[int] = None
 
-    def apply(
-        self,
-        signals: np.ndarray,
-    ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
-        """Cut ``(T, leads)`` signals into adaptive R-R windows.
 
-        Args:
-            signals: ECG record with shape ``(T, leads)``.
+@dataclass
+class SegmentationResult:
+    # critical_points[k] <-> segments_II[k] ; critical_points[k+1] <-> segments_I[k]
+    critical_points: List[int] = field(default_factory=list)
+    segments_I: List[tuple] = field(default_factory=list)     # (bl, br) từng nhịp, method I
+    segments_II: List[tuple] = field(default_factory=list)    # (bl, br) từng nhịp, method II (trừ nhịp cuối)
+    omega_trace: List[int] = field(default_factory=list)      # ω_j mỗi lần phát hiện (để vẽ như Fig. 11)
+    step_trace: List[int] = field(default_factory=list)
+    cbar_trace: List[float] = field(default_factory=list)
 
-        Returns:
-            Tuple ``(windows, spans)``. ``windows`` is an object array of
-            ``(length, leads)`` float32 arrays; ``spans`` contains the matching
-            half-open ``(start, end)`` sample intervals.
-        """
-        record = np.asarray(signals, dtype=np.float32)
-        if record.ndim == 1:
-            record = record[:, None]
-        if record.ndim != 2:
-            raise ValueError(
-                f"signals must have shape (T, leads), got {record.shape}."
-            )
 
-        peaks = self.detector.detect(record[:, 0], fs=self.fs)
-        if len(peaks) < 2:
-            return np.empty((0,), dtype=object), []
+class AdaptiveWindowSegmenter:
+    def __init__(self, scorer: Callable[[np.ndarray], float], fs: int = FS,
+             pb: float = 0.9, K: int = 16,
+             eta_w: float = 0.9, eta_of: float = 0.1, eta_ar: float = 5 / 11,
+             eta_s: Optional[float] = None, eta_cmin: float = 0.45, eta_cmax: float = 1.45,
+             eta_sof: float = 0.02, eta_delta: float = 0.9, eta_l: float = 0.5, eta_r: float = 0.5,
+             init_beats: int = 16, min_interval_s: float = 0.2, max_init_retries: int = 300):
+        self.scorer, self.fs = scorer, fs
+        self.pb, self.K = pb, K
+        self.eta_w, self.eta_of, self.eta_ar = eta_w, eta_of, eta_ar
+        # Văn bản: η_s = 3·η_w/11 ; pseudo-code Fig. 9: 3/11. Dùng công thức trong văn bản.
+        self.eta_s = 3 * eta_w / 11 if eta_s is None else eta_s
+        self.eta_cmin, self.eta_cmax = eta_cmin, eta_cmax
+        self.eta_sof, self.eta_delta = eta_sof, eta_delta
+        self.eta_l, self.eta_r = eta_l, eta_r
+        self.init_beats, self.max_init_retries = init_beats, max_init_retries
+        # chặn cp quá gần ở những nhịp đầu khi chưa có C̄ (bổ sung của mình, không có trong bài)
+        self.min_interval = int(min_interval_s * fs)
+        self._reset(omega=ceil(0.5 * fs))
 
-        total = len(record)
-        min_len = max(1, int(round(self.min_rr_s * self.fs)))
-        max_len = max(min_len + 1, int(round(self.max_rr_s * self.fs)))
+    # ---------------------------------------------------------------- state
+    def _reset(self, omega: int):
+        self.omega = omega                           # ω_j
+        self.step = ceil(self.eta_s * omega)         # s_j
+        self.cp_prev: Optional[int] = None           # cp_{j-1}
+        self.intervals: List[int] = []               # c_r hợp lệ (dùng cho C̄)
+        self.cbar: Optional[float] = None
+        self.cp_min, self.cp_max = self.min_interval, inf
+        self.small_step = False                      # s^Δ
 
-        spans: List[Tuple[int, int]] = []
-        for index in range(len(peaks) - 1):
-            current = int(peaks[index])
-            start = (
-                int((peaks[index - 1] + current) // 2)
-                if index > 0
-                else max(0, current - (int(peaks[index + 1]) - current) // 2)
-            )
-            end = min(
-                total,
-                int((current + peaks[index + 1]) // 2),
-            )
-            length = end - start
-            if length < min_len or length > max_len or length < 1:
+    # ---------------------------------------------------------------- Algorithm 2
+    def _forward(self, ecg: np.ndarray, wst: int):
+        """Xử lý một cửa sổ. Trả về (b_plus, wst_mới, Detection | None)."""
+        seg = ecg[wst:wst + self.omega]
+        p = self.scorer(prepare_segment(seg))                                   # f^p
+        if p < self.pb:                                                          # không phải nhịp
+            inc = ceil(self.omega * self.eta_sof) if self.small_step else self.step
+            return False, wst + max(inc, 1), None
+
+        cp = wst + local_critical_point(seg)                                     # f^c
+        if self.cp_prev is None:                                                 # cp đầu tiên: chỉ làm mốc
+            self.cp_prev = cp
+            return False, cp + max(ceil(self.omega * self.eta_of), 1), None
+
+        c = cp - self.cp_prev
+        prev_c = self.intervals[-1] if self.intervals else None
+
+        if self.cp_min <= c <= self.cp_max:                                      # nhịp hợp lệ (Eq. 5, 8)
+            self.intervals.append(c)
+            kappa = min(len(self.intervals), self.K)
+            self.cbar = min(float(np.mean(self.intervals[-kappa:])), M / 2)      # Eq. (8)
+            self.omega = ceil(self.cbar * self.eta_w)
+            self.step = ceil(self.cbar * self.eta_s)
+            self.cp_min = ceil(self.cbar * self.eta_cmin)
+            self.cp_max = ceil(self.cbar * self.eta_cmax)
+            wst_new = cp + max(ceil(self.cbar * self.eta_of), 1)
+            bl = cp - ceil(self.cbar * self.eta_delta * self.eta_ar)
+            br = cp + ceil(self.cbar * self.eta_delta * (1 - self.eta_ar))
+            self.small_step = False
+            return True, wst_new, self._detection(cp, bl, br, c, prev_c)
+
+        if c < self.cp_min:                                                      # cp quá gần -> cp nhiễu
+            self.small_step = True                                               # chạy lại với bước nhỏ
+            return False, cp + max(ceil(self.omega * self.eta_sof), 1), None
+
+        # c > cp_max: cp quá xa -> vẫn cắt nhưng bằng tham số hiện tại, KHÔNG đưa vào C̄ (Eq. 5 nhánh cuối)
+        cb = self.cbar
+        bl = cp - ceil(cb * self.eta_delta * self.eta_ar)
+        br = cp + ceil(cb * self.eta_delta * (1 - self.eta_ar))
+        self.small_step = False
+        return True, cp + max(ceil(self.omega * self.eta_of), 1), self._detection(cp, bl, br, c, prev_c)
+
+    def _detection(self, cp, bl, br, c, prev_c):
+        """Tạo Detection + biên method II của nhịp trước (Eq. 6)."""
+        d = Detection(cp=cp, bl=bl, br=br)
+        if self.cp_prev is not None:
+            d.prev_cp = self.cp_prev
+            left = prev_c if prev_c is not None else c       # c_{j-1}; nhịp đầu tiên dùng tạm c_j
+            d.prev_bl = self.cp_prev - ceil(self.eta_l * left)
+            d.prev_br = self.cp_prev + ceil(self.eta_r * c)
+        self.cp_prev = cp
+        return d
+
+    # ---------------------------------------------------------------- Algorithm 1
+    def _initial_window(self, ecg: np.ndarray) -> int:
+        """Chạy thử 16 nhịp đầu (không cắt) để chọn ω0; không chỉnh được thì tăng ω0 theo e^{q/100}."""
+        omega0, q = ceil(0.5 * self.fs), 0
+        while True:
+            self._reset(omega0)
+            j, wst = 0, 0
+            while wst < len(ecg) - 16:
+                ok, wst, _ = self._forward(ecg, wst)
+                if ok:
+                    j += 1
+                    if j == self.init_beats:
+                        return self.omega                                       # ω0 ← ω_j
+                if j < self.init_beats and wst > 40 * self.fs:
+                    break
+            else:
+                return self.omega                                               # tín hiệu ngắn: dùng cái đang có
+            q += 1
+            if q > self.max_init_retries:
+                return omega0
+            omega0 = ceil(0.5 * self.fs * exp(q / 100))
+
+    def segment(self, ecg: np.ndarray) -> SegmentationResult:
+        ecg = np.asarray(ecg, dtype=np.float32)
+        omega0 = self._initial_window(ecg)
+        self._reset(omega0)
+        res, wst, n = SegmentationResult(), 0, len(ecg)
+        while wst < n - 16:
+            ok, wst, det = self._forward(ecg, wst)
+            if not ok or det is None:
                 continue
-            spans.append((start, end))
-
-        if not spans:
-            return np.empty((0,), dtype=object), []
-
-        lengths = [end - start for start, end in spans]
-        self.target_length = self._representative_length(lengths)
-        if self.max_change > 0 and self.target_length:
-            lower = self.target_length * (1.0 - self.max_change)
-            upper = self.target_length * (1.0 + self.max_change)
-            filtered = [
-                span for span in spans if lower <= (span[1] - span[0]) <= upper
-            ]
-            if filtered:
-                spans = filtered
-
-        windows_list: List[np.ndarray] = []
-        kept_spans: List[Tuple[int, int]] = []
-        for start, end in spans:
-            window = np.ascontiguousarray(record[start:end], dtype=np.float32)
-            if self.scorer is not None:
-                try:
-                    score = float(self.scorer(window[:, 0]))
-                except Exception:
-                    score = 0.0
-                if score < self.score_threshold:
-                    continue
-            windows_list.append(window)
-            kept_spans.append((start, end))
-
-        if not windows_list:
-            return np.empty((0,), dtype=object), []
-        windows = np.empty((len(windows_list),), dtype=object)
-        for index, window in enumerate(windows_list):
-            windows[index] = window
-        return windows, kept_spans
+            if not res.critical_points and det.prev_cp is not None:
+                res.critical_points.append(det.prev_cp)       # cp mốc đầu tiên (chỉ có biên method II)
+            res.critical_points.append(det.cp)
+            res.segments_I.append((max(det.bl, 0), min(det.br, n)))
+            if det.prev_bl is not None:
+                res.segments_II.append((max(det.prev_bl, 0), min(det.prev_br, n)))
+            res.omega_trace.append(self.omega); res.step_trace.append(self.step)
+            res.cbar_trace.append(self.cbar if self.cbar is not None else float("nan"))
+        return res

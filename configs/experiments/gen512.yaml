@@ -1,0 +1,19 @@
+experiment:
+  name: genmodel_512
+  task: generative_training
+
+  model:
+    name: diffusion
+    sequence_length: 512
+
+  hardware:
+    tier: high
+    accelerator: A100
+    min_vram_gb: 40
+
+  execution:
+    priority: 100
+    preemptible: false
+
+  output:
+    directory: artifacts/genmodel_187

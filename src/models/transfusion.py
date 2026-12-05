@@ -10,7 +10,8 @@ Code author: Fahim Sikder
 Original file: ddpm.py
 
 Modifications:
-- Not change now, but we will modify the code to fit our needs in the future.
+- not using the normalize [-1,1]
+- change clip_denoised = False 
 """
 
 import math
@@ -1232,7 +1233,7 @@ class GaussianDiffusion1D(nn.Module):
 
         return ModelPrediction(pred_noise, x_start)
 
-    def p_mean_variance(self, x, t, x_self_cond = None, clip_denoised = True):
+    def p_mean_variance(self, x, t, x_self_cond = None, clip_denoised = False):
         """Compute the mean and variance of the reverse diffusion step.
 
         Args:
@@ -1249,13 +1250,13 @@ class GaussianDiffusion1D(nn.Module):
         x_start = preds.pred_x_start
 
         if clip_denoised:
-            x_start.clamp_(-1., 1.)
+            x_start.clamp_(-10., 10.)
 
         model_mean, posterior_variance, posterior_log_variance = self.q_posterior(x_start = x_start, x_t = x, t = t)
         return model_mean, posterior_variance, posterior_log_variance, x_start
 
     @torch.no_grad()
-    def p_sample(self, x, t: int, x_self_cond = None, clip_denoised = True):
+    def p_sample(self, x, t: int, x_self_cond = None, clip_denoised = False):
         """Perform a single reverse diffusion step.
 
         Args:
@@ -1294,11 +1295,11 @@ class GaussianDiffusion1D(nn.Module):
             self_cond = x_start if self.self_condition else None
             img, x_start = self.p_sample(img, t, self_cond)
 
-        img = unnormalize_to_zero_to_one(img)
+        # img = unnormalize_to_zero_to_one(img)
         return img
 
     @torch.no_grad()
-    def ddim_sample(self, shape, clip_denoised = True):
+    def ddim_sample(self, shape, clip_denoised = False):
         """Sample with DDIM using a reduced number of steps.
 
         Args:
@@ -1339,7 +1340,7 @@ class GaussianDiffusion1D(nn.Module):
                   c * pred_noise + \
                   sigma * noise
 
-        img = unnormalize_to_zero_to_one(img)
+        # img = unnormalize_to_zero_to_one(img)
         return img
 
     @torch.no_grad()
@@ -1485,5 +1486,5 @@ class GaussianDiffusion1D(nn.Module):
         assert n == seq_length, f'seq length must be {seq_length}'
         t = torch.randint(0, self.num_timesteps, (b,), device=device).long()
 
-        img = normalize_to_neg_one_to_one(img)
+        # img = normalize_to_neg_one_to_one(img)
         return self.p_losses(img, t, *args, **kwargs)

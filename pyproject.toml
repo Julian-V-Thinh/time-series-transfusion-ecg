@@ -3,9 +3,9 @@ name = "adaptive-length-ecg-transfusion"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-authors = [
-    { name = "Johan-V-William", email = "julianvthinh.hello@gmail.com" }
-]
+# authors = [
+#     { Eng_name = "Johan", Vie_name = "Thinh Nguyen Van" ,email = "julianvthinh.hello@gmail.com" }
+# ]
 requires-python = ">=3.11, <3.12"
 dependencies = [
     # Scientific Computing
@@ -39,12 +39,13 @@ dependencies = [
     "dtw-python>=1.9.0",
     "prdc>=0.2",
 ]
-
 # ---- PyTorch GPU (CUDA 12.1) ----
 [[tool.uv.index]]
 name = "pytorch-cu121"
 url = "https://download.pytorch.org/whl/cu121"
 explicit = true
+[tool.uv]
+package = false
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu121" }
@@ -53,7 +54,6 @@ torchaudio = { index = "pytorch-cu121" }
 
 [project.scripts]
 adaptive-length-ecg-transfusion = "adaptive_length_ecg_transfusion:main"
-
 [build-system]
 requires = ["uv_build>=0.12.8,<0.13.0"]
 build-backend = "uv_build"
@@ -63,4 +63,7 @@ build-backend = "uv_build"
 python_version = "3.11"
 ignore_missing_imports = true
 
-
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
+addopts = "-v --tb=short"

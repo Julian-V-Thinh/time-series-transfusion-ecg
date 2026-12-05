@@ -1,71 +1,207 @@
 from __future__ import annotations
 
-import numpy  as np
 from typing import List, Optional, Sequence, Tuple
 
-class BaseWindower:
-    """Common interface: ``(T, leads)`` plus sample spans for each window."""
-    def apply(
-        self,
-        signals: np.ndarray,
-    ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
-        """Cut a record into windows.
+import numpy as np
 
-        Args:
-            signals: Record with shape ``(T, leads)``.
+from .base import BaseWindower
 
-        Returns:
-            A pair ``(windows, spans)`` with the cut windows and their
-            half-open ``(start, end)`` sample spans.
-
-        Raises:
-            NotImplementedError: Subclasses must implement this method.
-        """
-        raise NotImplementedError
 
 class HardFixedWindowing(BaseWindower):
-    """Cut evenly from start to end with a fixed stride."""
 
     def __init__(self, seq_len: int, stride: int):
+
         """Initialize the window length and stride.
 
+
         Args:
-            seq_len: Number of samples in each window.
-            stride: Sample offset between consecutive windows.
+
+        seq_len: Number of samples in each window.
+
+        stride: Sample offset between consecutive windows.
+
 
         Raises:
-            ValueError: If ``seq_len`` or ``stride`` is not positive.
+
+        ValueError: If ``seq_len`` or ``stride`` is not positive.
+
         """
+
         if seq_len <= 0 or stride <= 0:
+
             raise ValueError("seq_len and stride must be > 0")
+
         self.seq_len = int(seq_len)
+
         self.stride = int(stride)
-    
+
+
     def apply(
-        self,
-        signals: np.ndarray,
+
+    self,
+
+    signals: np.ndarray,
+
     ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+
         """Cut a record into consecutive fixed-length windows.
 
+
         Args:
-            signals: Record with shape ``(T, leads)``.
+
+        signals: Record with shape ``(T, leads)``.
+
+
+        Returns:
+
+        A pair ``(windows, spans)`` with stacked ``(N, seq_len, leads)``
+
+        windows and their half-open sample spans. Empty windows are
+
+        returned when the record is shorter than ``seq_len``.
+
+        """
+
+        total, leads = signals.shape
+
+        if total < self.seq_len:
+
+            return np.empty((0, self.seq_len, leads), dtype=np.float32), []
+
+
+        spans = [
+
+        (start, start + self.seq_len)
+
+        for start in range(0, total - self.seq_len + 1, self.stride)
+
+        ]
+
+        windows = np.stack(
+
+        [signals[start:end] for start, end in spans],
+
+        axis=0,
+
+        ).astype(np.float32)
+
+        return windows, spans
+def compute_matched_stride(
+    records_lengths: Sequence[int],
+    records_r_peaks: Sequence[np.ndarray],
+    seq_len: int = 512,
+    step_beats: int = 2,
+    r_peak_offset: int = 256,
+) -> int:
+    """Tính toán tham số stride cho HardFixedWindowing sao cho tổng số cửa sổ
+    sinh ra trên toàn bộ dataset khớp với RPeakAlignedWindowing.
+
+    Args:
+        records_lengths: Danh sách tổng số mẫu (T) của từng bản ghi.
+        records_r_peaks: Danh sách mảng r_peaks tương ứng của từng bản ghi.
+        seq_len: Độ dài cửa sổ (mặc định 512).
+        step_beats: Bước nhảy số nhịp của phương pháp đối chiếu.
+        r_peak_offset: Vị trí neo đỉnh R của phương pháp đối chiếu.
+
+    Returns:
+        Giá trị stride nguyên tối ưu cho HardFixedWindowing.
+    """
+    target_total_windows = 0
+    valid_spans_lengths = []
+
+    for total, r_peaks in zip(records_lengths, records_r_peaks):
+        if total < seq_len or len(r_peaks) == 0:
+            continue
+
+        # Đếm chính xác số cửa sổ R-aligned hợp lệ sẽ sinh ra
+        r_sorted = np.sort(np.asarray(r_peaks, dtype=np.int64))
+        count = 0
+        for idx in range(0, len(r_sorted), step_beats):
+            start = int(r_sorted[idx]) - r_peak_offset
+            if start >= 0 and (start + seq_len) <= total:
+                count += 1
+
+        target_total_windows += count
+        valid_spans_lengths.append(total - seq_len)
+
+    if target_total_windows == 0 or not valid_spans_lengths:
+        return seq_len  # Fallback mặc định không chồng lấp
+
+    # Giải phương trình xấp xỉ: sum((T_i - seq_len) // stride + 1) ≈ target_total_windows
+    # => stride ≈ sum(T_i - seq_len) / max(1, target_total_windows - num_valid_records)
+    num_records = len(valid_spans_lengths)
+    denominator = max(1, target_total_windows - num_records)
+    estimated_stride = int(round(sum(valid_spans_lengths) / denominator))
+
+    return max(1, estimated_stride)
+class RPeakAlignedWindowing(BaseWindower):
+    """Cut a preprocessed ECG record into fixed-length windows aligned to R-peaks."""
+
+    def __init__(
+        self,
+        seq_len: int = 512,
+        r_peak_offset: int = 256,
+        step_beats: int = 2,
+    ):
+        """Initialize the window length, R-peak anchor offset, and beat stride.
+
+        Args:
+            seq_len: Number of samples in each window (default: 512 at 360Hz).
+            r_peak_offset: Target index of the anchor R-peak within each window
+                (default: 256, centering the R-peak).
+            step_beats: Number of R-peaks to advance between consecutive windows
+                (default: 2 to reduce overlap across ~1.42s windows).
+
+        Raises:
+            ValueError: If ``seq_len`` or ``step_beats`` is not positive, or if
+                ``r_peak_offset`` is outside ``[0, seq_len - 1]``.
+        """
+        if seq_len <= 0 or step_beats <= 0:
+            raise ValueError("seq_len and step_beats must be > 0")
+        if not (0 <= r_peak_offset < seq_len):
+            raise ValueError("r_peak_offset must be within [0, seq_len - 1]")
+
+        self.seq_len = int(seq_len)
+        self.r_peak_offset = int(r_peak_offset)
+        self.step_beats = int(step_beats)
+
+def apply(
+    self,
+    signals: np.ndarray,
+    r_peaks: np.ndarray,
+) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+        """Cut a record into consecutive R-peak-aligned fixed-length windows.
+
+        Args:
+            signals: Preprocessed ECG record with shape ``(T, leads)``.
+            r_peaks: 1D array of sample indices corresponding to R-peaks.
 
         Returns:
             A pair ``(windows, spans)`` with stacked ``(N, seq_len, leads)``
             windows and their half-open sample spans. Empty windows are
-            returned when the record is shorter than ``seq_len``.
+            returned when no valid R-peak window fits within the record.
         """
         total, leads = signals.shape
-        if total < self.seq_len:
+        if total < self.seq_len or len(r_peaks) == 0:
             return np.empty((0, self.seq_len, leads), dtype=np.float32), []
 
-        spans = [
-            (start, start + self.seq_len)
-            for start in range(0, total - self.seq_len + 1, self.stride)
-        ]
+        r_peaks = np.sort(np.asarray(r_peaks, dtype=np.int64))
+
+        spans: List[Tuple[int, int]] = []
+        for idx in range(0, len(r_peaks), self.step_beats):
+            r_pos = int(r_peaks[idx])
+            start = r_pos - self.r_peak_offset
+            end = start + self.seq_len
+
+            if start >= 0 and end <= total:
+                spans.append((start, end))
+
+        if not spans:
+            return np.empty((0, self.seq_len, leads), dtype=np.float32), []
+
         windows = np.stack(
             [signals[start:end] for start, end in spans],
             axis=0,
         ).astype(np.float32)
-        return windows, spans
 
+        return windows, spans

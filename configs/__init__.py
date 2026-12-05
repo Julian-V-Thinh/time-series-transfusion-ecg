@@ -1,28 +1,49 @@
-# deprecated — moved to src/configs/loader.py
-"""Backward-compatible, explicit re-exports of the shared config loader."""
-
-from __future__ import annotations
-
-from src.configs.loader import (
-    ROOT,
-    MITBIH_SPLITS,
-    ConfigNode,
-    get_mitbih_records,
-    get_mitbih_records_smoke_test,
-    load_config,
-    normalize_config,
-    save_config,
-    update_config,
+from .base import (
+    AAMI_CLASSES,
+    AAMI_MAP,
+    DEFAULT_TEST_RECORDS,
+    DEFAULT_TRAIN_RECORDS,
+    DEFAULT_VAL_RECORDS,
+    RECORD_TO_PATIENT,
+    SplitConfig,
+    DatasetSplit,
+    beat_symbols,
+    build_dataset_split,
+    check_leakage_data,
+    check_smoke_leakage_data,
+    get_patient_id,
+    map_symbol_to_aami,
 )
 
 __all__ = [
-    "ConfigNode",
-    "MITBIH_SPLITS",
-    "ROOT",
-    "get_mitbih_records",
-    "get_mitbih_records_smoke_test",
-    "load_config",
-    "normalize_config",
-    "save_config",
-    "update_config",
+    "AAMI_CLASSES",
+    "AAMI_MAP",
+    "DEFAULT_TEST_RECORDS",
+    "DEFAULT_TRAIN_RECORDS",
+    "DEFAULT_VAL_RECORDS",
+    "RECORD_TO_PATIENT",
+    "SplitConfig",
+    "DatasetSplit",
+    "beat_symbols",
+    "build_dataset_split",
+    "check_leakage_data",
+    "check_smoke_leakage_data",
+    "get_patient_id",
+    "map_symbol_to_aami",
+    "load_cfgs",
 ]
+
+
+def load_cfgs(path: str | None = None):
+    """Minimal config loader.
+
+    Returns the YAML config as a plain dict when PyYAML is available.
+    This keeps the pipeline runnable stage-by-stage without coupling to a
+    heavy config framework.
+    """
+    from pathlib import Path
+    import yaml
+
+    cfg_path = Path(path) if path else Path(__file__).resolve().parent / "base.yaml"
+    with cfg_path.open("r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}

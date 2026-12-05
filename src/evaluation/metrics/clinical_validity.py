@@ -1,227 +1,443 @@
-"""Clinical plausibility checks for generated ECG windows."""
+
+
+# TODO: 
+# 1. clinical intervals  
+
+#NOTE: hvr demo implementation but not using it in the final version
+
+"""Shared helpers for evaluation: array, label, dataset and metric normalization."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Sequence
+import os
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
-from scipy.signal import find_peaks
-
-from src.data.labeling.seq2seq_data import AAMI_CLASSES
-from src.evaluation.metrics.utils import _as_3d, _as_labels
+from sklearn.metrics import confusion_matrix
+from sklearn.model_selection import train_test_split
 
 
-def _cfg_value(cfg: Any, key: str, default: Any = None, *sections: str) -> Any:
-    """Read a config value from dataclasses, mappings or nested sections."""
-    if cfg is None:
-        return default
-    if isinstance(cfg, dict):
-        if key in cfg:
-            return cfg[key]
-        for section in sections:
-            nested = cfg.get(section)
-            if isinstance(nested, dict) and key in nested:
-                return nested[key]
-        return default
-    if hasattr(cfg, key):
-        return getattr(cfg, key)
-    for section in sections:
-        nested = getattr(cfg, section, None)
-        if nested is not None and hasattr(nested, key):
-            return getattr(nested, key)
-    return default
-
-
-def label_distribution(
-    labels: np.ndarray,
-    classes: Sequence[str] = AAMI_CLASSES,
-) -> Dict[str, Any]:
-    """Summarize a beat-label distribution and its Shannon entropy.
-
-    Args:
-        labels: Integer class indices, one-hot labels, or class-name strings.
-        classes: Class names in index order.
+def _load_tsgm() -> Any:
+    """Import tsgm lazily so backend setup does not happen at module import time.
 
     Returns:
-        Dict with sample count, counts, fractions, entropy and class names.
+        The imported ``tsgm`` module, or ``None`` when it is not installed.
     """
-    raw = np.asarray(labels)
-    if raw.dtype.kind in {"U", "S", "O"}:
-        names = [str(value).strip().upper() for value in raw.reshape(-1)]
-        valid = [name for name in names if name in classes]
-        counts = np.asarray([valid.count(name) for name in classes], dtype=np.int64)
-    else:
-        indices = _as_labels(raw, "labels")
-        counts = np.bincount(indices, minlength=len(classes))[: len(classes)]
+    os.environ.setdefault("KERAS_BACKEND", "torch")
+    try:
+        import tsgm
 
-    total = int(counts.sum())
-    fractions = counts / total if total else np.zeros(len(classes), dtype=np.float64)
-    positive = fractions[fractions > 0]
-    entropy = float(-np.sum(positive * np.log2(positive)))
-    return {
-        "n_samples": total,
-        "counts": {name: int(count) for name, count in zip(classes, counts)},
-        "fractions": {name: float(value) for name, value in zip(classes, fractions)},
-        "entropy_bits": entropy,
-        "classes": list(classes),
-    }
+        return tsgm
+    except ImportError:
+        return None
 
 
-def rr_statistics(
-    signals: np.ndarray,
-    fs: float = 360.0,
-    channel: int = 0,
-    min_rr_s: float = 0.3,
-    max_rr_s: float = 2.0,
-) -> Dict[str, Any]:
-    """Estimate R-R interval statistics with a lightweight peak detector.
+def _as_3d(data: np.ndarray, name: str = "data") -> np.ndarray:
+    """Coerce an array to shape ``(N, seq_len, features)``.
 
-    The detector uses the squared first derivative of the selected lead and
-    SciPy's :func:`find_peaks`.  It is intended as a fast plausibility check,
-    not as a clinical-grade R-peak annotation.
+    Two-dimensional input is treated as a single feature channel.
 
     Args:
-        signals: ECG windows with shape ``(N, L)`` or ``(N, L, C)``.
-        fs: Sampling frequency in Hz.
-        channel: Lead index used for peak detection.
-        min_rr_s: Shortest physiologically accepted R-R interval.
-        max_rr_s: Longest physiologically accepted R-R interval.
+        data: Array to normalize.
+        name: Label used in the error message.
 
     Returns:
-        Dict with heart-rate and R-R summary statistics.
+        A float32 array with three dimensions.
+
+    Raises:
+        ValueError: If the array cannot be represented as three dimensions.
     """
-    array = _as_3d(signals, "signals")
-    if not 0 <= channel < array.shape[2]:
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr[..., np.newaxis]
+    if arr.ndim != 3:
         raise ValueError(
-            f"channel={channel} is out of range for {array.shape[2]} leads."
+            f"{name} must have shape (N, seq_len, features), got {arr.shape}"
         )
-    sample_rate = float(fs)
-    if sample_rate <= 0:
-        raise ValueError("fs must be positive.")
-
-    all_rr: list[float] = []
-    peak_counts: list[int] = []
-    min_distance = max(int(round(float(min_rr_s) * sample_rate)), 1)
-    for window in array:
-        lead = np.asarray(window[:, channel], dtype=np.float64)
-        derivative = np.diff(lead, prepend=lead[0])
-        energy = derivative**2
-        peaks, _ = find_peaks(
-            energy,
-            distance=min_distance,
-            prominence=float(np.max(energy) - np.min(energy)) * 0.05 + 1e-12,
-        )
-        peak_counts.append(int(len(peaks)))
-        if len(peaks) >= 2:
-            rr = np.diff(peaks) / sample_rate
-            all_rr.extend(
-                float(value)
-                for value in rr
-                if float(min_rr_s) <= float(value) <= float(max_rr_s)
-            )
-
-    intervals = np.asarray(all_rr, dtype=np.float64)
-    if len(intervals) == 0:
-        return {
-            "n_intervals": 0,
-            "n_windows": int(len(array)),
-            "mean_rr_s": None,
-            "std_rr_s": None,
-            "cv_rr": None,
-            "mean_hr_bpm": None,
-            "median_hr_bpm": None,
-            "mean_peaks_per_window": float(np.mean(peak_counts)),
-            "plausible_hr_range": False,
-        }
-
-    heart_rates = 60.0 / intervals
-    mean_rr = float(intervals.mean())
-    std_rr = float(intervals.std())
-    return {
-        "n_intervals": int(len(intervals)),
-        "n_windows": int(len(array)),
-        "mean_rr_s": mean_rr,
-        "std_rr_s": std_rr,
-        "cv_rr": float(std_rr / mean_rr) if mean_rr > 0 else None,
-        "mean_hr_bpm": float(heart_rates.mean()),
-        "median_hr_bpm": float(np.median(heart_rates)),
-        "mean_peaks_per_window": float(np.mean(peak_counts)),
-        "plausible_hr_range": bool(
-            40.0 <= float(np.median(heart_rates)) <= 180.0
-        ),
-    }
+    return arr
 
 
-def clinical_validity(
-    real: np.ndarray,
-    synthetic: np.ndarray,
-    labels: Optional[np.ndarray] = None,
-    real_labels: Optional[np.ndarray] = None,
-    cfg: Any = None,
-    fs: Optional[float] = None,
-    classes: Sequence[str] = AAMI_CLASSES,
-) -> Dict[str, Any]:
-    """Compare clinical statistics of real and synthetic ECG windows.
+def _as_labels(labels: np.ndarray, name: str = "labels") -> np.ndarray:
+    """Convert labels to a flat vector of integer class indices.
+
+    Two-dimensional one-hot input is reduced with ``argmax``; higher-rank
+    input uses the first column of the flattened rows.
 
     Args:
-        real: Real windows with shape ``(N, L)`` or ``(N, L, C)``.
-        synthetic: Synthetic windows with the same layout.
-        labels: Predicted labels for synthetic windows.
-        real_labels: Optional labels for real windows.
-        cfg: Optional pipeline configuration providing ``fs``.
-        fs: Explicit sampling frequency overriding ``cfg``.
-        classes: AAMI class names in index order.
+        labels: Label array, either sparse or one-hot encoded.
+        name: Label used by callers for error context.
 
     Returns:
-        Report with label-distribution distances and R-R statistics.
+        A one-dimensional ``int64`` array of class indices.
     """
-    sample_rate = float(
-        fs if fs is not None else _cfg_value(cfg, "fs", 360.0, "dataset_cfg")
+    arr = np.asarray(labels)
+    if arr.ndim > 1:
+        arr = (
+            np.argmax(arr, axis=-1)
+            if arr.ndim == 2
+            else arr.reshape(len(arr), -1)[:, 0]
+        )
+    return arr.astype(np.int64).reshape(-1)
+
+
+def _as_cfg(cfg: Any) -> Dict[str, Any]:
+    """Convert a mapping-like configuration object to a plain dictionary.
+
+    Args:
+        cfg: Dictionary, mapping-like object, or ``None``.
+
+    Returns:
+        A shallow copy of the configuration, or an empty dictionary.
+    """
+    if cfg is None:
+        return {}
+    if isinstance(cfg, dict):
+        return dict(cfg)
+    if hasattr(cfg, "items"):
+        return dict(cfg.items())
+    return {}
+
+
+def prepare_and_subsample(
+    real: np.ndarray,
+    fake: np.ndarray,
+    labels_real: Optional[np.ndarray] = None,
+    labels_fake: Optional[np.ndarray] = None,
+    max_samples: int = 500,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Normalize both arrays to three dimensions and subsample them equally.
+
+    Each array is reduced to at most ``max_samples`` entries using independent
+    permutations of the same seeded generator, keeping real and fake samples
+    aligned with their optional labels.
+
+    Args:
+        real: Real samples with shape ``(N, seq_len)`` or ``(N, seq_len, F)``.
+        fake: Synthetic samples with the same sample count convention.
+        labels_real: Optional labels aligned with ``real``.
+        labels_fake: Optional labels aligned with ``fake``.
+        max_samples: Upper bound on the number of samples kept per array.
+        seed: Seed for the sampling permutations.
+
+    Returns:
+        Tuple of subsampled real data, fake data, real labels and fake labels;
+        label entries are ``None`` when the matching input was ``None``.
+    """
+    real = np.asarray(real, dtype=np.float64)
+    fake = np.asarray(fake, dtype=np.float64)
+
+    if real.ndim == 2:
+        real = real[..., np.newaxis]
+    if fake.ndim == 2:
+        fake = fake[..., np.newaxis]
+
+    n = min(len(real), len(fake), max_samples)
+    rng = np.random.default_rng(seed)
+
+    idx_r = rng.permutation(len(real))[:n]
+    idx_f = rng.permutation(len(fake))[:n]
+
+    sub_r = real[idx_r]
+    sub_f = fake[idx_f]
+    sub_lr = np.asarray(labels_real)[idx_r] if labels_real is not None else None
+    sub_lf = np.asarray(labels_fake)[idx_f] if labels_fake is not None else None
+
+    return sub_r, sub_f, sub_lr, sub_lf
+
+
+_METRIC_ALIASES = {
+    "acc": "accuracy",
+    "accuracy": "accuracy",
+    "f1": "f1_macro",
+    "f1_macro": "f1_macro",
+    "macro_f1": "f1_macro",
+    "precision": "precision_macro",
+    "precision_macro": "precision_macro",
+    "recall": "recall_macro",
+    "sensitivity": "recall_macro",
+    "recall_macro": "recall_macro",
+    "specificity": "specificity_macro",
+    "specificity_macro": "specificity_macro",
+    "auc": "roc_auc",
+    "auroc": "roc_auc",
+    "roc_auc": "roc_auc",
+    "auprc": "average_precision",
+    "pr_auc": "average_precision",
+    "average_precision": "average_precision",
+}
+
+
+def _normalize_metric(metric: str) -> str:
+    """Map a metric name or alias to its canonical downstream name.
+
+    Args:
+        metric: Metric name such as ``"f1"``, ``"roc_auc"`` or ``"sensitivity"``.
+
+    Returns:
+        Canonical metric key from :data:`_METRIC_ALIASES`.
+
+    Raises:
+        ValueError: If the metric name is not recognized.
+    """
+    key = str(metric).lower()
+    if key not in _METRIC_ALIASES:
+        raise ValueError(f"Unsupported downstream metric: {metric}")
+    return _METRIC_ALIASES[key]
+
+
+def _extract_xy(dataset: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Extract feature and label arrays from a supported dataset container.
+
+    Args:
+        dataset: A tsgm ``Dataset``, an ``(X, y)`` tuple/list, a dictionary with
+            ``X``/``y`` (or ``samples``/``labels``) keys, or a bare array.
+
+    Returns:
+        Tuple of features and labels; labels are ``None`` for a bare array.
+
+    Raises:
+        ValueError: If a tuple/list dataset does not contain exactly two items.
+    """
+    tsgm = _load_tsgm()
+    if tsgm is not None and isinstance(dataset, tsgm.dataset.Dataset):
+        return np.asarray(dataset.X), np.asarray(dataset.y)
+
+    if isinstance(dataset, (tuple, list)):
+        if len(dataset) != 2:
+            raise ValueError("Tuple/list datasets must contain (X, y).")
+        return np.asarray(dataset[0]), np.asarray(dataset[1])
+
+    if isinstance(dataset, dict):
+        for x_key, y_key in (("X", "y"), ("x", "y"), ("samples", "labels")):
+            if x_key in dataset and y_key in dataset:
+                return np.asarray(dataset[x_key]), np.asarray(dataset[y_key])
+
+    return np.asarray(dataset), None
+
+
+def _flatten_ts(X: np.ndarray) -> np.ndarray:
+    """Flatten time-series samples into a two-dimensional feature matrix.
+
+    Args:
+        X: Samples with one or more leading dimensions.
+
+    Returns:
+        A float32 array with shape ``(N, features)``.
+    """
+    X = np.asarray(X, dtype=np.float32)
+    return X.reshape(len(X), -1)
+
+
+def _specificity_macro(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    """Compute macro-averaged specificity over the observed classes.
+
+    Args:
+        y_true: Ground-truth class indices.
+        y_pred: Predicted class indices.
+
+    Returns:
+        Mean one-versus-rest true-negative rate across all observed labels.
+    """
+    labels = np.unique(np.concatenate([y_true, y_pred]))
+    cm = confusion_matrix(y_true, y_pred, labels=labels)
+    total = cm.sum()
+    values = []
+    for i in range(len(labels)):
+        tp = cm[i, i]
+        fp = cm[:, i].sum() - tp
+        fn = cm[i, :].sum() - tp
+        tn = total - tp - fp - fn
+        values.append(tn / (tn + fp) if (tn + fp) > 0 else 0.0)
+    return float(np.mean(values))
+
+
+def _positive_scores(estimator: Any, X: np.ndarray) -> Optional[np.ndarray]:
+    """Obtain per-class scores from an estimator for AUC-style metrics.
+
+    Args:
+        estimator: Fitted estimator exposing ``predict_proba`` or
+            ``decision_function``.
+        X: Feature matrix to score.
+
+    Returns:
+        The score matrix, or ``None`` if the estimator exposes neither method.
+    """
+    if hasattr(estimator, "predict_proba"):
+        proba = estimator.predict_proba(X)
+        return np.asarray(proba)
+    if hasattr(estimator, "decision_function"):
+        scores = np.asarray(estimator.decision_function(X))
+        return scores
+    return None
+
+
+def _as_tsgm_dataset(X: np.ndarray, y: np.ndarray) -> Any:
+    """Build a tsgm dataset, falling back to a plain tuple if tsgm is absent.
+
+    Args:
+        X: Feature samples.
+        y: Class labels.
+
+    Returns:
+        A ``tsgm.dataset.Dataset`` when available, otherwise ``(X, y)`` arrays.
+    """
+    tsgm = _load_tsgm()
+    if tsgm is None:
+        return (np.asarray(X), np.asarray(y))
+    return tsgm.dataset.Dataset(_as_3d(X, "X"), _as_labels(y))
+
+
+def _concat_datasets(*datasets: Any) -> Any:
+    """Concatenate datasets along the sample axis.
+
+    Args:
+        *datasets: At least one tsgm dataset or ``(X, y)`` pair to combine.
+
+    Returns:
+        A single tsgm dataset when the inputs are tsgm datasets, otherwise a
+        tuple of concatenated ``X`` and ``y`` arrays.
+    """
+    tsgm = _load_tsgm()
+    if tsgm is not None and isinstance(datasets[0], tsgm.dataset.Dataset):
+        combined = datasets[0]
+        for dataset in datasets[1:]:
+            combined = combined | dataset
+        return combined
+
+    X = np.concatenate([np.asarray(d[0]) for d in datasets], axis=0)
+    y = np.concatenate([np.asarray(d[1]) for d in datasets], axis=0)
+    return X, y
+
+
+def _align_xy(X: np.ndarray, y: np.ndarray, name: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Normalize features and labels and verify their sample counts match.
+
+    Args:
+        X: Feature samples.
+        y: Labels aligned with ``X``.
+        name: Prefix used in the error message.
+
+    Returns:
+        Tuple of normalized three-dimensional features and flat labels.
+
+    Raises:
+        ValueError: If the number of samples differs from the number of labels.
+    """
+    X = _as_3d(X, name)
+    y = _as_labels(y, f"{name} labels")
+    if len(X) != len(y):
+        raise ValueError(f"{name}: X has {len(X)} samples but there are {len(y)} labels.")
+    return X, y
+
+
+def _split_real_if_needed(
+    real: np.ndarray,
+    labels_real: np.ndarray,
+    real_train: Optional[np.ndarray],
+    labels_train: Optional[np.ndarray],
+    n_splits: int,
+    seed: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return train/test arrays, splitting ``real`` when no train split is given.
+
+    An explicit train split is used as-is. Otherwise a stratified split is
+    attempted with a test fraction derived from ``n_splits``, falling back to
+    an unstratified split when a class has fewer than two members.
+
+    Args:
+        real: Full set of real samples used as the test set or split source.
+        labels_real: Labels aligned with ``real``.
+        real_train: Optional explicit training samples.
+        labels_train: Optional labels aligned with ``real_train``.
+        n_splits: Number of cross-validation folds used to choose test size.
+        seed: Random seed for the train/test split.
+
+    Returns:
+        Tuple of ``X_train, y_train, X_test, y_test``.
+    """
+    if real_train is not None and labels_train is not None:
+        return (
+            _as_3d(real_train, "real_train"),
+            _as_labels(labels_train, "labels_train"),
+            _as_3d(real, "real_test"),
+            _as_labels(labels_real, "labels_real"),
+        )
+
+    X = _as_3d(real, "real")
+    y = _as_labels(labels_real)
+    counts = np.unique(y, return_counts=True)[1]
+    test_size = max(0.2, min(0.5, 1.0 / max(int(n_splits), 2)))
+    stratify = y if counts.min() >= 2 else None
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=test_size, random_state=seed, stratify=stratify
     )
-    real_array = _as_3d(real, "real")
-    fake_array = _as_3d(synthetic, "synthetic")
-    min_rr = float(_cfg_value(cfg, "min_rr_s", 0.3, "windowing_cfg"))
-    max_rr = float(_cfg_value(cfg, "max_rr_s", 2.0, "windowing_cfg"))
+    return X_train, y_train, X_test, y_test
 
-    result: Dict[str, Any] = {
-        "real_rr": rr_statistics(
-            real_array, fs=sample_rate, min_rr_s=min_rr, max_rr_s=max_rr
-        ),
-        "synthetic_rr": rr_statistics(
-            fake_array, fs=sample_rate, min_rr_s=min_rr, max_rr_s=max_rr
-        ),
-    }
 
-    real_rr = result["real_rr"]["mean_hr_bpm"]
-    fake_rr = result["synthetic_rr"]["mean_hr_bpm"]
-    result["mean_hr_difference_bpm"] = (
-        float(abs(real_rr - fake_rr))
-        if real_rr is not None and fake_rr is not None
-        else None
-    )
+def _labels_to_tsgm_dataset(labels: np.ndarray) -> Any:
+    """Wrap labels in a dummy tsgm dataset for label-only metric calls.
 
-    if labels is not None:
-        fake_dist = label_distribution(labels, classes=classes)
-        result["synthetic_labels"] = fake_dist
-        if real_labels is not None:
-            real_dist = label_distribution(real_labels, classes=classes)
-            result["real_labels"] = real_dist
-            result["label_tv_distance"] = float(
-                0.5
-                * sum(
-                    abs(real_dist["fractions"][name] - fake_dist["fractions"][name])
-                    for name in classes
-                )
-            )
-            result["label_entropy_difference"] = float(
-                abs(real_dist["entropy_bits"] - fake_dist["entropy_bits"])
-            )
-        else:
-            result["label_tv_distance"] = None
-            result["label_entropy_difference"] = None
-    else:
-        result["synthetic_labels"] = None
-        result["label_tv_distance"] = None
-        result["label_entropy_difference"] = None
+    Args:
+        labels: Class labels, sparse or one-hot encoded.
 
-    return result
+    Returns:
+        A tsgm dataset with placeholder one-sample feature arrays.
+
+    Raises:
+        ImportError: If tsgm is not installed.
+    """
+    tsgm = _load_tsgm()
+    if tsgm is None:
+        raise ImportError("tsgm must be installed to build a tsgm dataset.")
+    y = _as_labels(labels)
+    X = np.zeros((len(y), 1, 1), dtype=np.float32)
+    return tsgm.dataset.Dataset(X, y)
+
+
+class _SklearnDiscriminativeModel:
+    """Adapt a scikit-learn classifier to ``tsgm.DiscriminativeMetric``.
+
+    TSGM calls ``fit(X, y, epochs=...)`` and ``predict(X)``; the adapter
+    ignores ``epochs`` while preserving that interface.
+    """
+
+    def __init__(self, seed: int = 42) -> None:
+        """Create the underlying logistic-regression classifier.
+
+        Args:
+            seed: Random seed controlling classifier reproducibility.
+        """
+        from sklearn.linear_model import LogisticRegression
+
+        self._model = LogisticRegression(max_iter=1000, random_state=seed)
+
+    def fit(
+        self, X: Any, y: Any, epochs: Optional[int] = None
+    ) -> "_SklearnDiscriminativeModel":
+        """Flatten features and fit the wrapped classifier.
+
+        Args:
+            X: Training features.
+            y: Training labels.
+            epochs: Ignored; kept for compatibility with tsgm's interface.
+
+        Returns:
+            This adapter instance.
+        """
+        X = np.asarray(X).reshape(len(X), -1)
+        self._model.fit(X, np.asarray(y).reshape(-1))
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        """Predict class labels for flattened input features.
+
+        Args:
+            X: Samples to classify.
+
+        Returns:
+            Array of predicted class labels.
+        """
+        X = np.asarray(X).reshape(len(X), -1)
+        return np.asarray(self._model.predict(X))
+

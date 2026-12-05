@@ -1,0 +1,20 @@
+experiment:
+  name: ecg_labeling
+  task: labeling
+
+  model:
+    name: labeling_model
+
+  hardware:
+    tier: medium
+    accelerator:
+      - L4
+      - T4
+    min_vram_gb: 12
+
+  execution:
+    priority: 40
+    preemptible: true
+
+  output:
+    directory: artifacts/labeling
