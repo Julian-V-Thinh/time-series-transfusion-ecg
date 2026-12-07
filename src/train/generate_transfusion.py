@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import Subset
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
@@ -31,9 +31,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from configs import load_cfgs
-from src.data.loader.loader_gn import load_data
-from src.data.segmentation.segment_gen import segment
+from configs import SplitConfig, build_dataset_split, load_cfgs
+from src.data.loader.loader_gen import DataLoaderConfig, dataloader
+from src.data.processing.preprocess import PreprocessConfig
+from src.data.segmentation.seg_gen import (
+    FixedWindowConfig,
+    SegmentationConfig,
+    run_fixed_segmentation,
+)
 from src.evaluation.evl_gen import evaluate_training_step
 from src.models.transfusion import GaussianDiffusion1D, TransEncoder
 from src.utils.logging_utils import log
@@ -118,8 +123,17 @@ def parse_args() -> argparse.Namespace:
     # hyperparams
     parser.add_argument("--training_epoch", default=5, type=int)
     parser.add_argument("--timesteps", default=1000, type=int)
+    parser.add_argument(
+        "--sampling_timesteps",
+        default=0,
+        type=int,
+        help="DDIM sampling steps (0 = use --timesteps)",
+    )
     parser.add_argument("--seq_len", default=512, type=int)
+    parser.add_argument("--stride", default=512, type=int)
     parser.add_argument("--features", default=1, type=int)
+    parser.add_argument("--fs", default=360.0, type=float)
+    parser.add_argument("--lead", default=0, type=int)
     parser.add_argument("--lr", default=1e-4, type=float)
     parser.add_argument("--log_every", default=10, type=int)
     parser.add_argument("--eval_every", default=50, type=int)
@@ -129,10 +143,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", default="./checkpoints", type=str)
     parser.add_argument("--save_dir", default="./artifacts/experiments", type=str)
     parser.add_argument("--resume_ckpt", default=None, type=str)
-    parser.add_argument("--data_dir", default="./datasets/mitdb/1.0.0", type=str)
+    parser.add_argument(
+        "--data_dir",
+        default="./1_data/mitbih",
+        type=str,
+        help="Raw WFDB directory used when fixed segmentation has to be generated",
+    )
     parser.add_argument("--processed_dir", default=None, type=str)
     parser.add_argument("--segment", action="store_true", default=True)
     parser.add_argument("--no_segment", action="store_true", default=False)
+    parser.add_argument(
+        "--benchmark_generation",
+        default=0,
+        type=int,
+        help="Generate one batch of this size after training to time sampling (0 = skip)",
+    )
     parser.add_argument(
         "--max_train_batches",
         default=0,
@@ -325,43 +350,93 @@ def trainer(args: argparse.Namespace) -> None:
     log("generate", f"Using device: {device} | run_dir: {save_dir}")
 
     # 1. Load & prepare data
+    #
+    # The fixed-segment branch is produced by ``scripts/02_segment.py`` and
+    # stored as ``{train,val,test}.npy`` under ``processed_dir``.  Splitting
+    # already happened at *record* level during segmentation, so windows are
+    # never re-split here (that would leak records across splits).
     use_segment = bool(args.segment and not args.no_segment)
-    raw_data = load_data(
-        dataset_name=args.dataset_name,
-        data_dir=args.data_dir,
-        processed_dir=args.processed_dir,
-    )
-    dataset = (
-        segment(raw_data, seq_len=args.seq_len)
-        if use_segment
-        else raw_data
+    processed_dir = (
+        Path(args.processed_dir)
+        if args.processed_dir
+        else ROOT / "artifacts" / "data" / "processed" / "real" / args.dataset_name
     )
 
-    # MIT-BIH reference split (22 train / 4 val / 17 test) when record-level or matching size
-    if args.dataset_name == "mitdb" and len(dataset) >= 43:
-        train_set, val_set, test_set = split_dataset(
-            dataset, counts=(22, 4, 17), seed=args.seed
+    if not processed_dir.exists():
+        if not use_segment:
+            raise FileNotFoundError(
+                f"Processed data not found: {processed_dir}. "
+                "Run scripts/02_segment.py first or pass --processed_dir."
+            )
+        log(
+            "generate",
+            f"Processed data missing at {processed_dir}; running fixed segmentation "
+            f"from {args.data_dir} (seq_len={args.seq_len}, stride={args.stride}).",
         )
-    else:
-        train_set, val_set, test_set = split_dataset(
-            dataset, train_ratio=0.8, val_ratio=0.1, seed=args.seed
+        run_fixed_segmentation(
+            SegmentationConfig(
+                raw_data_dir=str(args.data_dir),
+                processed_root_dir=str(processed_dir),
+                split=build_dataset_split(SplitConfig()),
+                preprocess=PreprocessConfig(fs=args.fs),
+                windowing=FixedWindowConfig(
+                    seq_len=args.seq_len, stride=args.stride
+                ),
+                lead=args.lead,
+                dataset_name=args.dataset_name,
+                data_source="real",
+                smoke=False,
+            )
         )
 
-    train_loader = DataLoader(
-        train_set,
+    dl_cfg = DataLoaderConfig(
         batch_size=args.batch_size,
-        shuffle=True,
-        drop_last=len(train_set) >= args.batch_size,
+        num_workers=0,
         pin_memory=(device.type == "cuda"),
+        shuffle_train=True,
+        channel_first=True,
+        seed=args.seed,
+        num_length_groups=8,
+        drop_last=False,
     )
-    val_loader = DataLoader(
-        val_set,
-        batch_size=args.batch_size,
-        shuffle=False,
-        pin_memory=(device.type == "cuda"),
+    train_loader, val_loader, test_loader, metadata = dataloader(
+        processed_dir, dl_cfg
     )
 
-    features = int(args.features)
+    windowing_method = str(
+        metadata.get("windowing", {}).get("method", "")
+    ).lower()
+    if use_segment and windowing_method and windowing_method != "hard_fixed":
+        raise ValueError(
+            f"Expected the fixed-segment branch (hard_fixed), found {windowing_method!r} "
+            f"in {processed_dir / 'metadata.json'}."
+        )
+
+    data_seq_len = int(train_loader.dataset.seq_len)
+    data_channels = int(train_loader.dataset.num_leads)
+    if data_seq_len != args.seq_len:
+        log(
+            "generate",
+            f"Using seq_len={data_seq_len} from processed data "
+            f"(requested {args.seq_len}).",
+            logging.WARNING,
+        )
+        args.seq_len = data_seq_len
+    if args.features != data_channels:
+        log(
+            "generate",
+            f"Using features={data_channels} from processed data "
+            f"(requested {args.features}).",
+            logging.WARNING,
+        )
+    features = data_channels
+
+    log(
+        "generate",
+        f"Data: train={len(train_loader.dataset)} val={len(val_loader.dataset)} "
+        f"test={len(test_loader.dataset)} | seq_len={data_seq_len} "
+        f"channels={data_channels} windowing={windowing_method or 'unknown'}",
+    )
 
     # 2. Build model & diffusion
     model = TransEncoder(
@@ -375,6 +450,7 @@ def trainer(args: argparse.Namespace) -> None:
         model,
         seq_length=args.seq_len,
         timesteps=args.timesteps,
+        sampling_timesteps=(args.sampling_timesteps or None),
         objective=args.objective,
         loss_type=args.loss_type,
         beta_schedule=args.beta_schedule,
@@ -400,6 +476,19 @@ def trainer(args: argparse.Namespace) -> None:
     global_step = start_epoch * max(1, len(train_loader))
     latest_ckpt_path = ckpt_dir / "latest.pt"
     best_ckpt_path = ckpt_dir / "best.pt"
+    timing: dict[str, Any] = {
+        "device": str(device),
+        "batch_size": int(args.batch_size),
+        "seq_len": int(args.seq_len),
+        "features": int(features),
+        "hidden_dim": int(args.hidden_dim),
+        "num_of_layers": int(args.num_of_layers),
+        "n_head": int(args.n_head),
+        "timesteps": int(args.timesteps),
+        "sampling_timesteps": int(diffusion.sampling_timesteps),
+        "epochs": [],
+        "generation": None,
+    }
 
     # 4. Training loop
     try:
@@ -409,7 +498,8 @@ def trainer(args: argparse.Namespace) -> None:
 
             diffusion.train()
             epoch_losses: list[float] = []
-            epoch_start = time.time()
+            batch_times: list[float] = []
+            epoch_start = time.perf_counter()
 
             pbar = tqdm(
                 train_loader,
@@ -422,12 +512,14 @@ def trainer(args: argparse.Namespace) -> None:
                 if killer.stop_requested:
                     break
 
+                batch_start = time.perf_counter()
                 x = _extract_batch_tensor(batch, device)
                 optimizer.zero_grad(set_to_none=True)
                 loss = diffusion(x)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(diffusion.parameters(), max_norm=1.0)
                 optimizer.step()
+                batch_times.append(time.perf_counter() - batch_start)
 
                 loss_val = float(loss.detach().item())
                 epoch_losses.append(loss_val)
@@ -440,7 +532,7 @@ def trainer(args: argparse.Namespace) -> None:
                 if (
                     args.eval_every > 0
                     and global_step % args.eval_every == 0
-                    and len(val_set) > 0
+                    and len(val_loader.dataset) > 0
                 ):
                     diffusion.eval()
                     with torch.no_grad():
@@ -450,6 +542,8 @@ def trainer(args: argparse.Namespace) -> None:
                             device=device,
                             max_samples=args.max_eval_samples,
                             context_fid_checkpoint=args.context_fid_checkpoint,
+                            save_dir=save_dir,
+                            step=global_step,
                         )
                     diffusion.train()
 
@@ -478,11 +572,28 @@ def trainer(args: argparse.Namespace) -> None:
                             )
 
             mean_loss = float(np.mean(epoch_losses)) if epoch_losses else float("nan")
-            elapsed = time.time() - epoch_start
+            elapsed = time.perf_counter() - epoch_start
+            mean_batch_s = (
+                float(np.mean(batch_times)) if batch_times else float("nan")
+            )
             writer.add_scalar("train/epoch_loss", mean_loss, epoch + 1)
+            timing["epochs"].append(
+                {
+                    "epoch": epoch + 1,
+                    "n_batches": len(batch_times),
+                    "epoch_seconds": round(elapsed, 4),
+                    "mean_batch_seconds": round(mean_batch_s, 6),
+                    "batches_per_second": (
+                        round(len(batch_times) / elapsed, 4) if elapsed > 0 else None
+                    ),
+                    "mean_loss": mean_loss,
+                }
+            )
             log(
                 "generate",
-                f"Epoch [{epoch + 1}/{args.training_epoch}] done in {elapsed:.1f}s | mean_loss={mean_loss:.4f} | best_metric={best_metric:.4f}",
+                f"Epoch [{epoch + 1}/{args.training_epoch}] done in {elapsed:.1f}s | "
+                f"mean_loss={mean_loss:.4f} | {len(batch_times)} batches | "
+                f"{mean_batch_s * 1000:.1f} ms/batch | best_metric={best_metric:.4f}",
             )
 
             save_checkpoint(
@@ -497,6 +608,35 @@ def trainer(args: argparse.Namespace) -> None:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
+        # 5. Optional generation benchmark (one batch, no training param updates)
+        if args.benchmark_generation > 0 and not killer.stop_requested:
+            diffusion.eval()
+            log(
+                "generate",
+                f"Benchmarking generation of {args.benchmark_generation} samples "
+                f"({diffusion.sampling_timesteps} steps) on {device}.",
+            )
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            gen_start = time.perf_counter()
+            with torch.no_grad():
+                samples = diffusion.sample(args.benchmark_generation)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            gen_seconds = time.perf_counter() - gen_start
+            timing["generation"] = {
+                "batch_size": int(args.benchmark_generation),
+                "sampling_timesteps": int(diffusion.sampling_timesteps),
+                "seconds": round(gen_seconds, 4),
+                "ms_per_sample": round(gen_seconds / args.benchmark_generation * 1000, 4),
+                "shape": [int(v) for v in samples.shape],
+            }
+            log(
+                "generate",
+                f"Generation batch: {tuple(samples.shape)} in {gen_seconds:.2f}s "
+                f"({gen_seconds / args.benchmark_generation * 1000:.1f} ms/sample).",
+            )
+
     finally:
         save_checkpoint(
             latest_ckpt_path,
@@ -507,8 +647,12 @@ def trainer(args: argparse.Namespace) -> None:
             else args.training_epoch,
             best_metric=best_metric,
         )
+        timing_path = save_dir / "timing.json"
+        with open(timing_path, "w", encoding="utf-8") as f:
+            json.dump(timing, f, indent=2, ensure_ascii=False)
         writer.flush()
         writer.close()
+        log("generate", f"Timing written to {timing_path}")
         log("generate", f"Finished. Latest checkpoint at {latest_ckpt_path}")
 
 

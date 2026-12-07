@@ -24,6 +24,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-records-per-split", type=int, default=0, help="Passed to segment stage (smoke)")
     p.add_argument("--processed-dir", default=str(ROOT / "artifacts/data/processed/real/mitdb"))
     p.add_argument("--raw-dir", default=str(ROOT / "1_data/mitbih"))
+    p.add_argument("--dt-eff", default=False, description="Run evaluate downstream effectiveness")
     return p.parse_args()
 
 

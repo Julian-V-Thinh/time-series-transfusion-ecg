@@ -1,56 +1,1001 @@
-from __future__ import annotations 
+"""Fidelity metrics for synthetic ECG signals.
 
-import os 
+Fidelity measures how closely synthetic waveforms match real waveforms in
+amplitude, morphology, spectrum and distribution.  The implementations in
+this module follow the metric definitions used by ECGEN-Eval and the
+Diffusion-TS Context-FID evaluation, with deterministic sampling and explicit
+subsampling controls so the metrics are practical during training.
 
-import numpy as np 
-from typing import Any, Dict, Optional, Union 
+References
+----------
+Gretton, A., Borgwardt, K. M., Rasch, M. J., Schölkopf, B., & Smola, A.
+    (2012). A kernel two-sample test. *Journal of Machine Learning Research*,
+    13, 723-773. https://jmlr.org/papers/v13/gretton12a.html
+Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., & Hochreiter, S.
+    (2017). GANs trained by a two time-scale update rule converge to a local
+    Nash equilibrium. *NeurIPS 2017*. https://arxiv.org/abs/1706.08500
+Sikder, F., Ramachandranpillai, R., & Heintz, F. (2025). TransFusion:
+    Generating long, high fidelity time series using diffusion models with
+    transformers. https://arxiv.org/abs/2502.08671
+Thambawita, V. (2024). *ECGEN-Eval*.
+    https://github.com/vlbthambawita/ECGEN-Eval
+Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable diffusion for
+    general time series generation. *ICLR 2024*.
+    https://openreview.net/forum?id=4h1apFjO99
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
 
 from .metric import BaseMetric
+from .utils import (
+    align_to_r_peaks,
+    as_3d,
+    as_pair,
+    autocorrelation,
+    flatten_samples,
+    frechet_distance,
+    mean_fft_magnitude,
+    multi_scale_mmd,
+    pairwise_sq_dists,
+    power_spectral_density,
+)
 
 
 class MMD(BaseMetric):
-    #TODO: 1. mmd: multi-scale-rbf kernel, R-peak aligned 
-    #Reference: https://github.com/vlbthambawita/ECGEN-Eval/blob/main/ecgen_eval/metrics/mmd.py
-    pass
+    """Maximum mean discrepancy with a multi-scale RBF kernel.
+
+    MMD compares the empirical distributions of real and synthetic windows.
+    A multi-scale kernel captures both coarse shape differences and
+    high-frequency morphology.  R-peak alignment can be enabled so the
+    comparison is not dominated by phase shifts.
+
+    Args:
+        name: Metric key used in reports.
+        scales: Multipliers applied to the median-heuristic bandwidth.
+        align_r_peaks: Shift each window so its dominant R peak is aligned
+            before comparison.
+        fs: Sampling frequency used for R-peak detection.
+        max_samples: Maximum number of windows sampled from each side.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Gretton, A., et al. (2012). A kernel two-sample test.
+        https://jmlr.org/papers/v13/gretton12a.html
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval/blob/main/ecgen_eval/metrics/mmd.py
+    """
+
+    def __init__(
+        self,
+        name: str = "mmd",
+        scales: Sequence[float] = (0.25, 0.5, 1.0, 2.0, 4.0),
+        align_r_peaks: bool = False,
+        fs: float = 360.0,
+        max_samples: int = 500,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the multi-scale MMD metric.
+
+        Args:
+            name: Metric key used in reports.
+            scales: Multipliers applied to the median-heuristic bandwidth.
+            align_r_peaks: Whether to align R peaks before computing MMD.
+            fs: Sampling frequency used for R-peak detection.
+            max_samples: Maximum number of windows sampled from each side.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, scales=tuple(scales), max_samples=max_samples, **kwargs)
+        self.scales = tuple(float(scale) for scale in scales)
+        self.align_r_peaks = bool(align_r_peaks)
+        self.fs = float(fs)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        max_samples: Optional[int] = None,
+        seed: Optional[int] = None,
+    ) -> float:
+        """Compute multi-scale RBF MMD between real and synthetic windows.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)`` or ``(N, T)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            max_samples: Optional override for the subsampling limit.
+            seed: Optional override for the subsampling seed.
+
+        Returns:
+            Mean MMD over the configured scales.  Lower values indicate a
+            closer match and identical sets return ``0.0``.
+
+        Raises:
+            ValueError: If shapes are incompatible or no samples remain.
+        """
+        limit = self.max_samples if max_samples is None else int(max_samples)
+        rng_seed = self.seed if seed is None else int(seed)
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=limit, seed=rng_seed
+        )
+        if self.align_r_peaks:
+            real_arr = align_to_r_peaks(real_arr, fs=self.fs)
+            fake_arr = align_to_r_peaks(fake_arr, fs=self.fs)
+        x = flatten_samples(real_arr)
+        y = flatten_samples(fake_arr)
+        return multi_scale_mmd(x, y, scales=self.scales)
 
 
-class ContextFID(BaseMetric): 
-    #TODO: 2.1 context-fid: TS2Vec encoder 
-    #Reference: https://github.com/Y-debug-sys/Diffusion-TS/tree/main
-    pass
+class ContextFID(BaseMetric):
+    """Fréchet distance between TS2Vec embeddings (Context-FID).
+
+    A TS2Vec encoder is fitted on the real windows with the hierarchical
+    contrastive objective from TS2Vec.  Both real and synthetic windows are
+    then encoded into a single representation vector (temporal max-pooling)
+    and compared with the squared Fréchet distance.
+
+    Args:
+        name: Metric key used in reports.
+        output_dims: Dimensionality of the TS2Vec representation.
+        hidden_dims: Width of the dilated convolution blocks.
+        depth: Number of dilated residual blocks.
+        device: Torch device string; ``None`` selects CUDA when available.
+        batch_size: Batch size used for fitting and encoding.
+        fit_iters: Optimiser steps used when fitting on the real validation
+            set inside a training run.
+        max_samples: Maximum number of windows used for fitting/encoding.
+        seed: Seed used for subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Yuan, X., & Qiao, Y. (2024). Diffusion-TS: Interpretable diffusion
+        for general time series generation. *ICLR 2024*.
+        https://openreview.net/forum?id=4h1apFjO99
+        Yue, Z., Wang, Y., Duan, J., Yang, T., Huang, C., Tong, Y., & Xu, B.
+        (2022). TS2Vec: Towards universal representation of time series.
+        *AAAI 2022*. https://doi.org/10.1609/aaai.v36i8.20881
+        Heusel, M., et al. (2017). GANs trained by a two time-scale update
+        rule. https://arxiv.org/abs/1706.08500
+    """
+
+    def __init__(
+        self,
+        name: str = "context_fid",
+        output_dims: int = 64,
+        hidden_dims: int = 32,
+        depth: int = 4,
+        device: Optional[str] = None,
+        batch_size: int = 64,
+        fit_iters: int = 50,
+        max_samples: int = 256,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the Context-FID metric.
+
+        Args:
+            name: Metric key used in reports.
+            output_dims: Dimensionality of the learned TS2Vec representation.
+            hidden_dims: Width of the dilated convolution blocks.
+            depth: Number of dilated residual blocks.
+            device: Torch device string; ``None`` selects CUDA when available.
+            batch_size: Batch size used for fitting and encoding.
+            fit_iters: Optimiser steps used when fitting on the real data.
+            max_samples: Maximum number of windows used for fitting/encoding.
+            seed: Seed used for subsampling.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, **kwargs)
+        self.output_dims = int(output_dims)
+        self.hidden_dims = int(hidden_dims)
+        self.depth = int(depth)
+        self.device = device
+        self.batch_size = int(batch_size)
+        self.fit_iters = int(fit_iters)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+        self.encoder: Any = None
+
+    def _build_encoder(self, input_dims: int) -> Any:
+        """Create a TS2Vec encoder for the given channel count.
+
+        Args:
+            input_dims: Number of channels in the input windows.
+
+        Returns:
+            An unfitted :class:`src.models.ts2vec.TS2Vec` instance.
+
+        Raises:
+            ImportError: If PyTorch or the TS2Vec implementation is missing.
+        """
+        try:
+            from src.models.ts2vec import TS2Vec
+        except ImportError as exc:  # pragma: no cover - depends on environment
+            raise ImportError(
+                "ContextFID requires PyTorch and src.models.ts2vec"
+            ) from exc
+        return TS2Vec(
+            input_dims=int(input_dims),
+            output_dims=self.output_dims,
+            hidden_dims=self.hidden_dims,
+            depth=self.depth,
+            device=self.device,
+            batch_size=self.batch_size,
+        )
+
+    def fit(
+        self,
+        real: Any,
+        *,
+        n_epochs: Optional[int] = None,
+        n_iters: Optional[int] = None,
+        verbose: bool = False,
+    ) -> "ContextFID":
+        """Fit the internal TS2Vec encoder on real windows.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            n_epochs: Optional epoch limit forwarded to TS2Vec.
+            n_iters: Optional optimiser-step limit forwarded to TS2Vec.
+                Defaults to ``fit_iters`` when both limits are omitted.
+            verbose: Whether TS2Vec logs the epoch loss.
+
+        Returns:
+            This metric instance, enabling chained calls.
+
+        Raises:
+            ValueError: If fewer than two windows are supplied.
+        """
+        arr = as_3d(real, "real")
+        if len(arr) < 2:
+            raise ValueError("ContextFID needs at least two real windows to fit")
+        if len(arr) > self.max_samples:
+            rng = np.random.default_rng(self.seed)
+            indices = rng.permutation(len(arr))[: self.max_samples]
+            arr = arr[indices]
+        self.encoder = self._build_encoder(arr.shape[2])
+        if n_epochs is None and n_iters is None:
+            n_iters = self.fit_iters
+        self.encoder.fit(arr, n_epochs=n_epochs, n_iters=n_iters, verbose=verbose)
+        return self
+
+    def save(self, path: str | Path) -> Path:
+        """Save the fitted encoder state to disk.
+
+        Args:
+            path: Destination checkpoint path.
+
+        Returns:
+            The destination path.
+
+        Raises:
+            RuntimeError: If the metric has not been fitted yet.
+        """
+        import torch
+
+        if self.encoder is None:
+            raise RuntimeError("ContextFID has no encoder; call fit() first")
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "format": 1,
+                "output_dims": self.output_dims,
+                "hidden_dims": self.hidden_dims,
+                "depth": self.depth,
+                "net_state_dict": self.encoder.net.state_dict(),
+            },
+            out,
+        )
+        return out
+
+    def load(self, path: str | Path, input_dims: int) -> "ContextFID":
+        """Load a previously saved encoder state.
+
+        Args:
+            path: Checkpoint produced by :meth:`save`.
+            input_dims: Number of channels expected by the encoder.
+
+        Returns:
+            This metric instance.
+
+        Raises:
+            FileNotFoundError: If ``path`` does not exist.
+        """
+        import torch
+
+        ckpt_path = Path(path)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"ContextFID checkpoint not found: {ckpt_path}")
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        self.encoder = self._build_encoder(int(input_dims))
+        state = payload.get("net_state_dict", payload)
+        self.encoder.net.load_state_dict(state)
+        return self
+
+    def compute(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        encoder: Any = None,
+        fit: bool = True,
+        checkpoint: Optional[str | Path] = None,
+        max_samples: Optional[int] = None,
+        n_iters: Optional[int] = None,
+    ) -> float:
+        """Compute the Fréchet distance between TS2Vec embeddings.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            encoder: Optional pre-fitted TS2Vec-compatible encoder.
+            fit: Whether to fit an encoder when none is supplied or cached.
+            checkpoint: Optional checkpoint path passed to :meth:`load`.
+            max_samples: Optional override for the subsampling limit.
+            n_iters: Optional optimiser-step limit when fitting.
+
+        Returns:
+            Squared Fréchet distance between the pooled embeddings.  Lower is
+            better.
+
+        Raises:
+            ValueError: If inputs are too small or shapes do not match.
+            RuntimeError: If no encoder is available and ``fit`` is false.
+        """
+        limit = self.max_samples if max_samples is None else int(max_samples)
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=limit, seed=self.seed
+        )
+        active = encoder if encoder is not None else self.encoder
+        if active is None and checkpoint is not None:
+            self.load(checkpoint, input_dims=real_arr.shape[2])
+            active = self.encoder
+        if active is None:
+            if not fit:
+                raise RuntimeError(
+                    "ContextFID has no encoder; pass encoder, checkpoint or fit=True"
+                )
+            self.fit(real_arr, n_iters=n_iters)
+            active = self.encoder
+
+        real_features = np.asarray(
+            active.encode(real_arr, encoding_window="full_series"),
+            dtype=np.float64,
+        )
+        fake_features = np.asarray(
+            active.encode(fake_arr, encoding_window="full_series"),
+            dtype=np.float64,
+        )
+        return frechet_distance(real_features, fake_features)
+
 
 class FED(BaseMetric):
-    # 2.2 FED:  RetNet encoder, pretrained on ECG
+    """Fréchet ECG distance using a pretrained ECG encoder.
+
+    The TransFusion/ECGEN-Eval definition of FED requires a pretrained
+    RetNet-style ECG encoder.  The encoder is deliberately not bundled with
+    this repository, so this class documents the interface and raises a
+    helpful error instead of silently returning a different quantity.
+
+    References:
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval
+    """
+
+    def compute(self, *args: Any, **kwargs: Any) -> float:
+        """Explain that a pretrained encoder is required.
+
+        Args:
+            *args: Ignored metric inputs.
+            **kwargs: Ignored metric inputs.
+
+        Returns:
+            Never returns.
+
+        Raises:
+            NotImplementedError: Always, because the pretrained encoder is not
+                distributed with this project.
+        """
+        raise NotImplementedError(
+            "FED requires a pretrained ECG encoder; use ContextFID or pass a "
+            "fitted TS2Vec encoder to ContextFID.compute(encoder=...)."
+        )
+
 
 class ACF(BaseMetric):
-    #TODO: 5. ACF (autocorrelation function)  
-    pass
+    """Autocorrelation-function distance.
+
+    The metric compares the normalized autocorrelation curves of real and
+    synthetic windows.  Autocorrelation captures periodicity and beat-to-beat
+    regularity without requiring R-peak annotations.
+
+    Args:
+        name: Metric key used in reports.
+        max_lag: Maximum lag in samples; defaults to ``T // 4``.
+        distance: ``"mae"`` or ``"mse"`` distance between mean ACF curves.
+        max_samples: Maximum number of windows sampled from each side.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Box, G. E. P., Jenkins, G. M., Reinsel, G. C., & Ljung, G. M. (2015).
+        *Time Series Analysis: Forecasting and Control* (5th ed.). Wiley.
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval
+    """
+
+    def __init__(
+        self,
+        name: str = "acf",
+        max_lag: Optional[int] = None,
+        distance: str = "mae",
+        max_samples: int = 500,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the ACF metric.
+
+        Args:
+            name: Metric key used in reports.
+            max_lag: Maximum lag in samples; defaults to ``T // 4``.
+            distance: ``"mae"`` or ``"mse"``.
+            max_samples: Maximum number of windows sampled from each side.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+
+        Raises:
+            ValueError: If ``distance`` is not supported.
+        """
+        super().__init__(name, max_lag=max_lag, distance=distance, **kwargs)
+        if distance not in {"mae", "mse"}:
+            raise ValueError("distance must be 'mae' or 'mse'")
+        self.max_lag = max_lag
+        self.distance = distance
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute_curves(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        max_samples: Optional[int] = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return mean ACF curves for real and synthetic windows.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            max_samples: Optional override for the subsampling limit.
+
+        Returns:
+            Tuple of mean ACF curves, each with shape ``(max_lag + 1,)``.
+        """
+        limit = self.max_samples if max_samples is None else int(max_samples)
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=limit, seed=self.seed
+        )
+        real_acf = autocorrelation(real_arr, max_lag=self.max_lag).mean(axis=0)
+        fake_acf = autocorrelation(fake_arr, max_lag=self.max_lag).mean(axis=0)
+        return real_acf, fake_acf
+
+    def compute(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        max_samples: Optional[int] = None,
+    ) -> float:
+        """Compute the distance between mean autocorrelation curves.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            max_samples: Optional override for the subsampling limit.
+
+        Returns:
+            Mean absolute or squared error between the curves.  Lower is
+            better.
+        """
+        real_acf, fake_acf = self.compute_curves(
+            real, fake, max_samples=max_samples
+        )
+        diff = real_acf - fake_acf
+        if self.distance == "mse":
+            return float(np.mean(diff**2))
+        return float(np.mean(np.abs(diff)))
+
 
 class PSD(BaseMetric):
-    #TODO: 7. PSD: 
-    pass
+    """Power-spectral-density distance.
+
+    Args:
+        name: Metric key used in reports.
+        fs: Sampling frequency in Hz.
+        channel: Channel used for the spectrum.
+        normalize: Whether to normalize each PSD to a probability
+            distribution before comparison.  This isolates spectral shape
+            from overall amplitude.
+        max_samples: Maximum number of windows sampled from each side.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Welch, P. D. (1967). The use of fast Fourier transform for the
+        estimation of power spectra. *IEEE Transactions on Audio and
+        Electroacoustics*, 15(2), 70-73.
+        https://doi.org/10.1109/TAU.1967.1161901
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval/blob/main/ecgen_eval/metrics/psd.py
+    """
+
+    def __init__(
+        self,
+        name: str = "psd",
+        fs: float = 360.0,
+        channel: int = 0,
+        normalize: bool = True,
+        max_samples: int = 500,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the PSD metric.
+
+        Args:
+            name: Metric key used in reports.
+            fs: Sampling frequency in Hz.
+            channel: Channel used for the spectrum.
+            normalize: Whether to normalize each PSD to a probability
+                distribution before comparison.
+            max_samples: Maximum number of windows sampled from each side.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, fs=fs, channel=channel, normalize=normalize, **kwargs)
+        self.fs = float(fs)
+        self.channel = int(channel)
+        self.normalize = bool(normalize)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute_curves(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        max_samples: Optional[int] = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return frequency axis and mean PSD curves.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            max_samples: Optional override for the subsampling limit.
+
+        Returns:
+            Tuple ``(freqs, real_psd, fake_psd)``.  PSD curves are averaged
+            over samples after optional per-sample normalization.
+        """
+        limit = self.max_samples if max_samples is None else int(max_samples)
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=limit, seed=self.seed
+        )
+        freqs, real_psd = power_spectral_density(
+            real_arr, fs=self.fs, channel=self.channel
+        )
+        _, fake_psd = power_spectral_density(
+            fake_arr, fs=self.fs, channel=self.channel
+        )
+        if self.normalize:
+            real_psd = real_psd / np.maximum(
+                real_psd.sum(axis=1, keepdims=True), 1e-12
+            )
+            fake_psd = fake_psd / np.maximum(
+                fake_psd.sum(axis=1, keepdims=True), 1e-12
+            )
+        return freqs, real_psd.mean(axis=0), fake_psd.mean(axis=0)
+
+    def compute(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        max_samples: Optional[int] = None,
+    ) -> float:
+        """Compute the mean absolute PSD difference.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            max_samples: Optional override for the subsampling limit.
+
+        Returns:
+            Mean absolute difference between the PSD curves.  Lower is
+            better.
+        """
+        _, real_psd, fake_psd = self.compute_curves(
+            real, fake, max_samples=max_samples
+        )
+        return float(np.mean(np.abs(real_psd - fake_psd)))
 
 
 class FFTMAE(BaseMetric):
-    #TODO: 6. FFT mae: 
-    pass
+    """Mean absolute error between mean FFT magnitude spectra.
 
-class DTW(BaseMetric):
-    # 3. DTW:  
+    This is the metric used by ECGEN-Eval to compare the average spectral
+    envelope of real and synthetic ECG.  It is cheap enough to run at every
+    validation step.
 
-class SigW1(BaseMetric):
-    # 4. Sig-W1:  
+    Args:
+        name: Metric key used in reports.
+        channel: Channel used for the spectrum.
+        max_samples: Maximum number of windows sampled from each side.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
 
-class PearsonCorrelation(BaseMetric):
-    # 8. Pearson correlation: 
+    References:
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval
+    """
+
+    def __init__(
+        self,
+        name: str = "fft_mae",
+        channel: int = 0,
+        max_samples: int = 500,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the FFT-MAE metric.
+
+        Args:
+            name: Metric key used in reports.
+            channel: Channel used for the spectrum.
+            max_samples: Maximum number of windows sampled from each side.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, channel=channel, **kwargs)
+        self.channel = int(channel)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        max_samples: Optional[int] = None,
+    ) -> float:
+        """Compute the mean absolute spectral-magnitude error.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            max_samples: Optional override for the subsampling limit.
+
+        Returns:
+            Mean absolute difference between the two mean magnitude spectra.
+            Lower is better.
+        """
+        limit = self.max_samples if max_samples is None else int(max_samples)
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=limit, seed=self.seed
+        )
+        _, real_mag = mean_fft_magnitude(real_arr, channel=self.channel)
+        _, fake_mag = mean_fft_magnitude(fake_arr, channel=self.channel)
+        return float(np.mean(np.abs(real_mag - fake_mag)))
+
 
 class RMSE(BaseMetric):
-    # 9. RMSE: not apply pair-level
+    """Root-mean-square error between real and synthetic windows.
 
-class MultivariateHellingerDistance(BaseMetric):
-    # 10. multivariate hellinger distance 
+    Pair-level RMSE is not meaningful when synthetic windows are not matched
+    one-to-one with real windows.  The default ``"nearest"`` mode therefore
+    matches every synthetic window with its nearest real window in waveform
+    space before computing RMSE, following the nearest-neighbour convention
+    used in synthetic-signal evaluation.
+
+    Args:
+        name: Metric key used in reports.
+        mode: ``"nearest"``, ``"pair"`` or ``"mean"``.  ``"mean"`` compares
+            the average real and synthetic waveforms.
+        max_samples: Maximum number of windows sampled from each side.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval
+    """
+
+    def __init__(
+        self,
+        name: str = "rmse",
+        mode: str = "nearest",
+        max_samples: int = 256,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the RMSE metric.
+
+        Args:
+            name: Metric key used in reports.
+            mode: ``"nearest"``, ``"pair"`` or ``"mean"``.
+            max_samples: Maximum number of windows sampled from each side.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+
+        Raises:
+            ValueError: If ``mode`` is not supported.
+        """
+        super().__init__(name, mode=mode, **kwargs)
+        if mode not in {"nearest", "pair", "mean"}:
+            raise ValueError("mode must be 'nearest', 'pair' or 'mean'")
+        self.mode = mode
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        max_samples: Optional[int] = None,
+    ) -> float:
+        """Compute RMSE under the configured matching strategy.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            max_samples: Optional override for the subsampling limit.
+
+        Returns:
+            RMSE value.  Identical inputs return ``0.0``.
+
+        Raises:
+            ValueError: If the shapes are incompatible.
+        """
+        limit = self.max_samples if max_samples is None else int(max_samples)
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=limit, seed=self.seed
+        )
+        if self.mode == "mean":
+            return float(np.sqrt(np.mean((real_arr.mean(0) - fake_arr.mean(0)) ** 2)))
+
+        if self.mode == "pair":
+            n = min(len(real_arr), len(fake_arr))
+            return float(
+                np.sqrt(np.mean((real_arr[:n] - fake_arr[:n]) ** 2))
+            )
+
+        # Nearest-neighbour pairing in flattened waveform space.
+        x = flatten_samples(real_arr)
+        y = flatten_samples(fake_arr)
+        dists = pairwise_sq_dists(y, x)
+        nearest = np.argmin(dists, axis=1)
+        errors = (fake_arr - real_arr[nearest]) ** 2
+        return float(np.sqrt(np.mean(errors)))
 
 
-# alpha-precision and beta-recall
+class DTW(BaseMetric):
+    """Dynamic time warping distance between matched windows.
+
+    Args:
+        name: Metric key used in reports.
+        max_samples: Maximum number of windows compared.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Sakoe, H., & Chiba, S. (1978). Dynamic programming algorithm
+        optimization for spoken word recognition. *IEEE Transactions on
+        Acoustics, Speech, and Signal Processing*, 26(1), 43-49.
+        https://doi.org/10.1109/TASSP.1978.1163055
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval/blob/main/ecgen_eval/metrics/dtw.py
+    """
+
+    def __init__(
+        self,
+        name: str = "dtw",
+        max_samples: int = 64,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the DTW metric.
+
+        Args:
+            name: Metric key used in reports.
+            max_samples: Maximum number of windows compared.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, max_samples=max_samples, **kwargs)
+        self.max_samples = int(max_samples)
+
+    def compute(self, real: Any, fake: Any) -> float:
+        """Compute the mean normalized DTW distance.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+
+        Returns:
+            Mean normalized DTW distance over matched pairs.  Lower is
+            better.
+
+        Raises:
+            ImportError: If the optional ``dtw-python`` package is missing.
+        """
+        try:
+            from dtw import dtw
+        except ImportError as exc:  # pragma: no cover - optional dependency
+            raise ImportError("DTW requires the 'dtw-python' package") from exc
+        real_arr, fake_arr = as_pair(real, fake, max_samples=self.max_samples)
+        n = min(len(real_arr), len(fake_arr))
+        values = [
+            float(
+                dtw(
+                    real_arr[i, :, 0],
+                    fake_arr[i, :, 0],
+                    distance_only=True,
+                ).normalizedDistance
+            )
+            for i in range(n)
+        ]
+        return float(np.mean(values))
 
 
+class PearsonCorrelation(BaseMetric):
+    """Pearson correlation between matched real and synthetic windows.
+
+    Args:
+        name: Metric key used in reports.
+        max_samples: Maximum number of windows compared.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Pearson, K. (1895). Notes on regression and inheritance in the case
+        of two parents. *Proceedings of the Royal Society of London*, 58,
+        240-242.
+        Thambawita, V. (2024). *ECGEN-Eval*.
+        https://github.com/vlbthambawita/ECGEN-Eval/blob/main/ecgen_eval/metrics/pearson.py
+    """
+
+    def __init__(
+        self,
+        name: str = "pearson",
+        max_samples: int = 256,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the Pearson correlation metric.
+
+        Args:
+            name: Metric key used in reports.
+            max_samples: Maximum number of windows compared.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, max_samples=max_samples, **kwargs)
+        self.max_samples = int(max_samples)
+
+    def compute(self, real: Any, fake: Any) -> float:
+        """Compute mean Pearson correlation over matched windows.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+
+        Returns:
+            Mean correlation in ``[-1, 1]``.  Higher is better.
+        """
+        real_arr, fake_arr = as_pair(real, fake, max_samples=self.max_samples)
+        n = min(len(real_arr), len(fake_arr))
+        x = real_arr[:n].reshape(n, -1)
+        y = fake_arr[:n].reshape(n, -1)
+        x = x - x.mean(axis=1, keepdims=True)
+        y = y - y.mean(axis=1, keepdims=True)
+        denom = np.sqrt((x**2).sum(axis=1) * (y**2).sum(axis=1))
+        valid = denom > 1e-12
+        if not valid.any():
+            return 0.0
+        corr = (x * y).sum(axis=1)[valid] / denom[valid]
+        return float(np.mean(corr))
+
+
+class PrecisionRecall(BaseMetric):
+    """Precision, recall, density and coverage for synthetic ECG.
+
+    Args:
+        name: Metric key used in reports.
+        nearest_k: Number of nearest neighbours used by PRDC.
+        max_samples: Maximum number of windows compared.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Kynkäänniemi, T., Karras, T., Laine, S., Lehtinen, J., & Aila, T.
+        (2019). Improved precision and recall metric for assessing generative
+        models. *NeurIPS 2019*. https://arxiv.org/abs/1904.06991
+        Naeem, M. F., Oh, S. J., Uh, Y., Choi, Y., & Yoo, J. (2020).
+        Reliable fidelity and diversity metrics for generative models.
+        *ICML 2020*. https://arxiv.org/abs/2002.09797
+        https://github.com/clovaai/generative-evaluation-prdc
+    """
+
+    def __init__(
+        self,
+        name: str = "precision_recall",
+        nearest_k: int = 5,
+        max_samples: int = 500,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the PRDC metric.
+
+        Args:
+            name: Metric key used in reports.
+            nearest_k: Number of nearest neighbours used by PRDC.
+            max_samples: Maximum number of windows compared.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, nearest_k=nearest_k, **kwargs)
+        self.nearest_k = int(nearest_k)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(self, real: Any, fake: Any) -> dict[str, float]:
+        """Compute the four PRDC manifold statistics.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+
+        Returns:
+            Dictionary with ``precision``, ``recall``, ``density`` and
+            ``coverage``.
+
+        Raises:
+            ValueError: If fewer than ``nearest_k + 1`` samples are available.
+        """
+        from sklearn.neighbors import NearestNeighbors
+
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=self.max_samples, seed=self.seed
+        )
+        x = flatten_samples(real_arr)
+        y = flatten_samples(fake_arr)
+        if min(len(x), len(y)) <= self.nearest_k:
+            raise ValueError(
+                f"PRDC needs more than nearest_k={self.nearest_k} samples"
+            )
+
+        real_nn = NearestNeighbors(n_neighbors=self.nearest_k + 1).fit(x)
+        fake_nn = NearestNeighbors(n_neighbors=self.nearest_k + 1).fit(y)
+        real_dist = real_nn.kneighbors(x, return_distance=True)[0][:, -1]
+        fake_dist = fake_nn.kneighbors(y, return_distance=True)[0][:, -1]
+        dist_real_fake = NearestNeighbors(n_neighbors=1).fit(x).kneighbors(
+            y, return_distance=True
+        )[0][:, 0]
+
+        # ``dist_real_fake`` has shape (N_fake, N_real).
+        inside_real_ball = dist_real_fake < real_dist[np.newaxis, :]
+        inside_fake_ball = dist_real_fake < fake_dist[:, np.newaxis]
+        precision = float(inside_real_ball.any(axis=1).mean())
+        recall = float(inside_fake_ball.any(axis=0).mean())
+        density = float((1.0 / self.nearest_k) * inside_real_ball.sum(axis=1).mean())
+        coverage = float((dist_real_fake.min(axis=0) < real_dist).mean())
+        return {
+            "precision": precision,
+            "recall": recall,
+            "density": density,
+            "coverage": coverage,
+        }

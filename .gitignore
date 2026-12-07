@@ -42,3 +42,5 @@ datasets/
 wandb/
 
 *data/
+*tests/
+*docs/

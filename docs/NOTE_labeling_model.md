@@ -18,4 +18,15 @@ Per-class sensitivity/recall, specificity, precision — đặc biệt nếu l�
 
  
 
+## Pre-processing
 
+* Tính khả nghịch (intertibility) cùa dữ liệu : có khả năng tái tao dữ liệu sau khi chuẩn hóa 
+
+
+
+
+
+soft-lbale: ResNet-1D | BiLTSM-CNN 
+padding: 
+  - đường đẳng điện
+  - hoặc không vượt quá đỉnh gây nhầm lẫn hình thái 

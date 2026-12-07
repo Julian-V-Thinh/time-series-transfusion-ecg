@@ -1,44 +1,381 @@
-from __future__ import annotations  
+"""Diversity metrics for synthetic ECG signals.
 
-import os 
+Diversity metrics ask whether a generative model produces a varied set of
+waveforms rather than memorising a small number of real examples.  The
+implementations follow the definitions used by TSGM and the PRDC literature,
+but are written with NumPy/scikit-learn so they can run without a Keras
+backend.
 
-import numpy as np 
+References
+----------
+Esteban, C., Hyland, S. L., & Rätsch, G. (2017). Real-valued (medical) time
+    series generation with recurrent conditional GANs.
+    https://arxiv.org/abs/1706.02633
+Inouye, T., Shinosaki, K., Sakamoto, H., Toi, S., Ukai, S., Iyama, A., ...
+    & Takeda, M. (1991). Quantification of EEG irregularity by use of the
+    entropy of the power spectrum. *Electroencephalography and Clinical
+    Neurophysiology*, 79(3), 204-210.
+    https://doi.org/10.1016/0013-4694(91)90138-T
+Kynkäänniemi, T., Karras, T., Laine, S., Lehtinen, J., & Aila, T. (2019).
+    Improved precision and recall metric for assessing generative models.
+    *NeurIPS 2019*. https://arxiv.org/abs/1904.06991
+Naeem, M. F., Oh, S. J., Uh, Y., Choi, Y., & Yoo, J. (2020). Reliable
+    fidelity and diversity metrics for generative models. *ICML 2020*.
+    https://arxiv.org/abs/2002.09797
+Shannon, C. E. (1948). A mathematical theory of communication. *Bell System
+    Technical Journal*, 27(3), 379-423.
+    https://doi.org/10.1002/j.1538-7305.1948.tb01338.x
+Thambawita, V. (2024). *ECGEN-Eval*.
+    https://github.com/vlbthambawita/ECGEN-Eval
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+import numpy as np
 
 from .metric import BaseMetric
-
-try:
-    os.environ.setdefault("KERAS_BACKEND", "torch")
-    import tsgm  # noqa: F401
-    from tsgm.metrics import (
-        DiscriminativeMetric,
-        EntropyMetric,
-        ShannonEntropyMetric,
-    )
-
-    discriminative_metric = DiscriminativeMetric()
-    spectral_entropy_metric = EntropyMetric()
-    shannon_entropy_metric = ShannonEntropyMetric()
-    AVAILABLE_TSGM = True
-except Exception:
-    discriminative_metric = spectral_entropy_metric = shannon_entropy_metric = pairwise_distance_metric = None
-    AVAILABLE_TSGM = False
+from .utils import (
+    as_3d,
+    as_labels,
+    as_pair,
+    flatten_samples,
+    shannon_entropy,
+    spectral_entropy,
+)
 
 
+class SpectralEntropy(BaseMetric):
+    """Spectral entropy of synthetic windows.
 
-class SpectralEntropy(BaseMetric): 
-    # 2. spectral entropy
-    # TSGM Framework 
-    
+    Spectral entropy quantifies how spread out the signal energy is over
+    frequency.  A model that collapses to a single morphology or to a pure
+    sinusoid receives a low score, while a model that reproduces the broadband
+    content of ECG receives a higher score.
+
+    Args:
+        name: Metric key used in reports.
+        fs: Sampling frequency in Hz.
+        channel: Channel used for the spectrum.
+        normalize: Whether to divide entropy by ``log(F)``.
+        max_samples: Maximum number of windows evaluated.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Inouye, T., et al. (1991). Quantification of EEG irregularity by use
+        of the entropy of the power spectrum.
+        https://doi.org/10.1016/0013-4694(91)90138-T
+        TSGM: Time Series Generative Modelling framework.
+        https://github.com/irenahan/tsgm
+    """
+
+    def __init__(
+        self,
+        name: str = "spectral_entropy",
+        fs: float = 360.0,
+        channel: int = 0,
+        normalize: bool = True,
+        max_samples: int = 500,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the spectral-entropy metric.
+
+        Args:
+            name: Metric key used in reports.
+            fs: Sampling frequency in Hz.
+            channel: Channel used for the spectrum.
+            normalize: Whether to divide entropy by ``log(F)``.
+            max_samples: Maximum number of windows evaluated.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, fs=fs, channel=channel, normalize=normalize, **kwargs)
+        self.fs = float(fs)
+        self.channel = int(channel)
+        self.normalize = bool(normalize)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(self, fake: Any, real: Optional[Any] = None) -> float:
+        """Compute mean spectral entropy of synthetic windows.
+
+        Args:
+            fake: Synthetic windows with shape ``(N, T, C)``.
+            real: Ignored.  Accepted so all metrics share a compatible
+                ``compute(real, fake)`` calling convention.
+
+        Returns:
+            Mean normalized spectral entropy.  Higher values indicate a more
+            broadband and diverse frequency content.
+        """
+        arr = as_3d(fake, "fake")
+        if len(arr) > self.max_samples:
+            rng = np.random.default_rng(self.seed)
+            arr = arr[rng.permutation(len(arr))[: self.max_samples]]
+        return spectral_entropy(
+            arr, fs=self.fs, channel=self.channel, normalize=self.normalize
+        )
+
+
 class ShannonEntropy(BaseMetric):
-    # 3. shannon entropy 
-    # TSGM Framework
+    """Shannon entropy over class labels.
+
+    Args:
+        name: Metric key used in reports.
+        normalize: Whether to divide entropy by ``log(number_of_classes)``.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Shannon, C. E. (1948). A mathematical theory of communication.
+        https://doi.org/10.1002/j.1538-7305.1948.tb01338.x
+        TSGM: Time Series Generative Modelling framework.
+        https://github.com/irenahan/tsgm
+    """
+
+    def __init__(
+        self,
+        name: str = "shannon_entropy",
+        normalize: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the Shannon-entropy metric.
+
+        Args:
+            name: Metric key used in reports.
+            normalize: Whether to divide entropy by ``log(number_of_classes)``.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, normalize=normalize, **kwargs)
+        self.normalize = bool(normalize)
+
+    def compute(self, labels: Any) -> float:
+        """Compute Shannon entropy over a label vector.
+
+        Args:
+            labels: Sparse or one-hot class labels.
+
+        Returns:
+            Shannon entropy in nats, optionally normalized to ``[0, 1]``.
+        """
+        return shannon_entropy(as_labels(labels), normalize=self.normalize)
+
 
 class DiscriminativeScore(BaseMetric):
-    # 1. discrimiantive score 
-    # TSGM Framework
+    """Accuracy of a classifier trained to distinguish real from synthetic.
+
+    A discriminative score close to ``0.5`` means the classifier cannot tell
+    the two sets apart, which is the desired outcome.  Scores close to ``1.0``
+    indicate that synthetic windows are easily distinguishable.
+
+    Args:
+        name: Metric key used in reports.
+        test_size: Fraction of the combined data held out for evaluation.
+        max_samples: Maximum number of windows sampled from each side.
+        seed: Seed controlling subsampling and the train/test split.
+        classifier: Optional scikit-learn compatible classifier factory.  It
+            must be callable with ``random_state=seed`` and implement
+            ``fit``/``predict``.  Defaults to logistic regression.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Esteban, C., Hyland, S. L., & Rätsch, G. (2017). Real-valued (medical)
+        time series generation with recurrent conditional GANs.
+        https://arxiv.org/abs/1706.02633
+        TSGM: Time Series Generative Modelling framework.
+        https://github.com/irenahan/tsgm
+    """
+
+    def __init__(
+        self,
+        name: str = "discriminative_score",
+        test_size: float = 0.3,
+        max_samples: int = 500,
+        seed: int = 42,
+        classifier: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the discriminative-score metric.
+
+        Args:
+            name: Metric key used in reports.
+            test_size: Fraction of the combined data held out for evaluation.
+            max_samples: Maximum number of windows sampled from each side.
+            seed: Seed controlling subsampling and the split.
+            classifier: Optional scikit-learn compatible classifier factory.
+            **kwargs: Extra configuration stored on the instance.
+
+        Raises:
+            ValueError: If ``test_size`` is not in ``(0, 1)``.
+        """
+        super().__init__(name, test_size=test_size, **kwargs)
+        if not 0.0 < test_size < 1.0:
+            raise ValueError("test_size must be in (0, 1)")
+        self.test_size = float(test_size)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+        self.classifier = classifier
+
+    def _make_classifier(self) -> Any:
+        """Create the default logistic-regression classifier.
+
+        Returns:
+            An unfitted scikit-learn estimator.
+        """
+        if self.classifier is not None:
+            try:
+                return self.classifier(random_state=self.seed)
+            except TypeError:
+                return self.classifier()
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        return make_pipeline(
+            StandardScaler(),
+            LogisticRegression(max_iter=1000, random_state=self.seed),
+        )
+
+    def compute(self, real: Any, fake: Any) -> float:
+        """Train a classifier and return its held-out accuracy.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+
+        Returns:
+            Held-out accuracy in ``[0, 1]``.  Values near ``0.5`` are better.
+
+        Raises:
+            ValueError: If too few samples are available for the split.
+        """
+        from sklearn.metrics import accuracy_score
+        from sklearn.model_selection import train_test_split
+
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=self.max_samples, seed=self.seed
+        )
+        n = min(len(real_arr), len(fake_arr))
+        if n < 4:
+            raise ValueError("DiscriminativeScore needs at least 4 samples per set")
+        x = np.concatenate(
+            [flatten_samples(real_arr[:n]), flatten_samples(fake_arr[:n])], axis=0
+        )
+        y = np.concatenate([np.ones(n), np.zeros(n)], axis=0)
+
+        # Collapse exact duplicate feature vectors before splitting.  When the
+        # synthetic set is a copy of the real set, every waveform occurs twice
+        # with opposite labels; without this step the classifier can memorise a
+        # label for a waveform in the training split and then meet an exact
+        # copy with the *opposite* label in the test split.  That artefact
+        # drives the score towards 0 even though the two sets are by
+        # construction indistinguishable.  For duplicates we keep one row with
+        # a random tie-broken label so the expected score is 0.5.
+        unique_x, inverse = np.unique(x, axis=0, return_inverse=True)
+        if len(unique_x) < len(x):
+            label_sums = np.zeros(len(unique_x), dtype=np.float64)
+            np.add.at(label_sums, inverse, y)
+            group_sizes = np.bincount(inverse, minlength=len(unique_x))
+            label_means = label_sums / group_sizes
+            rng = np.random.default_rng(self.seed)
+            resolved = (label_means > 0.5).astype(np.int64)
+            ties = np.isclose(label_means, 0.5)
+            if ties.any():
+                resolved[ties] = rng.integers(0, 2, size=int(ties.sum()))
+            x, y = unique_x, resolved
+
+        if len(np.unique(y)) < 2:
+            # Only one class remains; a classifier cannot distinguish the sets.
+            return 0.5
+        x_train, x_test, y_train, y_test = train_test_split(
+            x,
+            y,
+            test_size=self.test_size,
+            random_state=self.seed,
+            stratify=y,
+        )
+        model = self._make_classifier()
+        model.fit(x_train, y_train)
+        prediction = model.predict(x_test)
+        return float(accuracy_score(y_test, prediction))
+
 
 class DensityCoverage(BaseMetric):
-    # 4. coverage density 
-    # Refernce:  https://github.com/nicolassalvy/ClippedDensityCoverage/tree/main
+    """Density and coverage of the synthetic manifold.
 
+    Density measures how tightly synthetic samples fill the real manifold and
+    coverage measures the fraction of real samples that have a nearby
+    synthetic neighbour.
 
+    Args:
+        name: Metric key used in reports.
+        nearest_k: Number of nearest neighbours used to estimate radii.
+        max_samples: Maximum number of windows compared.
+        seed: Seed controlling subsampling.
+        **kwargs: Extra configuration stored on the instance.
+
+    References:
+        Naeem, M. F., Oh, S. J., Uh, Y., Choi, Y., & Yoo, J. (2020).
+        Reliable fidelity and diversity metrics for generative models.
+        *ICML 2020*. https://arxiv.org/abs/2002.09797
+        Salvy, N. *Clipped Density Coverage*.
+        https://github.com/nicolassalvy/ClippedDensityCoverage
+    """
+
+    def __init__(
+        self,
+        name: str = "density_coverage",
+        nearest_k: int = 5,
+        max_samples: int = 500,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        """Configure the density/coverage metric.
+
+        Args:
+            name: Metric key used in reports.
+            nearest_k: Number of nearest neighbours used to estimate radii.
+            max_samples: Maximum number of windows compared.
+            seed: Seed controlling subsampling.
+            **kwargs: Extra configuration stored on the instance.
+        """
+        super().__init__(name, nearest_k=nearest_k, **kwargs)
+        self.nearest_k = int(nearest_k)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(self, real: Any, fake: Any) -> dict[str, float]:
+        """Compute density and coverage.
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+
+        Returns:
+            Dictionary with ``density`` and ``coverage``.
+
+        Raises:
+            ValueError: If fewer than ``nearest_k + 1`` samples are available.
+        """
+        from sklearn.neighbors import NearestNeighbors
+
+        real_arr, fake_arr = as_pair(
+            real, fake, max_samples=self.max_samples, seed=self.seed
+        )
+        x = flatten_samples(real_arr)
+        y = flatten_samples(fake_arr)
+        if min(len(x), len(y)) <= self.nearest_k:
+            raise ValueError(
+                f"DensityCoverage needs more than nearest_k={self.nearest_k} samples"
+            )
+        real_nn = NearestNeighbors(n_neighbors=self.nearest_k + 1).fit(x)
+        real_radius = real_nn.kneighbors(x, return_distance=True)[0][:, -1]
+        dist_fake_real = NearestNeighbors(n_neighbors=1).fit(x).kneighbors(
+            y, return_distance=True
+        )[0][:, 0]
+        inside = dist_fake_real[:, np.newaxis] < real_radius[np.newaxis, :]
+        density = float((1.0 / self.nearest_k) * inside.sum(axis=1).mean())
+        coverage = float((dist_fake_real < real_radius).mean())
+        return {"density": density, "coverage": coverage}

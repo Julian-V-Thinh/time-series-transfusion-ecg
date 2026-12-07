@@ -81,10 +81,12 @@ def main() -> None:
             "shape_ok": list(pred.shape) == list(batch.shape) and generated.shape[-1] == batch.shape[-1],
         },
     }
+    # TODO: generate some samples for report when final training 
     write_json(out_dir / "train_skeleton_report.json", report)
     torch.save({"model_state_dict": model.state_dict(), "note": "skeleton only"}, out_dir / "skeleton_ckpt.pt")
     print(f"[train-skeleton] input={tuple(batch.shape)} pred={tuple(pred.shape)} gen={tuple(generated.shape)} loss={loss.item():.6f}")
     print(f"[train-skeleton] report={out_dir / 'train_skeleton_report.json'}")
+
 
 
 if __name__ == "__main__":

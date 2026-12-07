@@ -1,0 +1,6 @@
+fed:
+  backbone: ecgfounder
+  model_repo: PKUDigitalHealth/ECGFounder
+  model_revision: "<commit_hash>"
+  batch_size: 32
+  device: cuda

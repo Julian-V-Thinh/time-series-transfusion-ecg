@@ -1,3 +1,12 @@
+"""
+hình ảnh: original data -> sau khi lọc nhiễu -> sau khi chuẩn hóa 
+
+
+"""
+
+
+
+
 # from __future__ import annotations
 #
 # import argparse
