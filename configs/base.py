@@ -4,18 +4,18 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 ds1 = [
-    "101",
-    "106",
-    "108",
-    "109",
-    "112",
-    "114",
-    "115",
-    "116",
-    "118",
-    "119",
-    "122",
-    "124",
+    # "101",
+    # "106",
+    # "108",
+    # "109",
+    # "112",
+    # "114",
+    # "115",
+    # "116",
+    # "118",
+    # "119",
+    # "122",
+    # "124",
     "201",
     "203",
     "205",
@@ -29,15 +29,15 @@ ds1 = [
 ]
 
 ds2 = [
-    "100",
-    "103",
-    "105",
-    "111",
-    "113",
-    "117",
-    "121",
-    "123",
-    "200",
+    # "100",
+    # "103",
+    # "105",
+    # "111",
+    # "113",
+    # "117",
+    # "121",
+    # "123",
+    # "200",
     "202",
     "210",
     "212",
@@ -250,78 +250,4 @@ def check_leakage_data(split: DatasetSplit | Mapping[str, Sequence[str]], record
     return True
 
 
-def check_smoke_leakage_data(split: DatasetSplit | Mapping[str, Sequence[str]], record_to_patient: Mapping[str, str] | None = None) -> bool:
-    mapping = RECORD_TO_PATIENT if record_to_patient is None else record_to_patient
-    ds = split if isinstance(split, DatasetSplit) else DatasetSplit(
-        train=_normalize_records(split["train"]),
-        val=_normalize_records(split["val"]),
-        test=_normalize_records(split["test"]),
-    )
-    _assert_smoke_no_leakage(ds, mapping)
-    return True
 
-
-def build_smoke_split(records: Sequence[str], record_to_patient: Mapping[str, str] | None = None) -> DatasetSplit:
-    """Build a small smoke split from selected records while preserving patient grouping.
-
-    This is for smoke tests only; it does not satisfy the 22/4/17 production contract.
-    """
-    mapping = RECORD_TO_PATIENT if record_to_patient is None else record_to_patient
-    ordered: list[str] = []
-    for record in records:
-        rec = str(record)
-        if rec not in ordered:
-            ordered.append(rec)
-
-    groups: list[list[str]] = []
-    seen_patients: set[str] = set()
-    for record in ordered:
-        patient = get_patient_id(record, mapping)
-        if patient in seen_patients:
-            continue
-        seen_patients.add(patient)
-        group = [r for r, p in mapping.items() if p == patient and r in ordered]
-        group.sort()
-        groups.append(group)
-
-    flattened = [r for group in groups for r in group]
-    if len(flattened) < 3:
-        raise ValueError("Smoke split needs at least 3 records")
-
-    n_test = 1 if len(flattened) < 5 else 2
-    n_val = 1 if len(flattened) < 6 else 2
-    test = tuple(flattened[-n_test:])
-    val = tuple(flattened[-(n_test + n_val):-n_test])
-    train = tuple(flattened[: -(n_test + n_val)])
-    if not train:
-        raise ValueError("Smoke split produced empty train set")
-
-    smoke = DatasetSplit(train=train, val=val, test=test)
-    _assert_smoke_no_leakage(smoke, mapping)
-    return smoke
-
-
-def _assert_smoke_no_leakage(split: DatasetSplit, record_to_patient: Mapping[str, str]) -> None:
-    split_map = split.as_dict()
-    all_records: list[str] = []
-    for records in split_map.values():
-        all_records.extend(records)
-    if len(all_records) != len(set(all_records)):
-        duplicates = sorted({r for r in all_records if all_records.count(r) > 1})
-        raise ValueError(f"Record overlap across smoke splits: {duplicates}")
-    patient_to_split: dict[str, str] = {}
-    for split_name, records in split_map.items():
-        for record in records:
-            patient = get_patient_id(record, record_to_patient)
-            if patient in patient_to_split and patient_to_split[patient] != split_name:
-                raise ValueError(
-                    f"Patient leakage in smoke split: {patient} appears in {patient_to_split[patient]} and {split_name}"
-                )
-            patient_to_split[patient] = split_name
-    if "201" in all_records or "202" in all_records:
-        if not ("201" in all_records and "202" in all_records):
-            raise ValueError("Smoke split must include both 201 and 202 when either is selected")
-        split_201 = next(name for name, recs in split_map.items() if "201" in recs)
-        split_202 = next(name for name, recs in split_map.items() if "202" in recs)
-        if split_201 != split_202:
-            raise ValueError("Records 201 and 202 must be in the same smoke split")

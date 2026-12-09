@@ -1,7 +1,15 @@
 """
 hình ảnh: original data -> sau khi lọc nhiễu -> sau khi chuẩn hóa 
 
-
+Minh chứng cần chuẩn bị 
+Ảnh so sánh fixed segment và adaptive segment 
+Ảnh ECG thật và sinh cạnh nhau (cùng nhãn).
+Đường cong loss khi huấn luyện.
+Bảng metric chất lượng so với baseline.
+Bảng downstream: thật-only vs thật+sinh ở các tỉ lệ, kèm ± độ lệch chuẩn.
+Biểu đồ hiệu năng theo tỉ lệ dữ liệu sinh, và theo từng lớp (đặc biệt lớp hiếm).
+Ma trận nhầm lẫn trước và sau tăng cường.
+Bảng ablation và bảng cấu hình để tái lập.
 """
 
 

@@ -14,9 +14,7 @@ except Exception:  # pragma: no cover - optional at import time
 
 from configs.base import beat_symbols
 
-# Input length expected by BeatCNN
 M = 512
-
 # 12 valid-beat (VB) alternatives + 12 non-valid-beat (NVB) alternatives.
 # VB: windows that keep the R-peak centered/near-centered.
 # NVB: windows shifted so the beat is misaligned (used as negative examples).

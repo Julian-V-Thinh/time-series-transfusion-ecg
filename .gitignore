@@ -44,3 +44,5 @@ wandb/
 *data/
 *tests/
 *docs/
+configs/hardware/
+*.sh

@@ -15,7 +15,7 @@ from configs import (
     build_dataset_split,
     check_leakage_data,
 )
-from src.data.processing.preprocess import PreprocessConfig, preprocess_record
+from src.data.processing.preprocessing import PreprocessConfig, preprocess_record
 from src.data.segmentation.windowing.fiwin import HardFixedWindowing
 from src.utils.utils import load_raw_record
 

@@ -7,6 +7,11 @@ from typing import Any
 import numpy as np
 import torch
 
+# channel_first = True
+# if  channel_first :
+#     lead  = leads[0]
+
+
 def load_raw_record(
     data_dir: str,
     rec_id: str,

@@ -33,7 +33,7 @@ if str(ROOT) not in sys.path:
 
 from configs import SplitConfig, build_dataset_split, load_cfgs
 from src.data.loader.loader_gen import DataLoaderConfig, dataloader
-from src.data.processing.preprocess import PreprocessConfig
+from src.data.processing.preprocessing import PreprocessConfig
 from src.data.segmentation.seg_gen import (
     FixedWindowConfig,
     SegmentationConfig,
@@ -199,6 +199,17 @@ def split_dataset(
 
     Supports either explicit sample counts ``(n_train, n_val, n_test)`` or
     ratio-based splitting.
+
+
+####
+strict patient-disjoint
+split trước khi vào segmentation, Hai phương pháp segmentation sử dụng cùng split.
+
+De Chazal, P., O'Dwyer, M., & Reilly, R. B. (2004). Automatic classification of heartbeats using ECG morphology and heartbeat interval features. IEEE Transactions on Biomedical Engineering.
+ANSI/AAMI EC57:1998/(R)2008. Testing and Reporting Performance Results of Cardiac Rhythm and ST Segment Measurement Algorithms.
+A systematic review of ECG arrhythmia classification: embedded feasibility, adherence to standards, and fair evaluation (2026) — đặc biệt hữu ích vì đã phân tích trực tiếp vấn đề 201/202 trong split kinh điển.
+
+
     """
     n_total = len(dataset)
     if n_total == 0:
@@ -264,6 +275,71 @@ def save_checkpoint(
 
     Raises:
         ImportError: If PyTorch is not installed.
+
+
+????
+NOTE: ý tưởng 
+experiment_manifest.json:
+Dataset version và record split.
+Segmentation method, sequence length, stride.
+Preprocessing configuration.
+Model architecture và parameter count.
+Optimizer, scheduler, loss configuration.
+Random seed.
+Software versions và hardware.
+Evaluation protocol.
+
+last.pt	Resume training	Mỗi epoch
+best.pt	Model có validation performance tốt nhất	Khi cải thiện
+milestone_*.pt	Phân tích sự tiến triển của mô hình	Mỗi 1.000 epochs hoặc theo budget
+checkpoint = {
+    # Training progress
+    "epoch": epoch,
+    "global_step": global_step,
+    "best_metric": best_metric,
+
+    # Model
+    "model_state_dict": model.state_dict(),
+
+    # Optimization
+    "optimizer_state_dict": optimizer.state_dict(),
+    "scheduler_state_dict": scheduler.state_dict(),
+    "scaler_state_dict": scaler.state_dict() if scaler else None,
+
+    # EMA (if applicable)
+    "ema_state_dict": ema.state_dict() if ema else None,
+
+    # Random states
+    "torch_rng_state": torch.get_rng_state(),
+    "cuda_rng_state": (
+        torch.cuda.get_rng_state_all()
+        if torch.cuda.is_available() else None
+    ),
+    "numpy_rng_state": np.random.get_state(),
+    "python_rng_state": random.getstate(),
+
+    # Experiment metadata
+    "config": config,
+    "seed": seed,
+}
+
+### 
+
+
+Checkpoint: lựa chọn checkpoint như thế nào ? Vì không phải epoch và loss thấp là tốt nhất
+\[
+\boxed{
+\theta^*
+=
+\arg\min_{\theta_k}
+L_{\text{selection}}(D_{val},G_{\theta_k})
+}
+\]
+
+Fidelity: statistical, time-domain (morphology, RR interval, QRS duration, aplitude distribution, beat duration, temporal correlation, autcorrelation function), frequency -domain (PSD, spectral distance)
+Diversity: pairwise distance distribution, coverage, density, feature-space spread, nearest-neighbor statistics:  đánh giá toàn bộ dataset chứ không chỉ một vài sample
+
+
     """
     ckpt_path = Path(ckpt_path)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)

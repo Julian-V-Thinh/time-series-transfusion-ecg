@@ -50,6 +50,9 @@ from scipy.stats import ks_2samp
 _EPS = 1e-12
 
 
+## Chuyển signal về dạng dạng chung rồi mới tiến hành đánh giá: thời gian gốc, padding + mask, đơn vị biểu diễn 
+
+
 # ---------------------------------------------------------------------------
 # Array validation and sampling
 # ---------------------------------------------------------------------------
