@@ -29,10 +29,21 @@ def main() -> None:
     ds = ECGDataset(args.processed_dir, split=args.split, channel_first=True)
     print(f"[loader] split={args.split} n={len(ds)} seq_len={ds.seq_len} leads={ds.num_leads} adaptive={ds.is_adaptive}")
 
-    # Static batching (fixed segment)
-    static_loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, drop_last=False)
-    xb = next(iter(static_loader))
-    print(f"[loader/static] batch shape={tuple(xb.shape)} dtype={xb.dtype}")
+    # Static batching (fixed segment). Adaptive windows are ragged, so they go
+    # through the padding collate instead of torch's default stack collate.
+    if ds.is_adaptive:
+        static_loader = DataLoader(
+            ds, batch_size=args.batch_size, shuffle=False, drop_last=False, collate_fn=collate_pad
+        )
+        xb, lengths_batch = next(iter(static_loader))
+        print(
+            f"[loader/static] adaptive batch shape={tuple(xb.shape)} "
+            f"lengths={lengths_batch[:8].tolist()}..."
+        )
+    else:
+        static_loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, drop_last=False)
+        xb = next(iter(static_loader))
+        print(f"[loader/static] batch shape={tuple(xb.shape)} dtype={xb.dtype}")
 
     # Group-aware static batching (adaptive segment use-case; works on fixed too)
     lengths = ds.get_lengths()

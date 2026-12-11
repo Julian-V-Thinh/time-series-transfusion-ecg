@@ -1488,3 +1488,5 @@ class GaussianDiffusion1D(nn.Module):
 
         # img = normalize_to_neg_one_to_one(img)
         return self.p_losses(img, t, *args, **kwargs)
+
+

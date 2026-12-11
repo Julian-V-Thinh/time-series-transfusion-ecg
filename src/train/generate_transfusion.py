@@ -42,6 +42,7 @@ from src.data.segmentation.seg_gen import (
 from src.evaluation.evl_gen import evaluate_training_step
 from src.models.transfusion import GaussianDiffusion1D, TransEncoder
 from src.utils.logging_utils import log
+from src.utils.utils import DEFAULT_LEAD_NAME
 
 
 class GracefulKiller:
@@ -133,7 +134,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stride", default=512, type=int)
     parser.add_argument("--features", default=1, type=int)
     parser.add_argument("--fs", default=360.0, type=float)
-    parser.add_argument("--lead", default=0, type=int)
+    parser.add_argument(
+        "--lead",
+        default=DEFAULT_LEAD_NAME,
+        type=str,
+        help="Lead index or name used when generating fixed segmentation (default: MLII)",
+    )
     parser.add_argument("--lr", default=1e-4, type=float)
     parser.add_argument("--log_every", default=10, type=int)
     parser.add_argument("--eval_every", default=50, type=int)

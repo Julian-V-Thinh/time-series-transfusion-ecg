@@ -13,8 +13,6 @@ Bảng ablation và bảng cấu hình để tái lập.
 """
 
 
-
-
 # from __future__ import annotations
 #
 # import argparse

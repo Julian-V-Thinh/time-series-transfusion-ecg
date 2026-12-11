@@ -10,19 +10,14 @@ from .base import BaseWindower
 class HardFixedWindowing(BaseWindower):
 
     def __init__(self, seq_len: int, stride: int):
-
         """Initialize the window length and stride.
 
 
         Args:
-
-        seq_len: Number of samples in each window.
-
-        stride: Sample offset between consecutive windows.
-
+            seq_len: Number of samples in each window.
+            stride: Sample offset between consecutive windows.
 
         Raises:
-
         ValueError: If ``seq_len`` or ``stride`` is not positive.
 
         """
@@ -35,29 +30,20 @@ class HardFixedWindowing(BaseWindower):
 
         self.stride = int(stride)
 
-
     def apply(
-
-    self,
-
-    signals: np.ndarray,
-
+        self,
+        signals: np.ndarray,
     ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
-
         """Cut a record into consecutive fixed-length windows.
 
 
         Args:
-
-        signals: Record with shape ``(T, leads)``.
-
+            signals: Record with shape ``(T, leads)``.
 
         Returns:
-
-        A pair ``(windows, spans)`` with stacked ``(N, seq_len, leads)``
+            A pair ``(windows, spans)`` with stacked ``(N, seq_len, leads)``
 
         windows and their half-open sample spans. Empty windows are
-
         returned when the record is shorter than ``seq_len``.
 
         """
@@ -68,24 +54,21 @@ class HardFixedWindowing(BaseWindower):
 
             return np.empty((0, self.seq_len, leads), dtype=np.float32), []
 
-
         spans = [
-
-        (start, start + self.seq_len)
-
-        for start in range(0, total - self.seq_len + 1, self.stride)
-
+            (start, start + self.seq_len)
+            for start in range(0, total - self.seq_len + 1, self.stride)
         ]
 
         windows = np.stack(
-
-        [signals[start:end] for start, end in spans],
-
-        axis=0,
-
+            [signals[start:end] for start, end in spans],
+            axis=0,
         ).astype(np.float32)
 
         return windows, spans
+
+
+
+
 def compute_matched_stride(
     records_lengths: Sequence[int],
     records_r_peaks: Sequence[np.ndarray],
@@ -134,6 +117,8 @@ def compute_matched_stride(
     estimated_stride = int(round(sum(valid_spans_lengths) / denominator))
 
     return max(1, estimated_stride)
+
+
 class RPeakAlignedWindowing(BaseWindower):
     """Cut a preprocessed ECG record into fixed-length windows aligned to R-peaks."""
 
@@ -165,11 +150,11 @@ class RPeakAlignedWindowing(BaseWindower):
         self.r_peak_offset = int(r_peak_offset)
         self.step_beats = int(step_beats)
 
-def apply(
-    self,
-    signals: np.ndarray,
-    r_peaks: np.ndarray,
-) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+    def apply(
+        self,
+        signals: np.ndarray,
+        r_peaks: np.ndarray,
+    ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
         """Cut a record into consecutive R-peak-aligned fixed-length windows.
 
         Args:

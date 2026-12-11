@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import random
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -11,26 +13,101 @@ import torch
 # if  channel_first :
 #     lead  = leads[0]
 
+DEFAULT_LEAD_NAME = "MLII"
+
+
+@dataclass(frozen=True)
+class LeadSelection:
+    """Resolved single-lead selection for one record.
+
+    ``requested`` keeps the original selector so traces can distinguish an
+    explicit choice from the default, while ``fallback`` records whether MLII
+    was absent and the first available lead was used instead.
+    """
+
+    index: int
+    name: str
+    requested: int | str
+    fallback: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "lead": int(self.index),
+            "lead_index": int(self.index),
+            "lead_name": str(self.name),
+            "lead_requested": self.requested,
+            "lead_fallback": bool(self.fallback),
+        }
+
+
+def resolve_lead(
+    lead_names: Sequence[str],
+    lead: int | str,
+    *,
+    allow_fallback: bool = False,
+) -> LeadSelection:
+    """Resolve a lead index or name against one record's ordered lead names.
+
+    MIT-BIH records do not share a fixed lead order (for example record 114 is
+    ``["V5", "MLII"]`` while record 100 is ``["MLII", "V5"]``), so a name must be
+    resolved per record.  String selectors are matched case-insensitively;
+    numeric strings are accepted as indices.
+
+    When ``allow_fallback`` is true and the default lead ``"MLII"`` is absent
+    (records 102 and 104), the first available lead is selected and
+    ``fallback=True`` is recorded.  Any other missing lead raises ``ValueError``.
+    """
+    names = [str(name) for name in lead_names]
+    if not names:
+        raise ValueError("Record has no leads to select from")
+
+    if isinstance(lead, str):
+        target = lead.strip()
+        upper = target.upper()
+        for idx, name in enumerate(names):
+            if name.strip().upper() == upper:
+                return LeadSelection(idx, name, lead)
+        if upper.lstrip("+-").isdigit():
+            return resolve_lead(names, int(target), allow_fallback=allow_fallback)
+        if allow_fallback and upper == DEFAULT_LEAD_NAME.upper():
+            return LeadSelection(0, names[0], lead, fallback=True)
+        raise ValueError(f"Lead {lead!r} not found in record; available leads: {names}")
+
+    idx = int(lead)
+    if idx < 0:
+        idx += len(names)
+    if not (0 <= idx < len(names)):
+        raise ValueError(
+            f"Lead index {lead} out of range for record with {len(names)} lead(s)"
+        )
+    return LeadSelection(idx, names[idx], lead)
+
 
 def load_raw_record(
     data_dir: str,
     rec_id: str,
     dataset_name: str = "mitdb",
-    leads: Optional[List[int]] = None,
-) -> Tuple[np.ndarray, List[str]]:
+    leads: Sequence[int | str] | None = None,
+    *,
+    lead_fallback: bool = False,
+) -> tuple[np.ndarray, list[str]]:
     """Read one raw record and return its signals and lead names.
 
     Args:
         data_dir: Directory containing the record files.
         rec_id: Record identifier without a file extension.
         dataset_name: Dataset reader to use; only ``"mitdb"`` is supported.
-        leads: Optional lead indices to select from the record.
+        leads: Optional lead selectors (indices or names) to keep.  Names are
+            resolved against each record's own ``sig_name`` order.
+        lead_fallback: Allow an MLII->first-lead fallback for records that lack
+            the default MLII lead.  See :func:`resolve_lead`.
 
     Returns:
-        Tuple of signals with shape ``(T, leads)`` and ordered lead names.
+        Tuple of signals with shape ``(T, leads)`` and ordered selected names.
 
     Raises:
-        ValueError: If no reader is defined for ``dataset_name``.
+        ValueError: If no reader is defined for ``dataset_name`` or a requested
+            lead cannot be resolved.
     """
     if dataset_name == "mitdb":
         import wfdb
@@ -43,18 +120,25 @@ def load_raw_record(
         raise ValueError(f"No reader is defined for dataset '{dataset_name}'.")
 
     if leads is not None:
-        signals = signals[:, leads]
-        lead_names = [lead_names[i] for i in leads]
+        selections = [
+            resolve_lead(lead_names, lead, allow_fallback=lead_fallback) for lead in leads
+        ]
+        indices = [selection.index for selection in selections]
+        signals = signals[:, indices]
+        lead_names = [selection.name for selection in selections]
 
     return signals, lead_names
 
-def load_record_with_ann(rec_id: str, data_dir: str, channel: int = 0):
+
+def load_record_with_ann(
+    rec_id: str, data_dir: str, channel: int | str = DEFAULT_LEAD_NAME
+):
     """Read one WFDB record and the critical points of its beat annotations.
 
     Args:
         rec_id: Record identifier, for example ``"100"``.
         data_dir: Directory containing the WFDB record files.
-        channel: Index of the signal column to read.
+        channel: Lead index or name to read (default: MLII, resolved per record).
 
     Returns:
         A tuple ``(signal, critical_points)`` where ``signal`` is a float32
@@ -70,7 +154,8 @@ def load_record_with_ann(rec_id: str, data_dir: str, channel: int = 0):
     path = f"{data_dir}/{rec_id}"
     rec = wfdb.rdrecord(path)
     ann = wfdb.rdann(path, "atr")
-    sig = rec.p_signal[:, channel].astype(np.float32)
+    selection = resolve_lead(rec.sig_name, channel, allow_fallback=True)
+    sig = rec.p_signal[:, selection.index].astype(np.float32)
     cps = np.array(
         [s for s, sym in zip(ann.sample, ann.symbol) if sym in beat_symbols],
         dtype=np.int64,
@@ -80,9 +165,9 @@ def load_record_with_ann(rec_id: str, data_dir: str, channel: int = 0):
 
 def shuffle_with_trace(
     data: np.ndarray,
-    trace: List[Dict[str, Any]],
+    trace: list[dict[str, Any]],
     seed: int = 42,
-) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
     """Shuffle data in place and rewrite ``segment_idx`` in the matching trace.
 
     Args:
@@ -121,20 +206,24 @@ def extract_beats_from_record(
     lowcut: float = 0.5,
     highcut: float = 40.0,
     order: int = 2,
+    lead: int | str = DEFAULT_LEAD_NAME,
 ) -> tuple[list[np.ndarray], list[int]]:
     """Read one record and extract fixed-length beat windows with AAMI labels.
 
-    Defaults to single-channel (channel 0), per-record processing.
+    Defaults to single-channel MLII (resolved by name per record, with a
+    first-lead fallback on records that do not contain MLII), per-record
+    processing.
     """
     import wfdb
 
     from configs import AAMI_MAP
     from src.data.processing.preprocess import bandpass_filter
 
-    record = wfdb.rdrecord(record_path, channels=[0])
+    record = wfdb.rdrecord(record_path)
     annotation = wfdb.rdann(record_path, "atr")
+    selection = resolve_lead(record.sig_name, lead, allow_fallback=True)
 
-    signal = record.p_signal.astype(np.float32)
+    signal = record.p_signal[:, [selection.index]].astype(np.float32)
     filtered = bandpass_filter(signal=signal, lowcut=lowcut, highcut=highcut, fs=fs, order=order)
     filtered = filtered[:, 0].astype(np.float32)
 

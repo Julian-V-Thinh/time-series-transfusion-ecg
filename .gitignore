@@ -35,7 +35,6 @@ artifacts/
 notebooks/
 wandb/
 datasets/
-/data/
 *.pt
 *.pth
 *.ckpt
@@ -44,5 +43,10 @@ wandb/
 *data/
 *tests/
 *docs/
-configs/hardware/
 *.sh
+
+# The broad patterns above also match project source folders. Keep the real
+# code and documentation trackable while still ignoring external data dirs.
+!src/data/
+!tests/
+!docs/

@@ -5,9 +5,10 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_RAW_DIR = ROOT / "1_data" / "mitbih"
+DEFAULT_RAW_DIR = ROOT / "data" / "mitbih"
 DEFAULT_PROCESSED_DIR = ROOT / "artifacts" / "data" / "processed" / "real" / "mitdb"
 DEFAULT_RUN_DIR = ROOT / "artifacts" / "runs" / "stage_smoke"
+DEFAULT_ARTIFACT_DIR = ROOT / "artifacts"
 
 
 def ensure_dir(path: Path) -> Path:

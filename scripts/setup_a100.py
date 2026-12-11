@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """
-
-Chạy (trong terminal Colab hoặc cell notebook):
     python setup_a100.py                  # setup chuẩn
     python setup_a100.py --flash-attn     # thêm flash-attn (build lâu 5-15 phút)
     python setup_a100.py --force          # bỏ qua check "phải là A100"
@@ -10,6 +8,26 @@ Chạy (trong terminal Colab hoặc cell notebook):
 Sau khi xong:
     source /content/.venv/bin/activate && source /content/.venv/train_env.sh
     hoặc: /content/.venv/bin/python train.py
+
+
+hardware:
+  tier: high
+  accelerator: A100
+  min_vram_gb: 40
+
+training:
+  precision: bf16
+  batch_size: 128
+  gradient_accumulation_steps: 1
+  num_workers: 8
+  pin_memory: true
+  persistent_workers: true
+
+runtime:
+  checkpoint_interval: 5
+  evaluation_interval: 5
+
+
 """
 import argparse
 import os

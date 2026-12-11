@@ -13,6 +13,7 @@ except Exception:  # pragma: no cover - optional at import time
     wfdb = None
 
 from configs.base import beat_symbols
+from src.utils.utils import DEFAULT_LEAD_NAME, resolve_lead
 
 M = 512
 # 12 valid-beat (VB) alternatives + 12 non-valid-beat (NVB) alternatives.
@@ -113,11 +114,14 @@ def load_record(
     record: str,
     bandpass: bool = True,
     fs: float = 360.0,
+    lead: int | str = DEFAULT_LEAD_NAME,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Load one MIT-BIH record and return (signal_1d, beat_center_points).
 
-    Signal is bandpass-filtered (0.5-40 Hz) and min-max scaled to [0,1] per record.
-    Center points are R-peak sample indices from beat annotations.
+    Signal is a single lead (default MLII, resolved by name per record because
+    MIT-BIH lead order varies), bandpass-filtered (0.5-40 Hz) and min-max scaled
+    to [0,1] per record.  Center points are R-peak sample indices from beat
+    annotations.
     """
     if wfdb is None:
         raise ImportError("wfdb is required to load MIT-BIH records")
@@ -126,7 +130,8 @@ def load_record(
 
     rec_path = str(Path(data_dir) / str(record))
     rec = wfdb.rdrecord(rec_path)
-    sig = np.asarray(rec.p_signal[:, 0], dtype=np.float32)  # MLII
+    selection = resolve_lead(rec.sig_name, lead, allow_fallback=True)
+    sig = np.asarray(rec.p_signal[:, selection.index], dtype=np.float32)
 
     if bandpass:
         nyq = fs / 2.0
@@ -151,13 +156,14 @@ def load_all(
     records: Iterable[str],
     bandpass: bool = True,
     fs: float = 360.0,
+    lead: int | str = DEFAULT_LEAD_NAME,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     """Load multiple records into dict[record] = (signal, center_points)."""
     data: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
     for r in records:
         r = str(r)
         try:
-            data[r] = load_record(data_dir, r, bandpass=bandpass, fs=fs)
+            data[r] = load_record(data_dir, r, bandpass=bandpass, fs=fs, lead=lead)
         except Exception as e:
             print(f"[load_all] skip record {r}: {e}")
     return data

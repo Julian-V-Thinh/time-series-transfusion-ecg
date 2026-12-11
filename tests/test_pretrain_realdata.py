@@ -13,13 +13,26 @@ from configs import (
     build_dataset_split,
     check_leakage_data,
 )
-from src.data.loader.loader_gen import ECGDataset, ECGGroupAwareBatchSampler, collate_pad
-from src.data.processing.preprocess import Normalizer, PreprocessConfig, bandpass_filter, preprocess_record
-from src.data.segmentation.seg_gen import FixedWindowConfig, SegmentationConfig, run_fixed_segmentation
-from src.utils.utils import load_raw_record
+from src.data.loader.loader_gen import (
+    ECGDataset,
+    ECGGroupAwareBatchSampler,
+    collate_pad,
+)
+from src.data.processing.preprocess import (
+    Normalizer,
+    PreprocessConfig,
+    bandpass_filter,
+    preprocess_record,
+)
+from src.data.segmentation.seg_gen import (
+    FixedWindowConfig,
+    SegmentationConfig,
+    run_fixed_segmentation,
+)
+from src.utils.utils import DEFAULT_LEAD_NAME, load_raw_record
 
 ROOT = Path(__file__).resolve().parents[1]
-RAW_DIR = ROOT / "1_data" / "mitbih"
+RAW_DIR = ROOT / "data" / "mitbih"
 
 
 def test_inter_patient_split_no_leakage():
@@ -57,7 +70,9 @@ def test_real_signal_integrity_and_filter():
     sample_records = ["100", "101", "201", "202", "234"]
     cfg = PreprocessConfig(fs=360.0)
     for rec_id in sample_records:
-        signal, lead_names = load_raw_record(str(RAW_DIR), rec_id, dataset_name="mitdb", leads=[0])
+        signal, lead_names = load_raw_record(
+            str(RAW_DIR), rec_id, dataset_name="mitdb", leads=[DEFAULT_LEAD_NAME]
+        )
         arr = np.asarray(signal)
         assert arr.ndim == 2 and arr.shape[1] == 1
         assert arr.shape[0] > 360 * 60  # at least 1 minute
@@ -80,7 +95,7 @@ def test_real_signal_integrity_and_filter():
         assert norm.shape == arr.shape
         assert norm.dtype == np.float32
         assert np.isfinite(norm).all()
-        assert stats.method == "robust_zscore"
+        assert stats.method == "zscore"
         assert stats.std > 0
 
 
@@ -93,7 +108,9 @@ def test_normalizer_fit_only_on_train_no_leakage():
     def concat_records(recs):
         xs = []
         for r in recs:
-            sig, _ = load_raw_record(str(RAW_DIR), r, dataset_name="mitdb", leads=[0])
+            sig, _ = load_raw_record(
+                str(RAW_DIR), r, dataset_name="mitdb", leads=[DEFAULT_LEAD_NAME]
+            )
             xs.append(np.asarray(sig, dtype=np.float32))
         return np.concatenate(xs, axis=0)
 
@@ -131,7 +148,6 @@ def test_fixed_segmentation_and_loader_contract(tmp_path: Path):
         split=split,
         preprocess=PreprocessConfig(fs=360.0),
         windowing=FixedWindowConfig(seq_len=512, stride=512),
-        lead=0,
         dataset_name="mitdb",
         data_source="real",
         smoke=True,
