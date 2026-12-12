@@ -28,14 +28,18 @@ import numpy as np
 import torch
 
 from .metrics.clinical_validity import ClinicalIntervals
-from .metrics.diversity import SpectralEntropy
+from .metrics.diversity import DensityCoverage, DiscriminativeScore, SpectralEntropy
 from .metrics.fidelity import (
     ACF,
+    DTW,
+    FED,
     FFTMAE,
     MMD,
     PSD,
     RMSE,
     ContextFID,
+    PearsonCorrelation,
+    PrecisionRecall,
 )
 from .metrics.mathematical_primitives import KSTest
 from .metrics.utils import flatten_metrics
@@ -174,11 +178,18 @@ def compute_generation_metrics(
     context_fid_metric: Optional[ContextFID] = None,
     fit_context_fid: bool = False,
     context_fid_iters: int = 30,
+    fed_checkpoint: Optional[str | Path] = None,
+    fed_metric: Optional[FED] = None,
     clinical_max_samples: int = 50,
     max_samples: int = 250,
     seed: int = 42,
+    include_pearson: bool = True,
+    include_prdc: bool = True,
+    include_density_coverage: bool = True,
+    include_discriminative: bool = True,
+    include_dtw: bool = False,
 ) -> dict[str, float]:
-    """Compute the fast generation metric suite.
+    """Compute the generation metric suite.
 
     Args:
         real: Real windows with shape ``(N, T, C)``.
@@ -191,14 +202,23 @@ def compute_generation_metrics(
             or fitted metric is supplied.
         context_fid_iters: Optimiser steps used when fitting Context-FID on
             the fly.
+        fed_checkpoint: Optional pretrained ECGFounder checkpoint for FED.
+            Defaults to ``artifacts/checkpoints/encoders/fed/1_lead_ECGFounder.pth``
+            when present.
+        fed_metric: Optional pre-loaded :class:`FED` instance.
         clinical_max_samples: Number of windows used for clinical statistics.
         max_samples: Maximum number of windows used by the fidelity metrics.
         seed: Seed forwarded to subsampling and Context-FID.
+        include_pearson: Whether to compute Pearson correlation (cheap).
+        include_prdc: Whether to compute PRDC precision/recall/density/coverage.
+        include_density_coverage: Whether to compute density and coverage.
+        include_discriminative: Whether to compute the discriminative score.
+        include_dtw: Whether to compute DTW (slow; requires ``dtw-python``).
 
     Returns:
         Flat dictionary mapping metric names to finite floats.  Nested metrics
         use ``"/"`` in their keys.  Context-FID is only included when it can
-        be computed.
+        be computed. Optional metrics are skipped when unavailable.
 
     Raises:
         ValueError: If the input arrays are empty or have incompatible shapes.
@@ -231,6 +251,45 @@ def compute_generation_metrics(
         ).compute(real_arr, fake_arr),
     }
 
+    if include_pearson:
+        metrics["pearson"] = PearsonCorrelation(max_samples=max_samples).compute(
+            real_arr, fake_arr
+        )
+
+    if include_prdc:
+        try:
+            metrics["prdc"] = PrecisionRecall(
+                max_samples=max_samples, seed=seed
+            ).compute(real_arr, fake_arr)
+        except Exception:
+            # PRDC depends on sklearn and enough samples; skip if unavailable.
+            pass
+
+    if include_density_coverage:
+        try:
+            metrics["density_coverage"] = DensityCoverage(
+                max_samples=max_samples, seed=seed
+            ).compute(real_arr, fake_arr)
+        except Exception:
+            pass
+
+    if include_discriminative:
+        try:
+            metrics["discriminative_score"] = DiscriminativeScore(
+                max_samples=max_samples, seed=seed
+            ).compute(real_arr, fake_arr)
+        except Exception:
+            pass
+
+    if include_dtw:
+        try:
+            metrics["dtw"] = DTW(max_samples=min(max_samples, 64)).compute(
+                real_arr, fake_arr
+            )
+        except Exception:
+            # dtw-python is optional.
+            pass
+
     if context_fid_metric is not None:
         metrics["context_fid"] = context_fid_metric.compute(real_arr, fake_arr)
     elif context_fid_checkpoint is not None:
@@ -246,6 +305,29 @@ def compute_generation_metrics(
             seed=seed, fit_iters=context_fid_iters, max_samples=max_samples
         )
         metrics["context_fid"] = encoder.compute(real_arr, fake_arr, fit=True)
+
+    # FED uses pretrained ECGFounder encoder (default: artifacts/checkpoints/encoders/fed/1_lead_ECGFounder.pth)
+    if fed_metric is not None:
+        try:
+            metrics["fed"] = fed_metric.compute(real_arr, fake_arr)
+        except Exception:
+            pass
+    else:
+        fed_ckpt = fed_checkpoint
+        if fed_ckpt is None:
+            default_fed = Path("artifacts/checkpoints/encoders/fed/1_lead_ECGFounder.pth")
+            if default_fed.exists():
+                fed_ckpt = default_fed
+        if fed_ckpt is not None:
+            try:
+                metrics["fed"] = FED(
+                    checkpoint=fed_ckpt,
+                    in_channels=int(real_arr.shape[2]),
+                    max_samples=max_samples,
+                    seed=seed,
+                ).compute(real_arr, fake_arr)
+            except Exception:
+                pass
 
     return flatten_metrics(metrics)
 
@@ -417,10 +499,17 @@ def evaluate_generation(
     context_fid_metric: Optional[ContextFID] = None,
     fit_context_fid: bool = True,
     context_fid_iters: int = 50,
+    fed_checkpoint: Optional[str | Path] = None,
+    fed_metric: Optional[FED] = None,
     max_samples: int = 250,
     save_visuals: bool = True,
     include_projection: bool = True,
     seed: int = 42,
+    include_dtw: bool = False,
+    include_prdc: bool = True,
+    include_density_coverage: bool = True,
+    include_discriminative: bool = True,
+    include_pearson: bool = True,
 ) -> dict[str, Any]:
     """Run the full post-training generation evaluation.
 
@@ -439,6 +528,11 @@ def evaluate_generation(
         save_visuals: Whether to write figures when ``output_dir`` is set.
         include_projection: Whether to include the PCA/t-SNE projection.
         seed: Seed used for subsampling and visualizations.
+        include_dtw: Whether to compute DTW (slow; requires ``dtw-python``).
+        include_prdc: Whether to compute PRDC precision/recall/density/coverage.
+        include_density_coverage: Whether to compute density and coverage.
+        include_discriminative: Whether to compute the discriminative score.
+        include_pearson: Whether to compute Pearson correlation.
 
     Returns:
         Dictionary with ``metrics`` (flat scalar values), ``artifacts``
@@ -458,8 +552,15 @@ def evaluate_generation(
         context_fid_metric=context_fid_metric,
         fit_context_fid=fit_context_fid,
         context_fid_iters=context_fid_iters,
+        fed_checkpoint=fed_checkpoint,
+        fed_metric=fed_metric,
         max_samples=max_samples,
         seed=seed,
+        include_dtw=include_dtw,
+        include_prdc=include_prdc,
+        include_density_coverage=include_density_coverage,
+        include_discriminative=include_discriminative,
+        include_pearson=include_pearson,
     )
 
     artifacts: list[str] = []

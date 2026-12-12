@@ -8,6 +8,8 @@ from configs import (
     DEFAULT_TEST_RECORDS,
     DEFAULT_TRAIN_RECORDS,
     DEFAULT_VAL_RECORDS,
+    DS1_RECORDS,
+    DS2_RECORDS,
     RECORD_TO_PATIENT,
     SplitConfig,
     build_dataset_split,
@@ -37,10 +39,10 @@ RAW_DIR = ROOT / "data" / "mitbih"
 
 def test_inter_patient_split_no_leakage():
     split = build_dataset_split(SplitConfig())
-    # exact expected sizes per spec
-    assert len(split.train) == 22
+    # inner DS1 train/val + locked DS2 test
+    assert len(split.train) == 18
     assert len(split.val) == 4
-    assert len(split.test) == 17
+    assert len(split.test) == 21
 
     train_p = {RECORD_TO_PATIENT[r] for r in split.train}
     val_p = {RECORD_TO_PATIENT[r] for r in split.val}
@@ -56,10 +58,12 @@ def test_inter_patient_split_no_leakage():
     assert ("201" in split.val) == ("202" in split.val)
     assert ("201" in split.test) == ("202" in split.test)
 
-    # locked test records come from selected 17-record set
+    # validation is carved out of DS1; test is the locked DS2 pool
+    assert set(split.train) | set(split.val) == set(DS1_RECORDS)
     assert tuple(split.test) == DEFAULT_TEST_RECORDS
     assert tuple(split.val) == DEFAULT_VAL_RECORDS
     assert tuple(split.train) == DEFAULT_TRAIN_RECORDS
+    assert set(split.test) == set(DS2_RECORDS)
 
     # explicit leakage check helper
     assert check_leakage_data(split) is True
@@ -95,7 +99,7 @@ def test_real_signal_integrity_and_filter():
         assert norm.shape == arr.shape
         assert norm.dtype == np.float32
         assert np.isfinite(norm).all()
-        assert stats.method == "zscore"
+        assert stats.method == "robust_zscore"
         assert stats.std > 0
 
 

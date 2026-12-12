@@ -44,21 +44,33 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fs", type=float, default=360.0)
 
     # Preprocessing (kept identical to stage 1 defaults).
-    p.add_argument("--norm-method", choices=["zscore", "robust_zscore"], default="zscore")
+    p.add_argument("--norm-method", choices=["zscore", "robust_zscore"], default="robust_zscore")
     p.add_argument("--clip-sigma", type=float, default=None)
 
     # Fixed windowing.
-    p.add_argument("--fixed-mode", choices=["rpeak_aligned", "hard"], default="rpeak_aligned")
+    p.add_argument(
+        "--fixed-mode",
+        choices=["rpeak_aligned", "hard", "single_beat"],
+        default="rpeak_aligned",
+    )
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--stride", type=int, default=512)
     p.add_argument("--r-peak-offset", type=int, default=256)
     p.add_argument("--step-beats", type=int, default=2)
+    # B1b single-beat baseline: 108 before + 180 after = 288, edge-padded to 512.
+    p.add_argument("--before", type=int, default=108)
+    p.add_argument("--after", type=int, default=180)
 
-    # Adaptive windowing.
+    # Adaptive windowing (WP2).
     p.add_argument("--adaptive-method", choices=["I", "II"], default="II")
     p.add_argument("--K", type=int, default=16)
     p.add_argument("--eta-l", type=float, default=0.5)
     p.add_argument("--eta-r", type=float, default=0.5)
+    p.add_argument("--min-len", type=int, default=144)
+    p.add_argument("--max-len", type=int, default=540)
+    p.add_argument("--pause-cap", type=int, default=504)
+    p.add_argument("--refine-half", type=int, default=18)
+    p.add_argument("--no-refine-anchor", action="store_true")
 
     # R-peak provenance.
     p.add_argument("--rpeak-strategy", choices=["ann", "detector", "cnn"], default="ann")
@@ -91,6 +103,8 @@ def main() -> None:
             mode=args.fixed_mode,
             r_peak_offset=args.r_peak_offset,
             step_beats=args.step_beats,
+            before=args.before,
+            after=args.after,
         )
     else:
         windowing = AdaptiveWindowConfig(
@@ -98,6 +112,11 @@ def main() -> None:
             K=args.K,
             eta_l=args.eta_l,
             eta_r=args.eta_r,
+            min_len=args.min_len,
+            max_len=args.max_len,
+            pause_cap=args.pause_cap,
+            refine_half=args.refine_half,
+            refine_anchor=not args.no_refine_anchor,
         )
 
     cfg = SegmentationConfig(

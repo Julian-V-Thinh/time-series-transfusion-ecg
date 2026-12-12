@@ -20,7 +20,7 @@ class PreprocessConfig:
     highcut: float = 40.0
     fs: float = 360.0
     order: int = 2
-    norm_method: Literal["zscore", "robust_zscore"] = "zscore"
+    norm_method: Literal["zscore", "robust_zscore"] = "robust_zscore"
     eps: float = 1e-8
     clip_sigma: float | None = None
 
@@ -81,11 +81,13 @@ def normalize(
         center = float(np.mean(x))
         scale = float(np.std(x))
     elif method == "robust_zscore":
+        # WP1 contract: (x - median) / (IQR + eps), computed per record.
         center = float(np.median(x))
         q75, q25 = np.percentile(x, [75.0, 25.0])
-        iqr = float(q75 - q25)
-        scale = float(iqr / 1.34898)  # IQR -> sigma for normal distribution
+        scale = float(q75 - q25)
         if scale < eps:
+            # Degenerate IQR (e.g. a flat/quantised record): fall back to std so
+            # the transform remains invertible instead of dividing by ~eps.
             scale = float(np.std(x))
     else:
         raise ValueError(f"Unsupported normalization method: {method}")
@@ -169,7 +171,12 @@ def normalization_metadata(stats: RecordNormStats, cfg: PreprocessConfig) -> dic
         "scale": float(stats.std),
         "eps": float(cfg.eps),
         "clip_sigma": cfg.clip_sigma,
-        # For robust z-score ``center`` is the median and ``scale`` is IQR/1.34898.
+        # For robust z-score ``center`` is the median and ``scale`` is IQR.
+        "formula": (
+            "(x - median) / (IQR + eps)"
+            if stats.method == "robust_zscore"
+            else "(x - mean) / (std + eps)"
+        ),
         "inverse": "x = normalized * scale + center",
     }
 
@@ -253,7 +260,7 @@ class Normalizer:
     TODO(stage-2): support per-lead stats and persistence/versioning.
     """
 
-    def __init__(self, method: Literal["zscore", "robust_zscore"] = "zscore", eps: float = 1e-8):
+    def __init__(self, method: Literal["zscore", "robust_zscore"] = "robust_zscore", eps: float = 1e-8):
         self.method = method
         self.eps = eps
         self.stats: RecordNormStats | None = None
@@ -268,8 +275,7 @@ class Normalizer:
         elif self.method == "robust_zscore":
             center = float(np.median(x))
             q75, q25 = np.percentile(x, [75.0, 25.0])
-            iqr = float(q75 - q25)
-            scale = float(iqr / 1.34898)
+            scale = float(q75 - q25)  # (x - median) / (IQR + eps)
             if scale < self.eps:
                 scale = float(np.std(x))
         else:

@@ -1,3 +1,7 @@
+#!/usr/bin/env python3
+"""
+
+"""
 from __future__ import annotations
 
 import argparse
@@ -481,8 +485,10 @@ def trainer(args: argparse.Namespace) -> None:
         num_length_groups=8,
         drop_last=False,
     )
+    # DS2 is hard-locked during training: do not even open test.npy.  The test
+    # loader is built separately for the one-shot final evaluation.
     train_loader, val_loader, test_loader, metadata = dataloader(
-        processed_dir, dl_cfg
+        processed_dir, dl_cfg, include_test=False
     )
 
     windowing_method = str(
@@ -513,11 +519,13 @@ def trainer(args: argparse.Namespace) -> None:
         )
     features = data_channels
 
+    n_test = len(test_loader.dataset) if test_loader is not None else 0
     log(
         "generate",
         f"Data: train={len(train_loader.dataset)} val={len(val_loader.dataset)} "
-        f"test={len(test_loader.dataset)} | seq_len={data_seq_len} "
-        f"channels={data_channels} windowing={windowing_method or 'unknown'}",
+        f"test={n_test} (DS2 locked={'yes' if test_loader is None else 'no'}) | "
+        f"seq_len={data_seq_len} channels={data_channels} "
+        f"windowing={windowing_method or 'unknown'}",
     )
 
     # 2. Build model & diffusion

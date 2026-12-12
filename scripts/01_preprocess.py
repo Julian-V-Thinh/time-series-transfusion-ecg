@@ -42,8 +42,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--norm-method",
         choices=["zscore", "robust_zscore"],
-        default="zscore",
-        help="Per-record normalisation (default: z-score)",
+        default="robust_zscore",
+        help="Per-record normalisation (default: robust z-score)",
     )
     p.add_argument("--clip-sigma", type=float, default=None)
     p.add_argument("--no-npy", action="store_true", help="Do not also write the legacy {record}.npy")

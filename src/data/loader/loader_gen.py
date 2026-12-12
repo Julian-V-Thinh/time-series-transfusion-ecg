@@ -411,10 +411,25 @@ def build_dataloader(
     )
 
 
-def dataloader(processed_dir: str | Path, cfg: DataLoaderConfig) -> tuple[DataLoader, DataLoader, DataLoader, dict[str, Any]]:
+def dataloader(
+    processed_dir: str | Path,
+    cfg: DataLoaderConfig,
+    *,
+    include_test: bool = True,
+) -> tuple[DataLoader, DataLoader, DataLoader | None, dict[str, Any]]:
+    """Build train/val/test loaders.
+
+    Set ``include_test=False`` during training or hyperparameter tuning: DS2 is
+    hard-locked and its ``test.npy`` must not even be opened.  The test loader
+    is only constructed for the one-shot final evaluation.
+    """
     train_loader = build_dataloader(processed_dir=processed_dir, split="train", cfg=cfg)
     val_loader = build_dataloader(processed_dir=processed_dir, split="val", cfg=cfg)
-    test_loader = build_dataloader(processed_dir=processed_dir, split="test", cfg=cfg)
+    test_loader = (
+        build_dataloader(processed_dir=processed_dir, split="test", cfg=cfg)
+        if include_test
+        else None
+    )
     metadata_path = Path(processed_dir) / "metadata.json"
     metadata: dict[str, Any] = {}
     if metadata_path.exists():

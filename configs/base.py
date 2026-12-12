@@ -44,6 +44,25 @@ AAMI_MAP: dict[str, int] = {
 
 AAMI_CLASSES: dict[int, str] = {0: "N", 1: "S", 2: "V", 3: "F", 4: "Q"}
 
+# WP1 label contract: keep N/S/V/F and drop Q (paced/fusion-paced/unclassifiable)
+# together with every non-beat annotation.  ``AAMI_MAP`` still exposes Q for
+# diagnostics, but the modelling labels use the strict map below.
+AAMI_STRICT_MAP: dict[str, int] = {
+    symbol: label for symbol, label in AAMI_MAP.items() if label != 4
+}
+BINARY_FROM_AAMI: dict[int, int] = {0: 0, 1: 1, 2: 1, 3: 1}
+
+
+def aami_strict_label(symbol: str) -> int | None:
+    """Return the AAMI N/S/V/F label, or ``None`` for Q / non-beat symbols."""
+    return AAMI_STRICT_MAP.get(symbol)
+
+
+def binary_label(symbol: str) -> int | None:
+    """Return ``0=N`` / ``1=S∪V∪F``, or ``None`` for Q / non-beat symbols."""
+    label = aami_strict_label(symbol)
+    return None if label is None else BINARY_FROM_AAMI[label]
+
 # Record -> patient group. 201 and 202 are the same subject and must never be split.
 # Other records are treated as independent patient groups unless explicitly grouped.
 RECORD_TO_PATIENT: dict[str, str] = {
@@ -117,14 +136,26 @@ DS2_RECORDS: tuple[str, ...] = (
     "234",
 )
 
-# Default 43-record inter-patient split: train (DS1) 22 / val 4 / test 17.
-# Excludes paced records (102, 104, 107, 217) and 207 (ambiguous morphology).
-# 201 and 202 are grouped in the same patient group and kept in DS1.
-DEFAULT_TRAIN_RECORDS: tuple[str, ...] = DS1_RECORDS
-DEFAULT_VAL_RECORDS: tuple[str, ...] = ("100", "103", "105", "111")
-DEFAULT_TEST_RECORDS: tuple[str, ...] = tuple(
-    record for record in DS2_RECORDS if record not in DEFAULT_VAL_RECORDS
+# DS2 is the held-out pool.  It must not be touched while tuning
+# hyperparameters; ``train``/``val`` below are both carved out of DS1.
+DS2_LOCKED: bool = True
+DS2_SENSITIVE_RECORD: str = "232"
+
+# Inner DS1 validation split: 4 patient-disjoint records, chosen so that the
+# S / V / F beat proportions are close to the full DS1 pool (annotation counts:
+# DS1 N=46,384 S=892 V=3,597 F=416; selected val N=8,872 S=171 V=653 F=25).
+# Record 201 and 202 are the same patient, so both stay in the inner train split.
+DEFAULT_INNER_VAL_RECORDS: tuple[str, ...] = ("116", "205", "220", "223")
+DEFAULT_VAL_RECORDS: tuple[str, ...] = DEFAULT_INNER_VAL_RECORDS
+DEFAULT_TRAIN_RECORDS: tuple[str, ...] = tuple(
+    record for record in DS1_RECORDS if record not in DEFAULT_VAL_RECORDS
 )
+# Alias kept for readability in reports: the inner validation is DS1-only.
+INNER_TRAIN_RECORDS: tuple[str, ...] = DEFAULT_TRAIN_RECORDS
+INNER_VAL_RECORDS: tuple[str, ...] = DEFAULT_VAL_RECORDS
+# The main test pool is the locked DS2 (21 records: original DS2 minus 202,
+# which moved next to 201; 207 is excluded from the locked split).
+DEFAULT_TEST_RECORDS: tuple[str, ...] = DS2_RECORDS
 
 
 @dataclass(frozen=True)
@@ -155,12 +186,58 @@ class DatasetSplit:
         }
 
     def as_grouped_dict(self) -> dict[str, list[str]]:
-        """Research view: DS1 / DS2 / paced, with 201 and 202 kept together."""
+        """Research view: DS1 (inner train+val) / DS2 test / paced.
+
+        ``train`` and ``val`` are both carved out of DS1.  ``test`` is the
+        locked DS2 pool and must not be used for hyperparameter tuning.
+        """
         return {
-            "ds1": list(self.train),
-            "ds2": list(self.val) + list(self.test),
+            "ds1": self.ds1_records(),
+            "ds2": list(self.test),
             "paced": list(self.paced),
         }
+
+    def training_records(self) -> list[str]:
+        """Records allowed during training / hyperparameter tuning."""
+        return list(self.train) + list(self.val)
+
+    def ds1_records(self) -> list[str]:
+        """DS1 in canonical order (inner train + inner val)."""
+        present = set(self.train) | set(self.val)
+        return [record for record in DS1_RECORDS if record in present]
+
+    def split_of(self, record: str) -> str | None:
+        """Return the split name that contains ``record`` (or ``None``)."""
+        key = str(record)
+        for name, records in (
+            ("train", self.train),
+            ("val", self.val),
+            ("test", self.test),
+            ("paced", self.paced),
+        ):
+            if key in records:
+                return name
+        return None
+
+    def flag_232(self) -> dict[str, object]:
+        """Flag record 232 because it dominates the S class in DS2.
+
+        The flag is written into manifests/metadata so reports can state which
+        split owns 232 (normally the locked DS2 test) and can additionally
+        report the original-DS2 metric with/without this record.
+        """
+        split = self.split_of("232")
+        return {
+            "record_id": "232",
+            "present": split is not None,
+            "split": split,
+            "sensitive_class": "S",
+            "include_in_original_ds2_report": split == "test",
+        }
+
+    # Backward-compatible name used by the first implementation attempt.
+    def flag_232_records(self) -> dict[str, object]:
+        return self.flag_232()
 
     def all_records(self) -> list[str]:
         return list(self.train) + list(self.val) + list(self.test) + list(self.paced)
@@ -177,6 +254,19 @@ class DSSplit:
     def as_dict(self) -> dict[str, list[str]]:
         return {"ds1": list(self.ds1), "ds2": list(self.ds2), "paced": list(self.paced)}
 
+    def flag_232(self) -> dict[str, object]:
+        """Record 232 lives in the locked DS2 pool and dominates class S."""
+        in_ds1 = DS2_SENSITIVE_RECORD in self.ds1
+        in_ds2 = DS2_SENSITIVE_RECORD in self.ds2
+        split = "ds1" if in_ds1 else ("ds2" if in_ds2 else None)
+        return {
+            "record_id": DS2_SENSITIVE_RECORD,
+            "present": split is not None,
+            "split": split,
+            "sensitive_class": "S",
+            "include_in_original_ds2_report": in_ds2,
+        }
+
 
 def get_patient_id(record_name: str, record_to_patient: Mapping[str, str] | None = None) -> str:
     mapping = RECORD_TO_PATIENT if record_to_patient is None else record_to_patient
@@ -189,6 +279,8 @@ def get_patient_id(record_name: str, record_to_patient: Mapping[str, str] | None
 def map_symbol_to_aami(symbol: str) -> int | None:
     return AAMI_MAP.get(symbol)
 
+
+    
 
 def _normalize_records(records: Sequence[str]) -> tuple[str, ...]:
     normalized = tuple(str(r) for r in records)
@@ -264,13 +356,15 @@ def build_dataset_split(cfg: SplitConfig) -> DatasetSplit:
 def build_ds_split(cfg: SplitConfig | None = None) -> DSSplit:
     """Build the patient-safe DS1 / DS2 / paced partition.
 
-    DS1 is the training pool.  DS2 is the held-out pool (val + test in legacy
-    view).  Paced records are kept as a separate robustness axis and are never
-    mixed into the main train/test comparison.
+    DS1 is the training pool and contains both the inner train and inner
+    validation records.  DS2 is the locked held-out test pool.  Paced records
+    are kept as a separate robustness axis and are never mixed into the main
+    train/test comparison.
     """
     cfg = cfg or SplitConfig()
-    ds1 = _normalize_records(cfg.train_records)
-    ds2 = _normalize_records(tuple(cfg.val_records) + tuple(cfg.test_records))
+    inner = set(cfg.train_records) | set(cfg.val_records)
+    ds1 = tuple(record for record in DS1_RECORDS if record in inner)
+    ds2 = _normalize_records(cfg.test_records)
     paced = _normalize_records(cfg.paced_records)
     validate_groups(
         {"ds1": ds1, "ds2": ds2, "paced": paced},
@@ -291,7 +385,9 @@ def assert_no_leakage(
         split_map["paced"] = list(split.paced)
 
     if enforce_sizes:
-        expected_sizes = {"train": 22, "val": 4, "test": 17}
+        # Locked protocol: inner DS1 train (18) + inner DS1 val (4) +
+        # locked DS2 test (21) + paced robustness axis (4).
+        expected_sizes = {"train": 18, "val": 4, "test": 21}
         if split.paced:
             expected_sizes["paced"] = 4
         for name, expected in expected_sizes.items():
@@ -301,12 +397,50 @@ def assert_no_leakage(
                     f"Split {name} must have {expected} records, got "
                     f"{len(records)}: {records}"
                 )
+        if not set(split.train) | set(split.val) <= set(DS1_RECORDS):
+            raise ValueError("Only DS1 records may appear in train/val")
+        if not set(split.test) <= set(DS2_RECORDS):
+            raise ValueError("Only locked DS2 records may appear in test")
 
     validate_groups(
         split_map,
         record_to_patient,
         require_201_202=bool(enforce_sizes),
     )
+
+
+def assert_training_uses_ds1_only(
+    split: DatasetSplit,
+    *,
+    allow_ds2: bool = False,
+) -> None:
+    """Guard the DS2 lock during training/hyperparameter tuning.
+
+    Raises:
+        ValueError: If a DS2 record appears in ``train``/``val`` or if ``test``
+            is read while ``allow_ds2`` is false.
+    """
+    train_val = set(split.train) | set(split.val)
+    ds2 = set(split.test)
+    leaked = sorted(train_val & ds2)
+    if leaked:
+        raise ValueError(f"DS2 leakage into training/validation: {leaked}")
+    outside_ds1 = sorted(train_val - set(DS1_RECORDS))
+    if outside_ds1:
+        raise ValueError(f"Training/validation contains non-DS1 records: {outside_ds1}")
+    if not allow_ds2 and ds2:
+        raise ValueError(
+            "DS2 is hard-locked during training. Pass allow_ds2=True only for "
+            "the one-shot final evaluation."
+        )
+
+
+def assert_232_flag(split: DatasetSplit) -> dict[str, object]:
+    """Return the record-232 report flag and assert it is in a locked pool."""
+    flag = split.flag_232()
+    if not flag["present"]:
+        raise ValueError("Record 232 is missing from the locked split")
+    return flag
 
 
 def check_leakage_data(
@@ -397,16 +531,36 @@ def save_split_manifest(
                             digest.update(chunk)
                     file_hashes[str(path)] = digest.hexdigest()
 
+    if isinstance(split, DatasetSplit):
+        flag_232 = split.flag_232()
+        inner_split = {
+            "train": len(split.train),
+            "val": len(split.val),
+            "source": "DS1 only (patient-level inner validation)",
+        }
+    else:
+        flag_232 = split.flag_232()
+        inner_split = {"source": "DS1 training pool; DS2 locked"}
+
     manifest = {
-        "version": 1,
+        "version": 2,
         "fingerprint": fingerprint,
         "groups": {name: list(records) for name, records in groups.items()},
         "patient_map": {r: get_patient_id(r, mapping) for records in groups.values() for r in records},
+        "flags": {
+            "record_232": flag_232,
+            "ds2_locked": bool(DS2_LOCKED),
+            "ds2_records": list(DS2_RECORDS),
+            "inner_validation": inner_split,
+        },
         "constraints": {
             "inter_patient": True,
             "records_201_202_same_split": True,
             "paced_separate": True,
             "excluded_records": list(EXCLUDED_RECORDS),
+            "validation_inside_ds1": True,
+            "ds2_held_out_for_tuning": True,
+            "record_232_flagged": True,
         },
         "raw_file_hashes": file_hashes,
     }

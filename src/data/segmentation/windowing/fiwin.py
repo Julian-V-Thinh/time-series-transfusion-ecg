@@ -119,6 +119,92 @@ def compute_matched_stride(
     return max(1, estimated_stride)
 
 
+class SingleBeatFixedWindowing(BaseWindower):
+    """B1b baseline: one beat ``[-before, +after]`` edge-padded to ``pad_to``.
+
+    The source window is ``108 + 180 = 288`` samples around each annotated /
+    detected R-peak.  It is placed inside the ``pad_to = 512`` output so the R
+    peak sits at ``r_peak_offset`` (default 256), then edge padding fills the
+    remainder.  Edge padding (replication) is used instead of zeros because
+    after z-scoring zero is the signal mean, not the isoelectric baseline.
+    """
+
+    def __init__(
+        self,
+        before: int = 108,
+        after: int = 180,
+        pad_to: int = 512,
+        r_peak_offset: int = 256,
+        step_beats: int = 1,
+    ):
+        if before <= 0 or after <= 0:
+            raise ValueError("before and after must be > 0")
+        if pad_to < before + after:
+            raise ValueError("pad_to must be >= before + after")
+        if not (before <= r_peak_offset < pad_to):
+            raise ValueError("r_peak_offset must place the R inside the output")
+        if step_beats <= 0:
+            raise ValueError("step_beats must be > 0")
+        self.before = int(before)
+        self.after = int(after)
+        self.pad_to = int(pad_to)
+        self.r_peak_offset = int(r_peak_offset)
+        self.step_beats = int(step_beats)
+        self.source_len = self.before + self.after
+        self.pad_left = self.r_peak_offset - self.before
+        self.pad_right = self.pad_to - self.pad_left - self.source_len
+
+    @staticmethod
+    def _extract_edge(arr: np.ndarray, start: int, end: int, target: int) -> np.ndarray:
+        """Extract ``[start, end)`` and edge-pad clipped samples to ``target``."""
+        total = int(arr.shape[0])
+        left = max(0, -int(start))
+        right = max(0, int(end) - total)
+        s0 = max(0, int(start))
+        e0 = min(total, int(end))
+        seg = np.asarray(arr[s0:e0])
+        if seg.shape[0] == 0:
+            raise ValueError("cannot edge-pad an empty segment")
+        seg = np.pad(seg, ((left, right), (0, 0)), mode="edge")
+        if seg.shape[0] < target:
+            seg = np.pad(seg, ((0, target - seg.shape[0]), (0, 0)), mode="edge")
+        return seg[:target]
+
+    def apply(
+        self,
+        signals: np.ndarray,
+        r_peaks: np.ndarray,
+    ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+        arr = np.asarray(signals, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        if arr.ndim != 2:
+            raise ValueError(f"signals must be (T, leads), got {arr.shape}")
+        peaks = np.unique(np.asarray(r_peaks, dtype=np.int64).reshape(-1))
+        if peaks.size == 0 or arr.shape[0] == 0:
+            return np.empty((0, self.pad_to, arr.shape[1]), dtype=np.float32), []
+
+        windows: list[np.ndarray] = []
+        spans: list[Tuple[int, int]] = []
+        for idx, peak in enumerate(peaks):
+            if idx % self.step_beats:
+                continue
+            start = int(peak) - self.before
+            end = start + self.source_len
+            seg = self._extract_edge(arr, start, end, self.source_len)
+            out = np.pad(
+                seg,
+                ((self.pad_left, self.pad_right), (0, 0)),
+                mode="edge",
+            )
+            windows.append(out.astype(np.float32))
+            spans.append((start, end))
+
+        if not windows:
+            return np.empty((0, self.pad_to, arr.shape[1]), dtype=np.float32), []
+        return np.stack(windows, axis=0), spans
+
+
 class RPeakAlignedWindowing(BaseWindower):
     """Cut a preprocessed ECG record into fixed-length windows aligned to R-peaks."""
 

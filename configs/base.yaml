@@ -11,7 +11,7 @@ preprocessing:
     order: 2 # forward-backward filtering => 2 + 2 = 4 
   nor_method: "robust_z-score" # robust_z-score | z-score
 
-  # hard_fixed = fixed windows; rr_adaptive = R-R cycles normalised by length group.
+  # hard_fixed = fixed windows; rr_adaptive = single-beat adaptive windows in [144, 540].
   windowing_type: "hard_fixed"
 
   hard_fiwin:

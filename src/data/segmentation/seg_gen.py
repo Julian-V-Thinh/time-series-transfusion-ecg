@@ -31,6 +31,8 @@ import numpy as np
 from configs import (
     DatasetSplit,
     SplitConfig,
+    aami_strict_label,
+    binary_label,
     build_dataset_split,
     check_leakage_data,
     check_smoke_leakage_data,
@@ -49,6 +51,7 @@ from src.data.segmentation.windowing.adwin import (
 from src.data.segmentation.windowing.fiwin import (
     HardFixedWindowing,
     RPeakAlignedWindowing,
+    SingleBeatFixedWindowing,
 )
 from src.data.segmentation.windowing.rpeak_sources import (
     RPeakResult,
@@ -87,37 +90,47 @@ class FixedWindowConfig:
 
     ``mode="rpeak_aligned"`` (default) centres a fixed window on every
     ``step_beats``-th R-peak.  ``mode="hard"`` ignores R-peaks and slides a
-    length-``seq_len`` window with the given ``stride``.
+    length-``seq_len`` window with the given ``stride``.  ``mode="single_beat"``
+    is the WP2 B1b baseline: take ``before + after`` samples around each R and
+    edge-pad them to ``seq_len`` with the R at ``r_peak_offset``.
     """
 
     seq_len: int = 512
     stride: int = 512
-    mode: str = "rpeak_aligned"  # "rpeak_aligned" | "hard"
+    mode: str = "rpeak_aligned"  # "rpeak_aligned" | "hard" | "single_beat"
     r_peak_offset: int = 256
     step_beats: int = 2
+    before: int = 108
+    after: int = 180
 
     def __post_init__(self) -> None:
         if self.seq_len <= 0:
             raise ValueError("seq_len must be > 0")
         if self.stride <= 0:
             raise ValueError("stride must be > 0")
-        if self.mode not in {"rpeak_aligned", "hard"}:
-            raise ValueError("mode must be 'rpeak_aligned' or 'hard'")
+        if self.mode not in {"rpeak_aligned", "hard", "single_beat"}:
+            raise ValueError("mode must be 'rpeak_aligned', 'hard' or 'single_beat'")
         if self.step_beats <= 0:
             raise ValueError("step_beats must be > 0")
         if not (0 <= self.r_peak_offset < self.seq_len):
             raise ValueError("r_peak_offset must be within [0, seq_len - 1]")
+        if self.mode == "single_beat" and self.before + self.after > self.seq_len:
+            raise ValueError("before + after must fit inside seq_len")
 
     @property
     def method(self) -> str:
-        return "fixed_rpeak_aligned" if self.mode == "rpeak_aligned" else "hard_fixed"
+        if self.mode == "rpeak_aligned":
+            return "fixed_rpeak_aligned"
+        if self.mode == "single_beat":
+            return "fixed_single_beat_padded"
+        return "hard_fixed"
 
 
 @dataclass(frozen=True)
 class AdaptiveWindowConfig:
-    """RR-interval adaptive windowing configuration (Niroshana et al., 2023)."""
+    """Single-beat RR-interval adaptive windowing (WP2 contract)."""
 
-    method: str = "II"  # "I" | "II"
+    method: str = "II"  # "I" | "II" (both single-beat now; kept for compatibility)
     K: int = 16
     eta_w: float = 0.9
     eta_cmin: float = 0.45
@@ -126,12 +139,21 @@ class AdaptiveWindowConfig:
     eta_r: float = 0.5
     min_interval_s: float = 0.2
     max_interval_s: float = 2.0
+    min_len: int = 144
+    max_len: int = 540
+    pause_cap: int = 504
+    refine_half: int = 18
+    refine_anchor: bool = True
 
     def __post_init__(self) -> None:
         if self.method not in {"I", "II"}:
             raise ValueError("method must be 'I' or 'II'")
         if self.K <= 0:
             raise ValueError("K must be > 0")
+        if self.min_len <= 0 or self.max_len < self.min_len:
+            raise ValueError("Require 0 < min_len <= max_len")
+        if self.pause_cap < self.min_len:
+            raise ValueError("pause_cap must be >= min_len")
 
 
 @dataclass(frozen=True)
@@ -246,10 +268,23 @@ def _build_windower(cfg: SegmentationConfig):
             eta_r=cfg.windowing.eta_r,
             min_interval_s=cfg.windowing.min_interval_s,
             max_interval_s=cfg.windowing.max_interval_s,
+            min_len=cfg.windowing.min_len,
+            max_len=cfg.windowing.max_len,
+            pause_cap=cfg.windowing.pause_cap,
+            refine_half=cfg.windowing.refine_half,
+            refine_anchor=cfg.windowing.refine_anchor,
         )
         return AdaptiveRRWindower(segmenter, method=cfg.windowing.method)
     if cfg.windowing.mode == "hard":
         return HardFixedWindowing(seq_len=cfg.windowing.seq_len, stride=cfg.windowing.stride)
+    if cfg.windowing.mode == "single_beat":
+        return SingleBeatFixedWindowing(
+            before=cfg.windowing.before,
+            after=cfg.windowing.after,
+            pad_to=cfg.windowing.seq_len,
+            r_peak_offset=cfg.windowing.r_peak_offset,
+            step_beats=cfg.windowing.step_beats,
+        )
     return RPeakAlignedWindowing(
         seq_len=cfg.windowing.seq_len,
         r_peak_offset=cfg.windowing.r_peak_offset,
@@ -265,12 +300,74 @@ def _windowing_metadata(cfg: SegmentationConfig) -> dict[str, Any]:
                 "method": "adaptive_rr_interval",
                 "reference": "Niroshana et al. (2023)",
                 "windowing_method": "adaptive_rr_interval",
+                "window": "single_beat",
+                "length_gate": [int(cfg.windowing.min_len), int(cfg.windowing.max_len)],
+                "rr_pause_cap": int(cfg.windowing.pause_cap),
+                "anchor_refinement": "argmax|x-median|",
             }
         )
         return meta
     meta = asdict(cfg.windowing)
     meta.update({"windowing_method": cfg.windowing.method})
+    if cfg.windowing.mode == "single_beat":
+        meta.update(
+            {
+                "window": "single_beat",
+                "source_len": int(cfg.windowing.before + cfg.windowing.after),
+                "padded_to": int(cfg.windowing.seq_len),
+                "padding": "edge",
+            }
+        )
     return meta
+
+
+def _load_atr_annotations(
+    raw_dir: str | Path, record_id: str
+) -> tuple[np.ndarray, list[str]]:
+    """Read MIT-BIH sample indices and symbols for one record."""
+    import wfdb
+
+    ann = wfdb.rdann(str(Path(raw_dir) / str(record_id)), "atr")
+    return np.asarray(ann.sample, dtype=np.int64), [str(sym) for sym in ann.symbol]
+
+
+def _nearest_annotation_label(
+    samples: np.ndarray,
+    symbols: list[str],
+    r_idx: int,
+    tolerance: int,
+) -> tuple[int | None, int | None]:
+    """Return ``(y_aami, y_bin)`` for the annotation nearest ``r_idx``.
+
+    Q / paced / non-beat symbols map to ``None`` per the strict WP1 contract.
+    Returns ``(None, None)`` when no annotation lies within ``tolerance``.
+    """
+    if samples.size == 0 or r_idx < 0:
+        return None, None
+    pos = int(np.searchsorted(samples, int(r_idx)))
+    candidates = [pos] if pos < samples.size else []
+    if pos > 0:
+        candidates.append(pos - 1)
+    if not candidates:
+        return None, None
+    best = min(candidates, key=lambda k: abs(int(samples[k]) - int(r_idx)))
+    if abs(int(samples[best]) - int(r_idx)) > int(tolerance):
+        return None, None
+    symbol = symbols[best]
+    return aami_strict_label(symbol), binary_label(symbol)
+
+
+def _rr_context(rpeaks: np.ndarray, r_idx: int, tolerance: int = 36) -> tuple[int, int]:
+    """Return ``(rr_pre, rr_post)`` around the nearest peak in ``rpeaks``."""
+    peaks = np.asarray(rpeaks, dtype=np.int64).reshape(-1)
+    if peaks.size == 0 or r_idx < 0:
+        return -1, -1
+    pos = int(np.argmin(np.abs(peaks - int(r_idx))))
+    if abs(int(peaks[pos]) - int(r_idx)) > int(tolerance):
+        return -1, -1
+    rr_pre = int(peaks[pos] - peaks[pos - 1]) if pos > 0 else -1
+    rr_post = int(peaks[pos + 1] - peaks[pos]) if pos + 1 < peaks.size else -1
+    return rr_pre, rr_post
 
 
 def segment_record(
@@ -314,26 +411,64 @@ def segment_record(
 
     windowing_meta = _windowing_metadata(cfg)
     windowing_meta["rpeak_source"] = rpeak_result.source
+    adaptive_result = None
     if isinstance(windower, AdaptiveRRWindower):
-        last = windower.last_result()
-        if last is not None:
+        adaptive_result = windower.last_result()
+        if adaptive_result is not None:
             windowing_meta["adaptive"] = {
-                "status_counts": last.status_counts(),
-                "n_rr_intervals": len(last.intervals),
-                "segments_I": len(last.segments_I),
-                "segments_II": len(last.segments_II),
+                "status_counts": adaptive_result.status_counts(),
+                "n_rr_intervals": len(adaptive_result.intervals),
+                "segments_I": len(adaptive_result.segments_I),
+                "segments_II": len(adaptive_result.segments_II),
             }
+            # Adaptive windows are anchored on refined peaks.
+            rpeaks = np.asarray(adaptive_result.rpeaks, dtype=np.int64)
+
+    # Annotations are needed for the WP2 per-beat labels.
+    try:
+        ann_samples, ann_symbols = _load_atr_annotations(cfg.raw_data_dir, record_id)
+    except Exception:
+        ann_samples, ann_symbols = np.empty(0, dtype=np.int64), []
+    label_tolerance = max(36, 2 * int(getattr(cfg.windowing, "refine_half", 18)))
 
     trace_rows: list[dict[str, Any]] = []
     r_sorted = np.asarray(rpeaks, dtype=np.int64)
+    detections = list(adaptive_result.detections) if adaptive_result is not None else []
+    is_single_beat = (
+        isinstance(cfg.windowing, FixedWindowConfig)
+        and cfg.windowing.mode == "single_beat"
+    )
+
     for win_idx, (start, end) in enumerate(spans):
         start_i, end_i = int(start), int(end)
-        # First R-peak inside the window, for auditing (binary search).
-        if r_sorted.size:
+        saved_len = int(np.asarray(windows[win_idx]).shape[0]) if len(windows) else end_i - start_i
+
+        # Resolve the R anchor for this window.
+        rr_pre = rr_post = -1
+        if detections and win_idx < len(detections):
+            det = detections[win_idx]
+            r_idx = int(det.r_idx)
+            rr_pre, rr_post = int(det.rr_pre), int(det.rr_post)
+        elif is_single_beat:
+            r_idx = start_i + int(cfg.windowing.before)
+            rr_pre, rr_post = _rr_context(r_sorted, r_idx, label_tolerance)
+        elif isinstance(cfg.windowing, FixedWindowConfig) and cfg.windowing.mode == "rpeak_aligned":
+            r_idx = start_i + int(cfg.windowing.r_peak_offset)
+            rr_pre, rr_post = _rr_context(r_sorted, r_idx, label_tolerance)
+        elif r_sorted.size:
             lo = int(np.searchsorted(r_sorted, start_i, side="left"))
-            anchor = int(r_sorted[lo]) if lo < r_sorted.size and int(r_sorted[lo]) < end_i else -1
+            r_idx = int(r_sorted[lo]) if lo < r_sorted.size and int(r_sorted[lo]) < end_i else -1
+            rr_pre, rr_post = _rr_context(r_sorted, r_idx, label_tolerance)
         else:
-            anchor = -1
+            r_idx = -1
+
+        y_aami, y_bin = _nearest_annotation_label(
+            ann_samples, ann_symbols, r_idx, label_tolerance
+        )
+        length = max(saved_len, end_i - start_i)
+        r_ratio = float((r_idx - start_i) / length) if r_idx >= 0 and length > 0 else 0.5
+        r_ratio = float(np.clip(r_ratio, 1e-3, 1.0 - 1e-3))
+
         trace_rows.append(
             {
                 "record_id": str(record_id),
@@ -342,7 +477,14 @@ def segment_record(
                 "window_idx": int(win_idx),
                 "start_sample": start_i,
                 "end_sample": end_i,
-                "length": int(end_i - start_i),
+                "length": int(length),
+                "source_length": int(end_i - start_i),
+                "r_idx": int(r_idx),
+                "rr_pre": int(rr_pre),
+                "rr_post": int(rr_post),
+                "r_ratio": r_ratio,
+                "y_bin": "" if y_bin is None else int(y_bin),
+                "y_aami": "" if y_aami is None else int(y_aami),
                 "lead": int(selection.index),
                 "lead_name": selection.name,
                 "lead_requested": selection.requested,
@@ -352,7 +494,9 @@ def segment_record(
                 "norm_method": str(pre.stats.method),
                 "windowing": str(windowing_meta["windowing_method"]),
                 "rpeak_strategy": str(rpeak_result.source),
-                "anchor_rpeak": anchor,
+                "anchor_rpeak": int(r_idx),
+                # Report flag: record 232 dominates class S in DS2.
+                "is_record_232": bool(str(record_id) == "232"),
             }
         )
 
@@ -368,6 +512,18 @@ def segment_record(
     )
 
 
+def _int_column(rows: list[dict[str, Any]], name: str, default: int = -1) -> np.ndarray:
+    """Read an integer trace column, mapping blank/None to ``default``."""
+    values: list[int] = []
+    for row in rows:
+        raw = row.get(name, default)
+        if raw in ("", None):
+            values.append(int(default))
+        else:
+            values.append(int(float(raw)))
+    return np.asarray(values, dtype=np.int64)
+
+
 def _save_record_cache(
     cache_dir: Path,
     split_name: str,
@@ -380,6 +536,7 @@ def _save_record_cache(
     split_dir.mkdir(parents=True, exist_ok=True)
     npz_path = split_dir / f"{record_id}.npz"
     spans = np.asarray(result.spans, dtype=np.int64).reshape(-1, 2)
+    rows = result.trace_rows
     np.savez_compressed(
         npz_path,
         raw=result.preprocess.raw,
@@ -387,15 +544,34 @@ def _save_record_cache(
         normalized=result.preprocess.normalized,
         rpeaks=np.asarray(result.rpeaks, dtype=np.int64),
         spans=spans,
+        # WP2 per-beat record (one entry per saved window).
+        r_idx=_int_column(rows, "r_idx"),
+        rr_pre=_int_column(rows, "rr_pre"),
+        rr_post=_int_column(rows, "rr_post"),
+        y_bin=_int_column(rows, "y_bin"),
+        y_aami=_int_column(rows, "y_aami"),
+        length=_int_column(rows, "length", 0),
+        record_id=np.asarray([str(record_id)] * len(rows), dtype=object),
     )
+    binary_counts: dict[str, int] = {}
+    aami_counts: dict[str, int] = {}
+    for row in rows:
+        ybin = row.get("y_bin", "")
+        yaami = row.get("y_aami", "")
+        bin_key = str(ybin) if ybin not in ("", None) else "dropped"
+        aami_key = str(yaami) if yaami not in ("", None) else "dropped"
+        binary_counts[bin_key] = binary_counts.get(bin_key, 0) + 1
+        aami_counts[aami_key] = aami_counts.get(aami_key, 0) + 1
     meta = {
         "record_id": str(record_id),
         "split": str(split_name),
+        "is_record_232": bool(str(record_id) == "232"),
         "preprocess": result.preprocess.metadata,
         "rpeak": result.rpeak_metadata,
         "windowing": result.windowing_metadata,
         "spans": [[int(s), int(e)] for s, e in result.spans],
         "n_windows": len(result.spans),
+        "label_counts": {"binary": binary_counts, "aami": aami_counts},
         **result.lead.as_dict(),
     }
     meta_path = split_dir / f"{record_id}.json"
@@ -449,6 +625,13 @@ def _save_split_artifacts(
         "start_sample",
         "end_sample",
         "length",
+        "source_length",
+        "r_idx",
+        "rr_pre",
+        "rr_post",
+        "r_ratio",
+        "y_bin",
+        "y_aami",
         "lead",
         "lead_name",
         "lead_requested",
@@ -459,6 +642,7 @@ def _save_split_artifacts(
         "windowing",
         "rpeak_strategy",
         "anchor_rpeak",
+        "is_record_232",
     ]
     with trace_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -472,6 +656,44 @@ def _build_metadata(cfg: SegmentationConfig, counts: dict[str, int], fingerprint
     if cfg.split.paced:
         split_dict["paced"] = list(cfg.split.paced)
     windowing_meta = _windowing_metadata(cfg)
+    wp2: dict[str, Any] = {
+        "window": windowing_meta.get("window", "multi_beat"),
+        "anchor_refinement": "argmax|x-median|",
+        "label_contract": {
+            "binary": "0=N, 1=S|V|F",
+            "aami": "0=N, 1=S, 2=V, 3=F; Q and non-beat annotations dropped",
+        },
+    }
+    if isinstance(cfg.windowing, AdaptiveWindowConfig):
+        wp2.update(
+            {
+                "family": "B2_adaptive_single_beat",
+                "K": int(cfg.windowing.K),
+                "rr_double_check": [
+                    float(cfg.windowing.eta_cmin),
+                    float(cfg.windowing.eta_cmax),
+                ],
+                "rr_pause_cap": int(cfg.windowing.pause_cap),
+                "length_gate": [int(cfg.windowing.min_len), int(cfg.windowing.max_len)],
+            }
+        )
+    elif isinstance(cfg.windowing, FixedWindowConfig):
+        family = {
+            "rpeak_aligned": "B1a_fixed_512_rpeak",
+            "single_beat": "B1b_single_beat_288_padded_512",
+            "hard": "fixed_hard",
+        }[cfg.windowing.mode]
+        wp2["family"] = family
+        if cfg.windowing.mode == "single_beat":
+            wp2.update(
+                {
+                    "before": int(cfg.windowing.before),
+                    "after": int(cfg.windowing.after),
+                    "source_len": int(cfg.windowing.before + cfg.windowing.after),
+                    "padded_to": int(cfg.windowing.seq_len),
+                    "padding": "edge",
+                }
+            )
     return {
         "dataset_name": cfg.dataset_name,
         "data_source": cfg.data_source,
@@ -482,11 +704,21 @@ def _build_metadata(cfg: SegmentationConfig, counts: dict[str, int], fingerprint
         "lead_fallback": bool(cfg.lead_fallback),
         "split": split_dict,
         "split_fingerprint": fingerprint,
+        "flags": {
+            "record_232": cfg.split.flag_232(),
+            "ds2_locked": True,
+            "inner_validation": {
+                "train": len(cfg.split.train),
+                "val": len(cfg.split.val),
+                "source": "DS1 only",
+            },
+        },
         "counts": counts,
         "preprocess": asdict(cfg.preprocess),
         "windowing": windowing_meta,
         # ECGDataset looks at this top-level key to detect adaptive samples.
         "windowing_method": windowing_meta["windowing_method"],
+        "wp2": wp2,
         "rpeak": asdict(cfg.rpeak),
         "leakage_check": "passed",
         "constraints": {

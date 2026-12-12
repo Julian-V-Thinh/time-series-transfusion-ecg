@@ -380,36 +380,164 @@ class ContextFID(BaseMetric):
 
 
 class FED(BaseMetric):
-    """Fréchet ECG distance using a pretrained ECG encoder.
+    """Fréchet ECG Distance using a pretrained ECGFounder encoder.
 
-    The TransFusion/ECGEN-Eval definition of FED requires a pretrained
-    RetNet-style ECG encoder.  The encoder is deliberately not bundled with
-    this repository, so this class documents the interface and raises a
-    helpful error instead of silently returning a different quantity.
+    FED compares real and synthetic windows in the embedding space of a
+    pretrained ECG foundation model (ECGFounder/Net1D). Embeddings are the
+    global-average-pooled deep features (before the classification head), and
+    the score is the squared Fréchet distance between the two embedding
+    distributions.
+
+    Args:
+        name: Metric key used in reports.
+        checkpoint: Path to an ECGFounder checkpoint (``.pth``). Defaults to
+            ``artifacts/checkpoints/encoders/fed/1_lead_ECGFounder.pth``.
+        in_channels: Number of ECG leads expected by the encoder.
+        n_classes: Number of classes in the pretrained head (needed to load
+            the checkpoint); ignored for embedding extraction.
+        device: Torch device string; ``None`` selects CUDA when available.
+        batch_size: Batch size used for encoding.
+        max_samples: Maximum number of windows sampled from each side.
+        seed: Seed used for subsampling.
+        **kwargs: Extra configuration stored on the instance.
 
     References:
+        Li, J., et al. (2024). An Electrocardiogram Foundation Model Built on
+            over 10 Million Recordings with External Evaluation across
+            Multiple Domains. arXiv:2410.04133.
         Thambawita, V. (2024). *ECGEN-Eval*.
-        https://github.com/vlbthambawita/ECGEN-Eval
+            https://github.com/vlbthambawita/ECGEN-Eval
+        Heusel, M., et al. (2017). GANs trained by a two time-scale update
+            rule converge to a local Nash equilibrium. NeurIPS 2017.
     """
 
-    def compute(self, *args: Any, **kwargs: Any) -> float:
-        """Explain that a pretrained encoder is required.
+    def __init__(
+        self,
+        name: str = "fed",
+        checkpoint: Optional[str | Path] = None,
+        in_channels: int = 1,
+        n_classes: int = 150,
+        device: Optional[str] = None,
+        batch_size: int = 64,
+        max_samples: int = 256,
+        seed: int = 42,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(name, **kwargs)
+        self.checkpoint = (
+            Path(checkpoint)
+            if checkpoint is not None
+            else Path("artifacts/checkpoints/encoders/fed/1_lead_ECGFounder.pth")
+        )
+        self.in_channels = int(in_channels)
+        self.n_classes = int(n_classes)
+        self.device = device
+        self.batch_size = int(batch_size)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+        self.encoder: Any = None
+
+    def _resolve_device(self) -> "Any":
+        import torch
+
+        if self.device is not None:
+            return torch.device(self.device)
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _build_encoder(self) -> Any:
+        from src.models.ecgfounder import build_ecgfounder
+
+        return build_ecgfounder(
+            in_channels=self.in_channels, n_classes=self.n_classes
+        )
+
+    def load(self, checkpoint: Optional[str | Path] = None) -> "FED":
+        """Load a pretrained ECGFounder encoder checkpoint.
 
         Args:
-            *args: Ignored metric inputs.
-            **kwargs: Ignored metric inputs.
+            checkpoint: Optional checkpoint path override.
 
         Returns:
-            Never returns.
+            This metric instance.
 
         Raises:
-            NotImplementedError: Always, because the pretrained encoder is not
-                distributed with this project.
+            FileNotFoundError: If the checkpoint does not exist.
         """
-        raise NotImplementedError(
-            "FED requires a pretrained ECG encoder; use ContextFID or pass a "
-            "fitted TS2Vec encoder to ContextFID.compute(encoder=...)."
-        )
+        import torch
+
+        path = Path(checkpoint) if checkpoint is not None else self.checkpoint
+        if not path.exists():
+            # also try singular 'checkpoint' for convenience
+            alt = Path(str(path).replace("artifacts/checkpoints/", "artifacts/checkpoint/"))
+            if alt.exists():
+                path = alt
+            else:
+                raise FileNotFoundError(f"FED checkpoint not found: {path}")
+        obj = torch.load(path, map_location="cpu", weights_only=False)
+        state = obj["state_dict"] if isinstance(obj, dict) and "state_dict" in obj else obj
+        model = self._build_encoder()
+        model.load_state_dict(state, strict=False)
+        model.to(self._resolve_device())
+        model.eval()
+        self.encoder = model
+        self.checkpoint = path
+        return self
+
+    def _encode(self, data: np.ndarray) -> np.ndarray:
+        """Encode windows into ECGFounder deep features.
+
+        Args:
+            data: Windows with shape ``(N, T, C)``.
+
+        Returns:
+            Feature matrix with shape ``(N, D)``.
+        """
+        import torch
+
+        if self.encoder is None:
+            self.load()
+        device = self._resolve_device()
+        self.encoder.eval()
+        feats: list[np.ndarray] = []
+        with torch.no_grad():
+            for start in range(0, len(data), self.batch_size):
+                chunk = np.asarray(
+                    data[start : start + self.batch_size], dtype=np.float32
+                )
+                # (N, T, C) -> (N, C, T)
+                x = torch.from_numpy(chunk.transpose(0, 2, 1)).to(device)
+                out = self.encoder(x)
+                if isinstance(out, (tuple, list)):
+                    out = out[1]
+                feats.append(out.detach().cpu().numpy().astype(np.float64))
+        return np.concatenate(feats, axis=0)
+
+    def compute(
+        self,
+        real: Any,
+        fake: Any,
+        *,
+        checkpoint: Optional[str | Path] = None,
+        max_samples: Optional[int] = None,
+    ) -> float:
+        """Compute FED (Fréchet distance on ECGFounder embeddings).
+
+        Args:
+            real: Real windows with shape ``(N, T, C)``.
+            fake: Synthetic windows with the same ``T`` and ``C``.
+            checkpoint: Optional checkpoint path override.
+            max_samples: Optional override for subsampling limit.
+
+        Returns:
+            Squared Fréchet distance. Lower is better.
+        """
+        limit = self.max_samples if max_samples is None else int(max_samples)
+        real_arr, fake_arr = as_pair(real, fake, max_samples=limit, seed=self.seed)
+        if checkpoint is not None or self.encoder is None:
+            self.load(checkpoint)
+        real_features = self._encode(real_arr)
+        fake_features = self._encode(fake_arr)
+        return frechet_distance(real_features, fake_features)
 
 
 class ACF(BaseMetric):

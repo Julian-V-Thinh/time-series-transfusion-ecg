@@ -15,7 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from configs import AAMI_MAP, DatasetSplit, SplitConfig, build_dataset_split
+from configs import (
+    AAMI_MAP,
+    DatasetSplit,
+    SplitConfig,
+    assert_training_uses_ds1_only,
+    binary_label,
+    build_dataset_split,
+)
 from scripts._common import DEFAULT_PROCESSED_DIR, DEFAULT_RAW_DIR, ensure_dir, write_json
 from src.data.loader.loader_gen import ECGDataset, ECGGroupAwareBatchSampler, collate_pad
 from src.data.processing.preprocessing import PreprocessConfig
@@ -115,6 +122,9 @@ def build_windowing_config(args: argparse.Namespace) -> FixedWindowConfig | Adap
 
 def run_segmentation_stage(args: argparse.Namespace) -> dict[str, Any]:
     split = build_dataset_split(SplitConfig())
+    # Validate the locked protocol: inner train/val come from DS1 and are
+    # patient-disjoint from the locked DS2 test pool.
+    assert_training_uses_ds1_only(split, allow_ds2=True)
     if args.max_records_per_split and args.max_records_per_split > 0:
         n = args.max_records_per_split
         split = DatasetSplit(
@@ -155,39 +165,54 @@ def _load_record_annotations(raw_dir: Path, record_id: str) -> tuple[np.ndarray,
 def build_labels_and_r_ratio(
     ds: ECGDataset, raw_dir: Path
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Derive binary labels (0=N, 1=abnormal) and r_ratio from trace + annotations."""
+    """Return binary labels and r_ratio.
+
+    Prefers the per-beat fields persisted by the WP1/WP2 segmentation
+    (``y_bin`` and ``r_ratio``) and falls back to annotation lookup for old
+    artefacts.  Q / paced / non-beat annotations are dropped, not treated as
+    abnormal.
+    """
     ann_cache: dict[str, tuple[np.ndarray, list[str]]] = {}
     labels = np.zeros(len(ds), dtype=np.int64)
-    default_r = 0.5 if ds.is_adaptive else 0.5
-    r_ratios = np.full(len(ds), default_r, dtype=np.float32)
+    r_ratios = np.full(len(ds), 0.5, dtype=np.float32)
 
     for i in range(len(ds)):
         trace = ds.get_trace(i)
         rec = str(trace.get("record_id", ""))
-        if not rec:
-            continue
-        if rec not in ann_cache:
-            try:
-                ann_cache[rec] = _load_record_annotations(raw_dir, rec)
-            except Exception:
-                ann_cache[rec] = (np.empty(0, dtype=np.int64), [])
-        samples, symbols = ann_cache[rec]
 
-        start = int(float(trace.get("start_sample", 0)))
-        end = int(float(trace.get("end_sample", start + 1)))
-        length = max(int(float(trace.get("length", end - start))), 1)
+        persisted = trace.get("y_bin")
+        if persisted not in (None, ""):
+            labels[i] = int(float(persisted))
+        elif rec:
+            if rec not in ann_cache:
+                try:
+                    ann_cache[rec] = _load_record_annotations(raw_dir, rec)
+                except Exception:
+                    ann_cache[rec] = (np.empty(0, dtype=np.int64), [])
+            samples, symbols = ann_cache[rec]
+            if samples.size:
+                start = int(float(trace.get("start_sample", 0)))
+                end = int(float(trace.get("end_sample", start + 1)))
+                in_win = (samples >= start) & (samples < end)
+                win_labels = [
+                    binary_label(sym)
+                    for sym, ok in zip(symbols, in_win.tolist())
+                    if ok
+                ]
+                labels[i] = 1 if any(v == 1 for v in win_labels) else 0
 
-        if samples.size:
-            in_win = (samples >= start) & (samples < end)
-            win_syms = [s for s, ok in zip(symbols, in_win.tolist()) if ok]
-            is_abnormal = any(AAMI_MAP.get(s, 0) != 0 for s in win_syms)
-            labels[i] = 1 if is_abnormal else 0
-
-        anchor = trace.get("anchor_rpeak", None)
-        if anchor not in (None, "", -1, "-1"):
-            anchor_i = int(float(anchor))
-            if start <= anchor_i < end:
-                r_ratios[i] = float((anchor_i - start) / length)
+        persisted_r = trace.get("r_ratio")
+        if persisted_r not in (None, ""):
+            r_ratios[i] = float(persisted_r)
+        else:
+            start = int(float(trace.get("start_sample", 0)))
+            end = int(float(trace.get("end_sample", start + 1)))
+            length = max(int(float(trace.get("length", end - start))), 1)
+            anchor = trace.get("anchor_rpeak", None)
+            if anchor not in (None, "", -1, "-1"):
+                anchor_i = int(float(anchor))
+                if start <= anchor_i < end:
+                    r_ratios[i] = float((anchor_i - start) / length)
 
     r_ratios = np.clip(r_ratios, 1e-3, 1.0 - 1e-3)
     return labels, r_ratios
@@ -357,7 +382,12 @@ def main() -> None:
     # 2) LOAD
     print("[e2e] Stage 2/4: build loader + labels")
     ds_train = ECGDataset(processed_dir, split="train", channel_first=True)
-    print(f"[e2e] dataset.is_adaptive={ds_train.is_adaptive} n={len(ds_train)} leads={ds_train.num_leads}")
+    flags = ds_train.metadata.get("flags", {})
+    print(
+        f"[e2e] dataset.is_adaptive={ds_train.is_adaptive} n={len(ds_train)} "
+        f"leads={ds_train.num_leads} | DS2 locked={flags.get('ds2_locked')} "
+        f"record232={flags.get('record_232')}"
+    )
 
     labels_all, rratio_all = build_labels_and_r_ratio(ds_train, Path(args.raw_dir))
     n_abn = int(labels_all.sum())

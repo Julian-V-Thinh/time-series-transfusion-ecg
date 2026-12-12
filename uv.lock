@@ -23,6 +23,7 @@ name = "adaptive-length-ecg-transfusion"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "dtw-python" },
     { name = "einops" },
     { name = "loguru" },
     { name = "numpy" },
@@ -57,6 +58,7 @@ track = [
 
 [package.metadata]
 requires-dist = [
+    { name = "dtw-python", specifier = ">=1.9.0" },
     { name = "einops", specifier = ">=0.8.2" },
     { name = "loguru", specifier = ">=0.7,<1.0" },
     { name = "numpy", specifier = ">=1.26,<2.3" },

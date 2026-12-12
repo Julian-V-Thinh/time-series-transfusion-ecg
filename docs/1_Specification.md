@@ -9,6 +9,10 @@
 ## 2. Research Objectives
 - **Aim:** Mục tiêu tổng quát.
 - **Research Questions:** Các câu hỏi nghiên cứu.
+  1. TransFusion có thể tạo sinh dữ liệu ECG mang tính chân thực hay không
+  2. Adaptive RR interval có giúp biểu diễn được nhiều hơn hay không
+  3. RR interval có giúp được được gì trong các tác vụ hạ nguồn hay không 
+
 - **Hypotheses:** Giả thuyết cần kiểm chứng (nếu có).
 - **Expected Contributions:** Đóng góp dự kiến.
 
@@ -38,7 +42,7 @@
 
 | Endpoint | Câu hỏi | Chỉ số chính (khai báo trước khi chạy) |
 | --- | --- | --- |
-| E1 Chân thực | Dữ liệu sinh có giống dữ liệu thật không | Context-FID hoặc MMD (CHỜ: chọn một) và tỉ lệ đoạn sinh có đúng hai đỉnh R hợp lệ |
+| E1 Chân thực | Dữ liệu sinh có giống dữ liệu thật không | Context-FID hoặc MMD (CHỜ: chọn một) và tỉ lệ đoạn sinh có đúng một đỉnh R neo hợp lệ (nhánh adaptive) hoặc số đỉnh R khai báo trước (nhánh fixed) |
 | E2 Thay thế | Huấn luyện chỉ bằng dữ liệu sinh có cho kết quả tương đương dữ liệu thật không | AUROC của TSTR trên test thật; kiểm định tương đương (TOST) với biên δ (CHỜ) |
 | E3 Bổ trợ khi thiếu dữ liệu | Thêm dữ liệu sinh có giúp khi dữ liệu thật ít không | Đường cong AUROC theo 10%, 25%, 50%, 100% dữ liệu thật, có và không có dữ liệu sinh |
 
@@ -102,35 +106,38 @@
 
 -----
 
-## Một số thống kê (AI run): tìm bảng tổng hợp lại
+## Một số thống kê (AI run, split khóa 18/4/21)
 
-| Tập | Đoạn | N | S | V | F | Q | Bất thường |
+Phân đoạn **một nhịp** (single-beat adaptive) trên split khóa. Nhãn lấy từ
+annotation của nhịp neo; Q và non-beat bị loại khỏi N/S/V/F (cột "Bỏ nhãn").
+
+| Tập (số bản ghi) | Đoạn | N | S | V | F | Bỏ nhãn | Bất thường |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Train (DS1, 22 bản ghi) | 50.955 | 42.247 | 1.414 | 6.461 | 819 | 14 | 17,1% |
-| DS2 (22 bản ghi) | 49.646 | 40.166 | 2.458 | 6.247 | 763 | 12 | 19,1% |
-| Paced (4 bản ghi) | 8.749 | 324 | 0 | 267 | 0 | 8.158 | 96,3% |
+| Train nội bộ DS1 (18) | 41.576 | 37.510 | 721 | 2.944 | 391 | 10 | 9,8% |
+| Validation nội bộ DS1 (4) | 9.721 | 8.872 | 171 | 653 | 25 | 0 | 8,7% |
+| Test DS2 khóa (21) | 47.576 | 42.195 | 1.782 | 3.202 | 387 | 10 | 11,3% |
+| Paced (4) | 8.761 | 506 | 0 | 227 | 0 | 8.028 | — (Q) |
 
-**Tỉ lệ cửa sổ cố định 512 mẫu chứa 0, 1, 2 trở lên đỉnh R**
-
-| Tập | 0 đỉnh | 1 đỉnh | 2 đỉnh trở lên |
-| --- | --- | --- | --- |
-| Train | 0,5% | 26,4% | 73,1% |
-| DS2 | 0,9% | 29,8% | 69,3% |
-| Paced | 0,0% | 27,7% | 72,3% |
-
-**Gom nhóm theo dung sai (tham chiếu là train)**
-
-| Dung sai | Số nhóm | Nhóm lớn (từ 100 đoạn) | Đoạn train nằm ngoài nhóm lớn | DS2 ngoài nhóm lớn |
-| --- | --- | --- | --- | --- |
-| ±1,5% | 78 | 35 | 1,5% | 3,1% |
-| ±2,5% | 53 | 24 | 0,7% | 2,4% |
-| ±5% | 30 | 13 | 0,4% | 2,4% |
-
-- Độ dài đoạn train: p5 = 394, trung vị = 557, p95 = 825, p99 = 914 mẫu. Trung vị đã vượt 512, nên cửa sổ cố định cắt cụt nhiều đoạn hai nhịp; khoảng 1/4 cửa sổ 512 chỉ chứa một đỉnh R.
-- Mặc định giữ ±2,5% (24 nhóm lớn, trung bình khoảng 2.100 đoạn, nhóm lớn nhất 7.021); ±5% chỉ là phân tích độ nhạy.
-- Mô phỏng padding ở ±2,5%: loại 0,74% train và 2,36% DS2 khi P\_max = 0; P\_max = 0,10 còn 0,40% train. Lớp bất thường bị loại 2,2% so với 0,44% của lớp N khi P\_max = 0, nên cần P\_max = 0,10 để cả hai dưới 1%.
-- Padding gần như không cứu được DS2: các đoạn bị loại là ngoại lai dài (S bị loại khoảng 9%), không có nhóm dài hơn để đệm. Việc loại chỉ ảnh hưởng tập huấn luyện sinh; tập đánh giá thật nên giữ đủ và ghi riêng số đoạn không vào nhóm.
-- Q không vắng mặt: 14 đoạn train, 12 đoạn DS2; vẫn gom vào lớp bất thường.
-- Số S ở DS2 gấp 1,7 lần ở train (2.458 so với 1.414), và 1.655 trong số đó thuộc bản ghi 232: kết quả theo lớp S ở test phụ thuộc gần hết vào một bệnh nhân, cần báo cáo kèm khoảng tin cậy theo bản ghi.
-- Paced đẩy tỉ lệ bất thường của train từ 17,1% lên 28,7% và gần như toàn Q; giữ paced làm trục kiểm tra độ bền riêng, không trộn vào train chính.
-- Vẫn chưa biết: biên an toàn thật của CNN (cần dữ liệu tín hiệu), và liệu hệ số 0,5, 0,6 có đúng như bài báo.
+- Cửa sổ adaptive một nhịp luôn nằm trong cổng `[144, 540]` mẫu. Train: p5 = 176,
+  trung vị = 257, p95 = 391, p99 = 419, max = 448. Test: p5 = 191, trung vị = 257,
+  p95 = 416, p99 = 443, max = 504. Trung vị khoảng 257 mẫu, thấp hơn nhiều so với
+  512, nên cửa sổ cố định 512 thường chứa hơn một nhịp.
+- Guard một nhịp giữ **đúng một R** trong 98,2% cửa sổ train và 97,9% cửa sổ
+  test; 1,8–2,1% còn lại chứa 2 R do RR rất ngắn làm cửa sổ bị nới lên 144 mẫu,
+  và dưới 0,05% chứa từ 3 R. Không có cửa sổ 0 R.
+- **B1a cố định 512 mẫu tâm R** (dùng làm baseline): tỉ lệ cửa sổ chứa đúng 1 đỉnh
+  R là 47,8% ở train, 46,7% ở test; chứa 2 đỉnh trở lên là 52,2% / 53,3%; không có
+  cửa sổ 0 đỉnh. Paced: 91,2% một đỉnh, 8,8% từ hai đỉnh.
+- **B1b một nhịp 108 + 180 = 288 mẫu**, edge-pad lên 512 với R tại mẫu 256: mỗi
+  cửa sổ đúng một nhịp nguồn, nhưng đuôi pad là hằng số nên phải đánh dấu rõ khi
+  tính các chỉ số phổ/ACF.
+- S ở test gấp khoảng 2,5 lần train trong tập cửa sổ (1.782 so với 721). Trong
+  1.782 cửa sổ S của test, **1.382 (77,6%) thuộc bản ghi 232**. Kết quả lớp S ở
+  test vì vậy phụ thuộc phần lớn vào một bệnh nhân; phải báo cáo kèm khoảng tin
+  cậy theo bản ghi và con số có/không có 232.
+- Q gần như chỉ xuất hiện ở trục paced: 8.028/8.761 cửa sổ paced bị loại nhãn
+  (Q/non-beat). Ở train và test chỉ có 10 cửa sổ mỗi tập bị loại. Q **không** được
+  gộp vào lớp bất thường trong hợp đồng nhãn chính; paced giữ làm trục kiểm tra độ
+  bền riêng, không trộn vào train chính.
+- Vẫn chưa biết: biên an toàn thật của CNN (cần dữ liệu tín hiệu), và liệu hệ số
+  0,45/1,45 và `K = 16` có đúng như bài báo trong mọi trường hợp.

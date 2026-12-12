@@ -47,7 +47,7 @@ from bucket_dataset import (
     make_synthetic_ecg_smoke_dataset,
     save_ecg_beats_npz,
 )
-from transfusion_model import (
+from src.cond_transfusion import (
     NULL_CLASS_ID,
     CosineDiffusion,
     ExponentialMovingAverage,
