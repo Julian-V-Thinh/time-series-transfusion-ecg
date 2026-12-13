@@ -28,3 +28,8 @@ def build_windower(cfg: dict):
 
     return WINDOW_REGISTRY[name](**cfg.get("params", {}))
 
+
+# Import built-in windowers so their ``@register_windower`` decorators run.
+from . import fixed  # noqa: E402,F401
+from . import adaptive_rr  # noqa: E402,F401
+

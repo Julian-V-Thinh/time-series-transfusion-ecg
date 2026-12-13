@@ -25,29 +25,16 @@ trace next to each window.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from math import ceil
-from typing import Any, List, Optional, Sequence, Tuple
-
-import numpy as np
-
-from .base import BaseWindower
-
-from src.data.feature import HamiltonTompkinsConfig, HamiltonTompkinsDetector
-
-# [Loại]_[Cơ chế]_[Ràng buộc]
-
-from __future__ import annotations
-
 from collections import deque
 from dataclasses import dataclass, replace
+from math import ceil
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import register_windower
 from .base import BaseWindower
-from .registry import register_windower
-from src.data.feature.rpeak_detector import HamiltonTompkinsConfig, HamiltonTompkinsDetector
+from src.data.features import HamiltonTompkinsConfig, HamiltonTompkinsDetector
 
 __all__ = [
     "AdaptiveRRConfig",
@@ -559,6 +546,7 @@ class AdaptiveRRWindower(BaseWindower):
             segmenter = AdaptiveRRIntervalSegmenter(cfg=cfg, refine_anchor=refine_anchor)
         self.segmenter = segmenter
         self._last_plan: Optional[WindowPlan] = None
+        self._last_peaks: Optional[np.ndarray] = None
 
     def apply(
         self,
@@ -576,6 +564,7 @@ class AdaptiveRRWindower(BaseWindower):
 
         seg = self.segmenter
         peaks, origin, _ = seg.prepare_peaks(arr[:, 0], rpeaks, record_id)
+        self._last_peaks = peaks
         km = None
         if keep_mask is not None:
             km = np.asarray(keep_mask, dtype=bool).reshape(-1)
@@ -594,6 +583,10 @@ class AdaptiveRRWindower(BaseWindower):
 
     def last_plan(self) -> Optional[WindowPlan]:
         return self._last_plan
+
+    def last_peaks(self) -> Optional[np.ndarray]:
+        """Refined R-peaks the most recent :meth:`apply` windows are anchored on."""
+        return self._last_peaks
 
 
 RRintervalAdaptiveWindowing = AdaptiveRRWindower

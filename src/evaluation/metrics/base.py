@@ -1151,4 +1151,3 @@ def as_labels(labels: Any, name: str = "labels") -> np.ndarray:
 #             if np.isfinite(numeric):
 #                 flat[name] = numeric
 #     return flat
-#

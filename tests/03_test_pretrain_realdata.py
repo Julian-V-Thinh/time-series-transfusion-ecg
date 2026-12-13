@@ -26,7 +26,7 @@ from src.data.processing import (
     bandpass_filter,
     preprocess_record,
 )
-from src.data.segmentation.seg_gen import (
+from src.data.segmentation.segmenter import (
     FixedWindowConfig,
     SegmentationConfig,
     run_fixed_segmentation,

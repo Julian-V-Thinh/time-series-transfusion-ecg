@@ -1,3 +1,14 @@
+Quy tắc 1: Đặt tên thư mục theo cấu trúc [Mục đích]_[Biến thể]_[Seed]Đừng dùng tên ngẫu nhiên của MLflow/WandB (kiểu run_8f92a1b hay lively-aardvark-12) làm tên thư mục trên ổ cứng. Khi mở terminal ls artifacts/2_training_runs/, mắt người phải đọc được ngay:gen_fiwin250_uncond_s42gen_adwin_rr_cond_s42gen_adwin_rr_cond_s100 (chạy lại với seed khác để tính mean ± std cho paper)
+Quy tắc 2: File .npz của Adaptive-Length BẮT BUỘC phải lưu kèm mask và lengthsVì bạn làm Adaptive-Length ECG, độ dài thực tế của mỗi nhịp tim $L_i$ là khác nhau trước khi pad về $L_{\max}$ để đưa vào batch:signals: shape (N, C, L_max) — tín hiệu đã pad (thường pad bằng 0 hoặc giá trị biên).lengths: shape (N,) — độ dài thực tế trước khi pad (ví dụ: 214, 340, 289).masks: shape (N, L_max) — tensor boolean/binary (1 ở vùng tín hiệu thật, 0 ở vùng padding).Lưu ý: Nếu không lưu masks trong 3_synthetic_datasets/, lúc tính metric Context-FID hay FED, phần đuôi padding vô nghĩa sẽ làm sai lệch hoàn toàn vector đặc trưng của encoder!
+Quy tắc 3: Cơ chế "Đóng băng cấu hình" (config.yaml tại chỗ)Mỗi thư mục con trong 1_processed_data, 2_training_runs, và 3_synthetic_datasets đều phải có một file config.yaml nằm bên trong.Khi 02_train_generator.py chạy, nó đọc config từ 1_processed_data/.../config.yaml và nối thêm config của model rồi lưu xuống 2_training_runs/.../config.yaml.Nhờ vậy, dù bạn có sửa code hay sửa file config gốc ở thư mục configs/ bao nhiêu lần đi nữa, toàn bộ lịch sử của các thư mục kết quả cũ vẫn nguyên vẹn 100%.
+Quy tắc 4: Xuất thẳng bảng LaTeX (summary_table.tex) và hình Vector (.pdf)Ở tầng 4_evaluations/, hãy lập trình để script đánh giá tự động xuất ra:File .csv để bạn mở xem nhanh trên terminal hoặc Excel.File .tex (dùng pandas.DataFrame.to_latex()) đã định dạng sẵn dấu ± (mean ± std qua các seed) và in đậm (bold) giá trị tốt nhất. Khi viết paper trên Overleaf, bạn chỉ cần \input{tables/summary_table.tex}, tuyệt đối không gõ tay từng con số để tránh sai sót đáng tiếc.
+
+
+
+
+
+
+
  "Mô hình sinh không phụ thuộc nhiệm vụ" (Task-Agnostic Generative Modeling)/ "Sinh dữ liệu tổng hợp định hướng độ trung thực" (Fidelity-Oriented Synthetic Data Generation).
 - tương đồng về mặt phân phối 
 - tương đồng về hình thái 

@@ -1,3 +1,9 @@
+"""End-to-end tests for the reorganized processing + segmentation pipeline.
+
+Uses the new entrypoints in ``src.data.segmentation.segmenter`` and the
+windowing registry in ``src.data.segmentation.windowing`` (fixed + adaptive).
+"""
+
 from __future__ import annotations
 
 import csv
@@ -19,12 +25,13 @@ from configs import (
     save_split_manifest,
     split_fingerprint,
 )
+from src.data.features import build_rpeak_source
 from src.data.processing.preprocessing import (
     PreprocessConfig,
     preprocess_record,
     preprocess_record_traced,
 )
-from src.data.segmentation.seg_gen import (
+from src.data.segmentation.segmenter import (
     AdaptiveWindowConfig,
     FixedWindowConfig,
     RPeakConfig,
@@ -32,12 +39,14 @@ from src.data.segmentation.seg_gen import (
     run_adaptive_segmentation,
     run_fixed_segmentation,
 )
-from src.data.segmentation.windowing.adwin import (
+from src.data.segmentation.windowing.adaptive_rr import (
     AdaptiveRRIntervalSegmenter,
     AdaptiveRRWindower,
 )
-from src.data.segmentation.windowing.fiwin import RPeakAlignedWindowing
-from src.data.segmentation.windowing.rpeak_sources import build_rpeak_source
+from src.data.segmentation.windowing.fixed import (
+    RPeakAlignedFixedWindowing,
+    SingleBeatEdgePaddedWindowing,
+)
 from src.utils.utils import DEFAULT_LEAD_NAME, load_raw_record, resolve_lead
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -198,44 +207,50 @@ def test_rpeak_sources_and_adaptive_windowing():
     det = build_rpeak_source("detector", fs=360.0).extract(x[:, 0])
     assert ann.peaks.size > 1000
     assert ann.metadata["source"] == "ann"
+    assert det.metadata["source"] == "detector"
     # The deterministic detector should recover nearly all annotated beats.
     assert abs(ann.peaks.size - det.peaks.size) < 0.05 * ann.peaks.size
 
-    segmenter = AdaptiveRRIntervalSegmenter(fs=360.0, rpeak_source=build_rpeak_source("ann", data_dir=str(RAW_DIR)))
-    windower = AdaptiveRRWindower(segmenter, method="II")
+    segmenter = AdaptiveRRIntervalSegmenter(
+        fs=360.0, rpeak_source=build_rpeak_source("ann", data_dir=str(RAW_DIR))
+    )
+    windower = AdaptiveRRWindower(segmenter)
     windows, spans = windower.apply(x, record_id="100")
     lengths = np.asarray([e - s for s, e in spans])
     assert windows.dtype == object and windows.ndim == 1
     assert lengths.min() >= 144 and lengths.max() <= 540
     assert lengths.max() > lengths.min()
-    result = windower.last_result()
-    assert result.metadata["source"] == "ann"
-    assert result.metadata["window"] == "single_beat"
-    assert len(result.detections) == len(spans)
-    assert all(144 <= d.length <= 540 for d in result.detections)
-    # Refined anchors are stored and stay inside the signal.
-    assert result.rpeaks and max(result.rpeaks) < x.shape[0]
 
-    fixed = RPeakAlignedWindowing(seq_len=512, step_beats=2)
+    plan = windower.last_plan()
+    assert plan is not None
+    assert plan.stats["method"] == "adaptive_rr"
+    assert len(plan.starts) == len(spans) == len(windows)
+    assert all(144 <= int(length) <= 540 for length in plan.lengths)
+    # Refined anchors are stored and stay inside the signal.
+    refined = windower.last_peaks()
+    assert refined is not None and refined.size > 0
+    assert int(refined.max()) < x.shape[0]
+
+    fixed = RPeakAlignedFixedWindowing(seq_len=512, step_beats=2)
     fwindows, fspans = fixed.apply(x, ann.peaks)
     assert fwindows.shape[1:] == (512, 1)
     assert all(e - s == 512 for s, e in fspans)
 
 
 def test_b1b_single_beat_288_edge_padded_to_512():
-    from src.data.segmentation.windowing.fiwin import SingleBeatFixedWindowing
-
     signal, _ = load_raw_record(str(RAW_DIR), "100", leads=[0])
     x = np.asarray(signal, dtype=np.float32)
-    peaks = build_rpeak_source("ann", data_dir=str(RAW_DIR)).extract(x[:, 0], record_id="100").peaks
+    peaks = build_rpeak_source("ann", data_dir=str(RAW_DIR)).extract(
+        x[:, 0], record_id="100"
+    ).peaks
 
-    windower = SingleBeatFixedWindowing(before=108, after=180, pad_to=512, step_beats=1)
+    windower = SingleBeatEdgePaddedWindowing(before=108, after=180, pad_to=512, step_beats=1)
     windows, spans = windower.apply(x, peaks)
     assert windows.shape[1:] == (512, 1)
-    assert len(windows) == len(peaks)
+    assert len(windows) == len(np.unique(peaks))
     assert all(e - s == 288 for s, e in spans)
     # R is placed at the configured offset (256) and padding replicates edges.
-    for peak, (start, end) in zip(peaks, spans):
+    for peak, (start, end) in zip(np.unique(peaks), spans):
         assert start == int(peak) - 108
         assert end == start + 288
     assert np.isfinite(windows).all()
@@ -267,7 +282,7 @@ def test_fixed_and_adaptive_segmentation_artifacts(tmp_path: Path):
         processed_root_dir=str(adaptive_dir),
         split=split,
         preprocess=pre,
-        windowing=AdaptiveWindowConfig(method="II"),
+        windowing=AdaptiveWindowConfig(),
         rpeak=RPeakConfig(strategy="ann"),
         smoke=True,
     )

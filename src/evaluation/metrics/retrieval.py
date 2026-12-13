@@ -4,7 +4,7 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
-from ..base import BaseMetric, as_3d, as_labels, flatten_samples, pairwise_sq_dists
+from .base import BaseMetric, as_3d, as_labels, flatten_samples, pairwise_sq_dists
 
 
 def _dtw_rerank_top_m(
