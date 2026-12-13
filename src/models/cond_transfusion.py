@@ -1,5 +1,5 @@
-"""
-Masked Conditional TransFusion (Direction A — Fidelity-Driven & Task-Agnostic).
+
+"""Masked Conditional TransFusion (Direction A — Fidelity-Driven & Task-Agnostic).
 
 Architecture grounded in Sikder, Ramachandranpillai & Heintz (2023),
 "TransFusion: Generating Long, High Fidelity Time Series using Diffusion Models
@@ -10,7 +10,7 @@ with Transformers" (arXiv:2307.12667):
     -> Linear(d_model -> 1).
 
 Direction A Extensions for Variable-Length Adaptive-RR ECG Beats:
-  1. Native variable-length support via `src_key_padding_mask` + strict zeroing
+  1. Native variable-length support via ``src_key_padding_mask`` + strict zeroing
      on padded timesteps + Masked Diffusion MSE Loss (zero wave-warping).
   2. Fidelity-driven conditioning via AdaLN-Zero using timestep t, class y with
      stochastic Label Dropout (y -> NULL token with p_drop = 0.20), sequence
@@ -20,7 +20,6 @@ Direction A Extensions for Variable-Length Adaptive-RR ECG Beats:
        - Pool U: pure unconditional p(x) via y = NULL_CLASS_ID
        - Pool C-Matched: conditional p(x | y, L) at DS1 natural prior.
 """
-
 from __future__ import annotations
 
 import copy
@@ -32,9 +31,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
-
 NULL_CLASS_ID = 2  # 0 = Normal, 1 = Abnormal, 2 = NULL (unconditional)
+
 
 @dataclass
 class TransFusionConfig:
@@ -65,7 +63,7 @@ class SinusoidalPositionalEncoding(nn.Module):
         )
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)
-        self.register_buffer("pe", pe.unsqueeze(0), persistent=False)  # (1, max_len, D)
+        self.register_buffer("pe", pe.unsqueeze(0), persistent=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         seq_len = x.size(1)
@@ -107,10 +105,7 @@ def _modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torc
 
 
 class AdaLNTransformerEncoderLayer(nn.Module):
-    """
-    Bidirectional Pre-LN Transformer Encoder block with AdaLN-Zero conditioning
-    and strict padding-mask enforcement.
-    """
+    """Bidirectional Pre-LN Transformer Encoder block with AdaLN-Zero conditioning."""
 
     def __init__(
         self,
@@ -139,7 +134,6 @@ class AdaLNTransformerEncoderLayer(nn.Module):
             nn.SiLU(),
             nn.Linear(d_model, 6 * d_model),
         )
-        # Zero-initialize modulation projection for stable diffusion training
         nn.init.zeros_(self.ada_ln[-1].weight)
         nn.init.zeros_(self.ada_ln[-1].bias)
 
@@ -172,24 +166,19 @@ class AdaLNTransformerEncoderLayer(nn.Module):
 
 
 class MaskedConditionalTransFusion(nn.Module):
-    """
-    6-layer Bidirectional Transformer Encoder denoiser for variable-length
-    1D ECG beats with Label Dropout (unconditional + conditional in one model).
-    """
+    """6-layer Bidirectional Transformer Encoder denoiser for variable-length 1D ECG beats."""
 
     def __init__(self, config: TransFusionConfig) -> None:
         super().__init__()
         self.config = config
-        self.null_class_id = config.num_classes  # e.g., 2 when num_classes=2
+        self.null_class_id = config.num_classes
 
         self.input_proj = nn.Linear(config.in_channels, config.d_model)
         self.pos_enc = SinusoidalPositionalEncoding(config.d_model, config.max_seq_len)
 
         self.time_emb = SinusoidalTimestepEmbedding(config.d_model)
-        # num_classes + 1 slots: [0..num_classes-1] + NULL_CLASS_ID
         self.class_emb = nn.Embedding(config.num_classes + 1, config.d_model)
 
-        # Continuous structural condition: normalized log(L) and optional r_ratio
         struct_dim = 2 if config.use_r_ratio else 1
         self.struct_mlp = nn.Sequential(
             nn.Linear(struct_dim, config.d_model),
@@ -236,7 +225,6 @@ class MaskedConditionalTransFusion(nn.Module):
                 (batch_size,), self.null_class_id, device=device, dtype=torch.long
             )
 
-        # Smooth, scale-free length encoding around physiological beat length (~300 samples)
         log_len = (torch.log(lengths.float().clamp_min(1.0)) - math.log(300.0)).unsqueeze(-1)
         if self.config.use_r_ratio:
             if r_ratio is None:
@@ -247,8 +235,7 @@ class MaskedConditionalTransFusion(nn.Module):
         else:
             struct_in = log_len
 
-        cond = self.time_emb(t) + self.class_emb(y) + self.struct_mlp(struct_in)
-        return cond
+        return self.time_emb(t) + self.class_emb(y) + self.struct_mlp(struct_in)
 
     def forward(
         self,
@@ -259,23 +246,11 @@ class MaskedConditionalTransFusion(nn.Module):
         r_ratio: Optional[torch.Tensor] = None,
         padding_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """
-        Args:
-            x_t: Noisy ECG batch, shape (B, L_max, 1).
-            t: Diffusion timesteps in [0, T-1], shape (B,).
-            lengths: Valid beat lengths L_i, shape (B,).
-            y: Class labels in {0, 1, NULL_CLASS_ID}, shape (B,).
-            r_ratio: Relative R-peak index r_idx / L_i in (0, 1), shape (B,).
-            padding_mask: Bool tensor (B, L_max), True at padded positions.
-        Returns:
-            eps_pred: Predicted Gaussian noise, shape (B, L_max, 1), strictly 0 on padded positions.
-        """
         if padding_mask is None:
             seq_len = x_t.size(1)
             positions = torch.arange(seq_len, device=x_t.device).unsqueeze(0)
             padding_mask = positions >= lengths.unsqueeze(1)
 
-        # Guarantee zero leakage from any garbage values in padded slots
         x_clean = x_t.masked_fill(padding_mask.unsqueeze(-1), 0.0)
         h = self.pos_enc(self.input_proj(x_clean))
         h = h.masked_fill(padding_mask.unsqueeze(-1), 0.0)
@@ -293,10 +268,7 @@ class MaskedConditionalTransFusion(nn.Module):
 
 
 class CosineDiffusion(nn.Module):
-    """
-    Cosine-schedule DDPM training (Masked MSE + Label Dropout) and
-    fast DDIM inference (default 50 steps) for MaskedConditionalTransFusion.
-    """
+    """Cosine-schedule DDPM training (Masked MSE + Label Dropout) and DDIM-50 inference."""
 
     def __init__(self, model: MaskedConditionalTransFusion) -> None:
         super().__init__()
@@ -305,7 +277,6 @@ class CosineDiffusion(nn.Module):
         self.label_dropout = model.config.label_dropout
         self.null_class_id = model.null_class_id
 
-        # Construct cosine schedule in float64 for numerical accuracy
         s = model.config.cosine_s
         steps = self.timesteps + 1
         x = torch.linspace(0, self.timesteps, steps, dtype=torch.float64)
@@ -345,11 +316,6 @@ class CosineDiffusion(nn.Module):
         y: Optional[torch.Tensor] = None,
         r_ratio: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """
-        Pure Masked Diffusion MSE Loss (fidelity-driven, zero classifier loss).
-        Applies stochastic Label Dropout (p_drop) during training so one model
-        learns both p(x) and p(x | y).
-        """
         batch_size = x0.size(0)
         device = x0.device
 
@@ -359,7 +325,6 @@ class CosineDiffusion(nn.Module):
 
         x_t = self.q_sample(x0=x0, t=t, noise=noise, padding_mask=padding_mask)
 
-        # Label Dropout for unified unconditional + conditional density estimation
         if y is None:
             y_in = torch.full(
                 (batch_size,), self.null_class_id, device=device, dtype=torch.long
@@ -385,7 +350,6 @@ class CosineDiffusion(nn.Module):
 
         valid_mask = (~padding_mask).unsqueeze(-1).float()
         sq_err = ((eps_pred - noise) ** 2) * valid_mask
-        # Mean strictly over valid non-padded timesteps across the batch
         loss = sq_err.sum() / valid_mask.sum().clamp_min(1.0)
 
         stats = {
@@ -407,15 +371,6 @@ class CosineDiffusion(nn.Module):
         clip_x0: Optional[float] = 15.0,
         generator: Optional[torch.Generator] = None,
     ) -> List[torch.Tensor]:
-        """
-        DDIM sampling returning exact variable-length 1D ECG beats sliced to [0:L_i].
-
-        Modes:
-          - Pool U (Unconditional): pass y=None (or all NULL_CLASS_ID) and cfg_scale=1.0.
-          - Pool C-Matched (Conditional): pass y in {0, 1} sampled from DS1 natural prior.
-            Default cfg_scale=1.0 preserves exact learned conditional distribution p(x|y)
-            without artificial variance shrinkage; cfg_scale > 1.0 applies CFG.
-        """
         was_training = self.model.training
         self.model.eval()
 
@@ -438,7 +393,6 @@ class CosineDiffusion(nn.Module):
             (batch_size,), self.null_class_id, device=device, dtype=torch.long
         )
 
-        # Initialize standard Gaussian noise on valid timesteps only
         x = torch.randn(
             (batch_size, max_len, self.model.config.in_channels),
             device=device,
@@ -446,7 +400,6 @@ class CosineDiffusion(nn.Module):
         )
         x = x.masked_fill(padding_mask.unsqueeze(-1), 0.0)
 
-        # Monotonically decreasing DDIM timestep schedule from T-1 down to 0
         step_indices = torch.linspace(
             self.timesteps - 1, 0, steps=num_steps, device=device
         ).round().long()
@@ -455,7 +408,6 @@ class CosineDiffusion(nn.Module):
         for idx in range(len(step_indices)):
             t_cur = int(step_indices[idx].item())
             t_prev = int(step_indices[idx + 1].item()) if idx + 1 < len(step_indices) else -1
-
             t_tensor = torch.full((batch_size,), t_cur, device=device, dtype=torch.long)
 
             if use_cfg:
@@ -502,12 +454,9 @@ class CosineDiffusion(nn.Module):
             if t_prev < 0:
                 x = x0_pred
             else:
-                sigma_t = (
-                    eta
-                    * torch.sqrt(
-                        ((1.0 - alpha_bar_prev) / (1.0 - alpha_bar_t).clamp_min(1e-8))
-                        * (1.0 - alpha_bar_t / alpha_bar_prev.clamp_min(1e-8)).clamp_min(0.0)
-                    )
+                sigma_t = eta * torch.sqrt(
+                    ((1.0 - alpha_bar_prev) / (1.0 - alpha_bar_t).clamp_min(1e-8))
+                    * (1.0 - alpha_bar_t / alpha_bar_prev.clamp_min(1e-8)).clamp_min(0.0)
                 )
                 dir_coeff = torch.sqrt((1.0 - alpha_bar_prev - sigma_t ** 2).clamp_min(0.0))
                 if eta > 0.0:
@@ -521,16 +470,16 @@ class CosineDiffusion(nn.Module):
         if was_training:
             self.model.train()
 
-        # Slice each generated beat to its exact target length L_i
-        beats = [x[i, : int(lengths[i].item()), 0].detach().cpu() for i in range(batch_size)]
-        return beats
+        return [x[i, : int(lengths[i].item()), 0].detach().cpu() for i in range(batch_size)]
 
 
 class ExponentialMovingAverage:
     """EMA weight tracker (decay=0.999) for smoother ECG diffusion sampling."""
 
-    def __init__(self, model: nn.Module, decay: float = 0.999) -> None:
-        self.decay = decay
+    def __init__(self, model: nn.Module, decay: float = 0.999, warmup: bool = False) -> None:
+        self.decay = float(decay)
+        self.warmup = bool(warmup)
+        self.num_updates = 0
         self.shadow: Dict[str, torch.Tensor] = {
             k: v.detach().clone()
             for k, v in model.state_dict().items()
@@ -539,9 +488,15 @@ class ExponentialMovingAverage:
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> None:
+        self.num_updates += 1
+        d = (
+            min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+            if self.warmup
+            else self.decay
+        )
         for k, v in model.state_dict().items():
             if k in self.shadow:
-                self.shadow[k].mul_(self.decay).add_(v.detach(), alpha=1.0 - self.decay)
+                self.shadow[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
 
     def copy_to(self, model: nn.Module) -> None:
         state = model.state_dict()

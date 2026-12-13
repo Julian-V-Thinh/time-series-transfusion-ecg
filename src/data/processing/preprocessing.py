@@ -1,3 +1,4 @@
+"""Zero-phase Butterworth bandpass filtering and diffusion-safe per-record normalization."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -5,6 +6,9 @@ from typing import Literal
 
 import numpy as np
 from scipy.signal import butter, sosfiltfilt
+
+# Gaussian consistency factor: IQR(N(0, 1)) = 2 * Phi^-1(0.75) ~= 1.3489795
+_GAUSSIAN_IQR_FACTOR = 1.3489795003921634
 
 
 @dataclass(frozen=True)
@@ -20,7 +24,9 @@ class PreprocessConfig:
     highcut: float = 40.0
     fs: float = 360.0
     order: int = 2
-    norm_method: Literal["zscore", "robust_zscore"] = "robust_zscore"
+    # Default to zscore so unit variance (std=1.0) matches Gaussian diffusion noise N(0, 1)
+    # and prevents bradycardia IQR-collapse from clipping R-peaks against clip_x0=15.0.
+    norm_method: Literal["zscore", "robust_zscore"] = "zscore"
     eps: float = 1e-8
     clip_sigma: float | None = None
 
@@ -32,21 +38,7 @@ def bandpass_filter(
     fs: float,
     order: int,
 ) -> np.ndarray:
-    """Apply a zero-phase Butterworth bandpass filter to a multi-lead signal.
-
-    Args:
-        signal: Input signal with shape ``(T, leads)``; axis 0 is time.
-        lowcut: Lower cutoff frequency in Hz.
-        highcut: Upper cutoff frequency in Hz.
-        fs: Sampling frequency in Hz.
-        order: Filter order.
-
-    Returns:
-        Filtered signal with the same shape as ``signal``.
-
-    Raises:
-        ValueError: If the cutoffs do not satisfy ``0 < lowcut < highcut < fs / 2``.
-    """
+    """Apply a zero-phase Butterworth bandpass filter to a multi-lead signal."""
     arr = np.asarray(signal, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr[:, None]
@@ -61,8 +53,7 @@ def bandpass_filter(
         )
 
     sos = butter(order, [lowcut, highcut], btype="band", fs=fs, output="sos")
-    # sosfiltfilt requires signal length > padlen (default 3 * (2 * n_sections + 1))
-    min_samples = 3 * (2 * sos.shape[0] + 1) + 1 #type: ignore
+    min_samples = 3 * (2 * sos.shape[0] + 1) + 1
     if arr.shape[0] < min_samples:
         raise ValueError(
             f"Signal length ({arr.shape[0]}) is too short for sosfiltfilt "
@@ -71,32 +62,42 @@ def bandpass_filter(
     return sosfiltfilt(sos, arr, axis=0)
 
 
-def normalize(
-    signal: np.ndarray,
+def _compute_center_scale(
+    x: np.ndarray,
     method: Literal["zscore", "robust_zscore"],
     eps: float,
-    clip_sigma: float | None,
+) -> tuple[float, float]:
+    std = float(np.std(x))
+    if method == "zscore":
+        center = float(np.mean(x))
+        scale = std
+    elif method == "robust_zscore":
+        center = float(np.median(x))
+        q75, q25 = np.percentile(x, [75.0, 25.0])
+        iqr_std = float(q75 - q25) / _GAUSSIAN_IQR_FACTOR
+        # Floor by 0.5 * std to prevent flat-baseline bradycardia ECGs from
+        # collapsing IQR -> 0 and blowing up R-peak amplitudes (>15 sigma).
+        scale = max(iqr_std, 0.5 * std)
+    else:
+        raise ValueError(f"Unsupported normalization method: {method}")
+
+    if not np.isfinite(scale) or scale < eps:
+        scale = 1.0
+    return center, scale
+
+
+def normalize(
+    signal: np.ndarray,
+    method: Literal["zscore", "robust_zscore"] = "zscore",
+    eps: float = 1e-8,
+    clip_sigma: float | None = None,
 ) -> tuple[np.ndarray, RecordNormStats]:
     """Normalize a signal per-record and return normalization stats."""
     x = np.asarray(signal, dtype=np.float32)
     if x.size == 0 or not np.all(np.isfinite(x)):
         raise ValueError("Input signal is empty or contains NaN/Inf.")
 
-    if method == "zscore":
-        center = float(np.mean(x))
-        scale = float(np.std(x))
-    elif method == "robust_zscore":
-        center = float(np.median(x))
-        q75, q25 = np.percentile(x, [75.0, 25.0])
-        scale = float(q75 - q25)
-        if scale < eps:
-            scale = float(np.std(x))
-    else:
-        raise ValueError(f"Unsupported normalization method: {method}")
-
-    if not np.isfinite(scale) or scale < eps:
-        scale = 1.0
-
+    center, scale = _compute_center_scale(x, method, eps)
     norm_x = (x - center) / (scale + eps)
     if clip_sigma is not None:
         limit = abs(float(clip_sigma))
@@ -131,6 +132,7 @@ def preprocess_record(signal: np.ndarray, cfg: PreprocessConfig) -> tuple[np.nda
         clip_sigma=cfg.clip_sigma,
     )
     return normalized.astype(np.float32), stats
+
 
 @dataclass(frozen=True)
 class RecordPreprocessResult:
@@ -170,7 +172,7 @@ def normalization_metadata(stats: RecordNormStats, cfg: PreprocessConfig) -> dic
         "eps": float(cfg.eps),
         "clip_sigma": cfg.clip_sigma,
         "formula": (
-            "(x - median) / (IQR + eps)"
+            "(x - median) / (max(IQR / 1.349, 0.5 * std) + eps)"
             if stats.method == "robust_zscore"
             else "(x - mean) / (std + eps)"
         ),
@@ -243,16 +245,11 @@ def preprocess_record_traced(
         metadata=meta,
     )
 
+
 class Normalizer:
-    """Train-only normalization helper.
+    """Train-only normalization helper preventing cross-split leakage."""
 
-    Fits global statistics on TRAIN data only, then transforms val/test using
-    the frozen train statistics. This prevents cross-split leakage.
-
-    TODO(stage-2): support per-lead stats and persistence/versioning.
-    """
-
-    def __init__(self, method: Literal["zscore", "robust_zscore"] = "robust_zscore", eps: float = 1e-8):
+    def __init__(self, method: Literal["zscore", "robust_zscore"] = "zscore", eps: float = 1e-8):
         self.method = method
         self.eps = eps
         self.stats: RecordNormStats | None = None
@@ -261,19 +258,7 @@ class Normalizer:
         x = np.asarray(signal, dtype=np.float32)
         if x.size == 0 or not np.all(np.isfinite(x)):
             raise ValueError("Train signal is empty or contains NaN/Inf.")
-        if self.method == "zscore":
-            center = float(np.mean(x))
-            scale = float(np.std(x))
-        elif self.method == "robust_zscore":
-            center = float(np.median(x))
-            q75, q25 = np.percentile(x, [75.0, 25.0])
-            scale = float(q75 - q25)  # (x - median) / (IQR + eps)
-            if scale < self.eps:
-                scale = float(np.std(x))
-        else:
-            raise ValueError(f"Unsupported normalization method: {self.method}")
-        if not np.isfinite(scale) or scale < self.eps:
-            scale = 1.0
+        center, scale = _compute_center_scale(x, self.method, self.eps)
         self.stats = RecordNormStats(mean=center, std=float(scale + self.eps), method=self.method)
         return self
 

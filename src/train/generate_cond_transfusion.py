@@ -1,19 +1,14 @@
+
 #!/usr/bin/env python3
-"""
-Module 2 (WP3 + WP4): Training & DDIM-50 Sampling CLI for Masked Conditional TransFusion.
+"""Module 2 (WP3 + WP4): Training & DDIM-50 Sampling CLI for Masked Conditional TransFusion.
 
-Implements Direction A (Fidelity-Driven & Task-Agnostic):
-  - WP3 (`train`): Trains a single unified Masked Conditional TransFusion on FULL DS1
-    (no static val split, zero peeking at DS2) under a fixed schedule (Cosine LR decay,
-    EMA 0.999, pure Masked Diffusion MSE Loss, Label Dropout p_drop=0.20, zero classifier loss).
-  - WP4 (`sample`): Generates length-sorted DDIM-50 synthetic pools using DS1-only empirical
-    conditions stored inside the checkpoint:
-      * Pool U (`pool_u.npz`): pure unconditional p(x) via y = NULL_CLASS_ID
-      * Pool C-Matched (`pool_c_matched.npz`): conditional p(x | y, L) at DS1 natural prior
-  - `--sanity-check`: Self-contained 6-point verification suite testing padding-mask invariance,
-    Adaptive RR & Fixed-512 bucketing, Label Dropout, Masked MSE convergence, EMA, and DDIM-50.
-"""
+Fixes included over initial draft:
 
+  2. GradScaler skipped-step guard (only advances LR scheduler, EMA, and global_step when
+     optimizer.step() actually executed without overflow).
+  3. Full resume state persistence (GradScaler state + Python/NumPy/PyTorch RNG states).
+  4. Inter-bucket shuffled GlobalBucketBatchSampler (eliminating short-to-long epoch drift).
+"""
 from __future__ import annotations
 
 import argparse
@@ -32,7 +27,6 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-# Ensure package imports work regardless of current working directory / direct execution.
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -54,11 +48,7 @@ from src.models.cond_transfusion import (  # noqa: E402
     MaskedConditionalTransFusion,
     TransFusionConfig,
 )
-
-from src.utils.utils import (  # noqa: E402
-    set_global_seed,
-)
-
+from src.utils.utils import set_global_seed  # noqa: E402
 
 
 def resolve_device(device_arg: str) -> torch.device:
@@ -87,6 +77,30 @@ def parse_boundaries(raw: str) -> Tuple[int, ...]:
     return tuple(sorted(vals)) if vals else DEFAULT_BUCKET_BOUNDARIES
 
 
+def _capture_rng_state() -> Dict[str, Any]:
+    state: Dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: Optional[Dict[str, Any]]) -> None:
+    if not state:
+        return
+    if "python" in state:
+        random.setstate(state["python"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "torch_cpu" in state:
+        torch.set_rng_state(state["torch_cpu"])
+    if "torch_cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["torch_cuda"])
+
+
 def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
     set_global_seed(args.seed)
     device = resolve_device(args.device)
@@ -102,6 +116,7 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
         batch_size=args.batch_size,
         boundaries=boundaries,
         drop_last=args.drop_last,
+        shuffle=True,
         seed=args.seed,
     )
     bucket_info = batch_sampler.bucket_summary(
@@ -145,10 +160,10 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
         lr=args.lr,
         weight_decay=args.weight_decay,
         betas=(0.9, 0.99),
-        # fused= True,
     )
 
-    steps_per_epoch = max(1, math.ceil(len(loader) / max(args.grad_accum, 1)))
+    grad_accum = max(int(args.grad_accum), 1)
+    steps_per_epoch = max(1, math.ceil(len(loader) / grad_accum))
     total_opt_steps = steps_per_epoch * args.epochs
     warmup_steps = max(1, int(args.warmup_frac * total_opt_steps))
     scheduler = torch.optim.lr_scheduler.LambdaLR(
@@ -169,6 +184,9 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
             optimizer.load_state_dict(ckpt["optimizer_state"])
         if "scheduler_state" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state"])
+        if "scaler_state" in ckpt and scaler.is_enabled():
+            scaler.load_state_dict(ckpt["scaler_state"])
+        _restore_rng_state(ckpt.get("rng_state"))
         start_epoch = int(ckpt.get("epoch", 0))
         global_step = int(ckpt.get("global_step", 0))
         print(f"[WP3] Resumed from {args.resume} at epoch={start_epoch}, global_step={global_step}")
@@ -183,7 +201,7 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
         f"Padding waste: {bucket_info['bucketed_padding_waste_pct']:.2f}% "
         f"(vs naive {bucket_info['naive_padding_waste_pct']:.2f}%)\n"
         f"      Fixed schedule: epochs={args.epochs}, bs={args.batch_size}, "
-        f"grad_accum={args.grad_accum}, lr={args.lr}, p_drop={args.label_dropout}, ema={args.ema_decay}"
+        f"grad_accum={grad_accum}, lr={args.lr}, p_drop={args.label_dropout}, ema={args.ema_decay}"
     )
 
     history_path = out_dir / "train_history.csv"
@@ -200,25 +218,32 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
                     "lr",
                     "tokens_per_sec",
                     "epoch_sec",
+                    "skipped_steps",
                 ],
             )
             writer.writeheader()
 
     t_train_start = time.perf_counter()
+    n_loader_batches = len(loader)
 
     for epoch in range(start_epoch, args.epochs):
         t_ep = time.perf_counter()
         batch_sampler.set_epoch(epoch)
         model.train()
         diffusion.train()
-        optimizer.zero_grad(set_to_none=True) 
+        optimizer.zero_grad(set_to_none=True)
 
         epoch_loss_sum = 0.0
         epoch_drop_sum = 0.0
         epoch_tokens = 0.0
         n_batches = 0
+        epoch_skipped = 0
 
         for step_idx, batch in enumerate(loader):
+            # Exact divisor for current accumulation window (fixes final partial window bias)
+            group_start = (step_idx // grad_accum) * grad_accum
+            accum_divisor = min(grad_accum, max(1, n_loader_batches - group_start))
+
             x0 = batch["x0"].to(device, non_blocking=True)
             lengths = batch["lengths"].to(device, non_blocking=True)
             padding_mask = batch["padding_mask"].to(device, non_blocking=True)
@@ -233,7 +258,7 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
                     y=y,
                     r_ratio=r_ratio,
                 )
-                scaled_loss = loss / max(args.grad_accum, 1)
+                scaled_loss = loss / float(accum_divisor)
 
             if scaler.is_enabled():
                 scaler.scale(scaled_loss).backward()
@@ -245,23 +270,29 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
             epoch_tokens += stats["valid_tokens"]
             n_batches += 1
 
-            is_update_step = ((step_idx + 1) % max(args.grad_accum, 1) == 0) or (
-                (step_idx + 1) == len(loader)
+            is_update_step = ((step_idx + 1) % grad_accum == 0) or (
+                (step_idx + 1) == n_loader_batches
             )
             if is_update_step:
+                step_skipped = False
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    scale_before = scaler.get_scale()
                     scaler.step(optimizer)
                     scaler.update()
+                    step_skipped = scaler.get_scale() < scale_before
                 else:
                     torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                     optimizer.step()
 
                 optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
-                ema.update(model)
-                global_step += 1
+                if step_skipped:
+                    epoch_skipped += 1
+                else:
+                    scheduler.step()
+                    ema.update(model)
+                    global_step += 1
 
         epoch_sec = time.perf_counter() - t_ep
         avg_mse = epoch_loss_sum / max(n_batches, 1)
@@ -277,6 +308,7 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
             "lr": cur_lr,
             "tokens_per_sec": round(tok_per_sec, 1),
             "epoch_sec": round(epoch_sec, 2),
+            "skipped_steps": epoch_skipped,
         }
         history_rows.append(row)
         with history_path.open("a", newline="") as f:
@@ -298,6 +330,8 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
                 "ema_state": ema.state_dict(),
                 "optimizer_state": optimizer.state_dict(),
                 "scheduler_state": scheduler.state_dict(),
+                "scaler_state": scaler.state_dict() if scaler.is_enabled() else None,
+                "rng_state": _capture_rng_state(),
                 "epoch": epoch + 1,
                 "global_step": global_step,
                 "condition_bank": condition_bank.to_dict(),
@@ -308,7 +342,7 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
                     "seed": args.seed,
                     "epochs": args.epochs,
                     "batch_size": args.batch_size,
-                    "grad_accum": args.grad_accum,
+                    "grad_accum": grad_accum,
                     "lr": args.lr,
                     "ema_decay": args.ema_decay,
                 },
@@ -348,16 +382,11 @@ def _sample_single_pool(
     device: torch.device,
     seed: int,
 ) -> Tuple[List[np.ndarray], np.ndarray, np.ndarray, float]:
-    """
-    Length-sorted batched DDIM sampling for minimal padding waste during inference,
-    then restores original randomized condition order before returning.
-    """
     lengths_all = cond_dict["lengths"]
     r_ratio_all = cond_dict["r_ratio"]
     y_all = cond_dict["y"]
     n_total = len(lengths_all)
 
-    # Sort by length so every inference batch has near-zero padding overhead
     sort_order = np.argsort(lengths_all, kind="stable")
     inv_order = np.empty_like(sort_order)
     inv_order[sort_order] = np.arange(n_total)
@@ -377,7 +406,6 @@ def _sample_single_pool(
         r_t = torch.from_numpy(r_ratio_sorted[start:end]).to(device=device, dtype=torch.float32)
         y_t = torch.from_numpy(y_sorted[start:end]).to(device=device, dtype=torch.long)
 
-        # Pass y=None when all NULL so cfg is strictly off
         y_arg = None if bool((y_t == NULL_CLASS_ID).all().item()) else y_t
         batch_beats = diffusion.sample_ddim(
             lengths=l_t,
@@ -524,29 +552,21 @@ def sample_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def run_sanity_check(device_arg: str = "auto") -> None:
-    """
-    6-point self-contained verification suite for Module 2:
-      1. Backbone instantiation & exact parameter count (6L, d=256, h=8).
-      2. Strict 0.0 padding-mask leakage invariance (forward + gradients).
-      3. GlobalBucketBatchSampler & collate on Adaptive RR [144, 540] and Fixed-512.
-      4. Stochastic Label Dropout (p_drop=0.20) & pure Masked MSE check.
-      5. Mini-overfit Masked MSE convergence + EMA + checkpoint save/load round-trip.
-      6. DDIM-50 sampling for Pool U & Pool C-Matched + canonical .npz round-trip.
-    """
+    """6-point self-contained verification suite for Module 2."""
     set_global_seed(42)
     device = resolve_device(device_arg)
     print(f"=== Module 2 Sanity Check (device={device}) ===")
 
-    # 1. Model architecture & parameter count
     cfg = TransFusionConfig()
     model = MaskedConditionalTransFusion(cfg).to(device)
     diffusion = CosineDiffusion(model).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     assert n_params > 5_000_000, f"Unexpectedly small parameter count: {n_params}"
-    print(f"[PASS 1/6] MaskedConditionalTransFusion instantiated: {n_params:,} params "
-          f"(layers={cfg.num_layers}, d_model={cfg.d_model}, nhead={cfg.nhead}, T={cfg.timesteps})")
+    print(
+        f"[PASS 1/6] MaskedConditionalTransFusion instantiated: {n_params:,} params "
+        f"(layers={cfg.num_layers}, d_model={cfg.d_model}, nhead={cfg.nhead}, T={cfg.timesteps})"
+    )
 
-    # 2. Strict padding-mask invariance test (inject +/-1e6 garbage on padded slots)
     model.eval()
     B, L_max = 4, 320
     lengths = torch.tensor([144, 210, 285, 320], device=device, dtype=torch.long)
@@ -556,7 +576,6 @@ def run_sanity_check(device_arg: str = "auto") -> None:
     y = torch.tensor([0, 1, NULL_CLASS_ID, 0], device=device, dtype=torch.long)
     r_ratio = torch.tensor([0.42, 0.39, 0.44, 0.41], device=device, dtype=torch.float32)
 
-    # Temporarily perturb final output_proj away from zero so outputs are non-trivial
     orig_w = model.output_proj.weight.detach().clone()
     orig_b = model.output_proj.bias.detach().clone()
     with torch.no_grad():
@@ -566,7 +585,7 @@ def run_sanity_check(device_arg: str = "auto") -> None:
     x_clean = torch.randn((B, L_max, 1), device=device)
     x_clean = x_clean.masked_fill(padding_mask.unsqueeze(-1), 0.0)
     x_garbage = x_clean.clone()
-    x_garbage[padding_mask.unsqueeze(-1)] = 1e6  # Extreme adversarial garbage in padded slots
+    x_garbage[padding_mask.unsqueeze(-1)] = 1e6
 
     with torch.no_grad():
         out_clean = model(x_clean, t=t, lengths=lengths, y=y, r_ratio=r_ratio, padding_mask=padding_mask)
@@ -577,14 +596,14 @@ def run_sanity_check(device_arg: str = "auto") -> None:
     assert valid_diff == 0.0, f"Padding leakage detected on valid tokens: {valid_diff}"
     assert pad_max == 0.0, f"Non-zero output on padded tokens: {pad_max}"
 
-    # Restore zero-init on output_proj
     with torch.no_grad():
         model.output_proj.weight.copy_(orig_w)
         model.output_proj.bias.copy_(orig_b)
-    print(f"[PASS 2/6] Padding-mask invariance verified: valid_max_diff={valid_diff:.1e}, "
-          f"padded_output_max={pad_max:.1e}")
+    print(
+        f"[PASS 2/6] Padding-mask invariance verified: valid_max_diff={valid_diff:.1e}, "
+        f"padded_output_max={pad_max:.1e}"
+    )
 
-    # 3. Bucketing & collate on Adaptive RR and Fixed-512
     ds_adapt = make_synthetic_ecg_smoke_dataset(mode="adaptive", n_samples=256, seed=42)
     sampler_adapt = GlobalBucketBatchSampler(ds_adapt.lengths, batch_size=32, seed=42)
     binfo_adapt = sampler_adapt.bucket_summary(global_max_len=540)
@@ -606,7 +625,6 @@ def run_sanity_check(device_arg: str = "auto") -> None:
         f"padding_waste={binfo_fixed['bucketed_padding_waste_pct']:.2f}%"
     )
 
-    # 4. Label dropout empirical rate check
     model.train()
     diffusion.train()
     drop_rates = []
@@ -623,7 +641,6 @@ def run_sanity_check(device_arg: str = "auto") -> None:
     assert 0.08 <= mean_drop <= 0.35, f"Unexpected empirical label dropout rate: {mean_drop}"
     print(f"[PASS 4/6] Label dropout active: target={cfg.label_dropout:.2f}, observed_mean={mean_drop:.3f}")
 
-    # 5. Mini-overfit Masked MSE convergence + EMA + checkpoint round-trip (lightweight model for speed)
     small_cfg = TransFusionConfig(
         d_model=64,
         nhead=4,
@@ -637,7 +654,6 @@ def run_sanity_check(device_arg: str = "auto") -> None:
     ema = ExponentialMovingAverage(small_model, decay=0.95)
     opt = torch.optim.AdamW(small_model.parameters(), lr=3e-3, weight_decay=0.0)
 
-    # Use a fixed mini-batch of 16 Adaptive RR beats and verify rapid Masked MSE drop
     mini_batch = collate_variable_ecg([ds_adapt[i] for i in range(16)])
     x0_mb = mini_batch["x0"].to(device)
     len_mb = mini_batch["lengths"].to(device)
@@ -650,7 +666,9 @@ def run_sanity_check(device_arg: str = "auto") -> None:
     losses = []
     for _ in range(30):
         opt.zero_grad(set_to_none=True)
-        loss, _ = small_diff.compute_loss(x0=x0_mb, lengths=len_mb, padding_mask=mask_mb, y=y_mb, r_ratio=r_mb)
+        loss, _ = small_diff.compute_loss(
+            x0=x0_mb, lengths=len_mb, padding_mask=mask_mb, y=y_mb, r_ratio=r_mb
+        )
         assert torch.isfinite(loss), "Encountered non-finite Masked MSE loss!"
         loss.backward()
         torch.nn.utils.clip_grad_norm_(small_model.parameters(), 1.0)
@@ -659,10 +677,11 @@ def run_sanity_check(device_arg: str = "auto") -> None:
         losses.append(float(loss.item()))
 
     assert losses[-1] < losses[0], f"Mini-overfit loss did not decrease: {losses[0]:.4f} -> {losses[-1]:.4f}"
-    print(f"[PASS 5/6] Mini-overfit Masked MSE converged: step1={losses[0]:.4f} -> step30={losses[-1]:.4f} "
-          f"(EMA tracked {len(ema.shadow)} tensors)")
+    print(
+        f"[PASS 5/6] Mini-overfit Masked MSE converged: step1={losses[0]:.4f} -> step30={losses[-1]:.4f} "
+        f"(EMA tracked {len(ema.shadow)} tensors)"
+    )
 
-    # 6. DDIM-50 Pool U & Pool C-Matched sampling + checkpoint & canonical .npz round-trip
     cond_bank = EmpiricalConditionSampler.from_dataset(ds_adapt, num_classes=2)
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
@@ -731,77 +750,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
-    # WP3: train
     p_train = sub.add_parser("train", help="WP3: Train Masked Conditional TransFusion on full DS1.")
     p_train.add_argument("--data", type=str, required=True, help="Path to DS1 .npz file from Module 1.")
     p_train.add_argument("--out-dir", type=str, required=True, help="Output directory for checkpoints & logs.")
-    p_train.add_argument("--epochs", type=int, default=120, help="Fixed epoch count (no val peeking). Default: 120.")
-    p_train.add_argument("--batch-size", type=int, default=128, help="Micro-batch size per step. Default: 128.")
-    p_train.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation steps (eff batch=256).")
-    p_train.add_argument("--lr", type=float, default=2e-4, help="Peak AdamW learning rate. Default: 2e-4.")
-    p_train.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay. Default: 1e-4.")
-    p_train.add_argument("--warmup-frac", type=float, default=0.05, help="Linear warmup fraction of total steps.")
-    p_train.add_argument("--grad-clip", type=float, default=1.0, help="Gradient L2 norm clipping threshold.")
-    p_train.add_argument("--ema-decay", type=float, default=0.999, help="EMA decay rate. Default: 0.999.")
-    p_train.add_argument("--d-model", type=int, default=256, help="Transformer model width. Default: 256.")
-    p_train.add_argument("--nhead", type=int, default=8, help="Attention heads. Default: 8.")
-    p_train.add_argument("--num-layers", type=int, default=6, help="Transformer Encoder layers. Default: 6.")
-    p_train.add_argument("--dim-feedforward", type=int, default=1024, help="FFN hidden dim. Default: 1024.")
-    p_train.add_argument("--dropout", type=float, default=0.1, help="Transformer dropout. Default: 0.1.")
-    p_train.add_argument("--max-seq-len", type=int, default=600, help="Maximum positional encoding length.")
-    p_train.add_argument("--num-classes", type=int, default=2, help="Number of supervised classes (0=N, 1=Abn).")
-    p_train.add_argument("--label-dropout", type=float, default=0.20, help="Label dropout probability p_drop.")
-    p_train.add_argument("--no-r-ratio", action="store_true", help="Disable relative R-peak anchor conditioning.")
-    p_train.add_argument("--timesteps", type=int, default=1000, help="Forward diffusion timesteps T. Default: 1000.")
-    p_train.add_argument("--cosine-s", type=float, default=0.008, help="Cosine schedule offset s. Default: 0.008.")
-    p_train.add_argument("--buckets", type=str, default="220,280,340,420", help="Comma-separated length bucket bounds.")
-    p_train.add_argument("--drop-last", action="store_true", help="Drop incomplete bucket batches.")
-    p_train.add_argument("--num-workers", type=int, default=2, help="DataLoader workers.")
-    p_train.add_argument("--amp", action="store_true", help="Enable CUDA automatic mixed precision.")
-    p_train.add_argument("--save-every", type=int, default=30, help="Periodic checkpoint interval in epochs.")
-    p_train.add_argument("--log-every", type=int, default=5, help="Console logging interval in epochs.")
-    p_train.add_argument("--resume", type=str, default=None, help="Optional checkpoint .pt to resume training.")
-    p_train.add_argument("--device", type=str, default="auto", help="Compute device (auto, cpu, cuda).")
-    p_train.add_argument("--seed", type=int, default=42, help="Global random seed.")
+    p_train.add_argument("--epochs", type=int, default=120)
+    p_train.add_argument("--batch-size", type=int, default=128)
+    p_train.add_argument("--grad-accum", type=int, default=2)
+    p_train.add_argument("--lr", type=float, default=2e-4)
+    p_train.add_argument("--weight-decay", type=float, default=1e-4)
+    p_train.add_argument("--warmup-frac", type=float, default=0.05)
+    p_train.add_argument("--grad-clip", type=float, default=1.0)
+    p_train.add_argument("--ema-decay", type=float, default=0.999)
+    p_train.add_argument("--d-model", type=int, default=256)
+    p_train.add_argument("--nhead", type=int, default=8)
+    p_train.add_argument("--num-layers", type=int, default=6)
+    p_train.add_argument("--dim-feedforward", type=int, default=1024)
+    p_train.add_argument("--dropout", type=float, default=0.1)
+    p_train.add_argument("--max-seq-len", type=int, default=600)
+    p_train.add_argument("--num-classes", type=int, default=2)
+    p_train.add_argument("--label-dropout", type=float, default=0.20)
+    p_train.add_argument("--no-r-ratio", action="store_true")
+    p_train.add_argument("--timesteps", type=int, default=1000)
+    p_train.add_argument("--cosine-s", type=float, default=0.008)
+    p_train.add_argument("--buckets", type=str, default="220,280,340,420")
+    p_train.add_argument("--drop-last", action="store_true")
+    p_train.add_argument("--num-workers", type=int, default=2)
+    p_train.add_argument("--amp", action="store_true")
+    p_train.add_argument("--save-every", type=int, default=30)
+    p_train.add_argument("--log-every", type=int, default=5)
+    p_train.add_argument("--resume", type=str, default=None)
+    p_train.add_argument("--device", type=str, default="auto")
+    p_train.add_argument("--seed", type=int, default=42)
 
-    # WP4: sample
     p_sample = sub.add_parser("sample", help="WP4: Sample Pool U and/or Pool C-Matched via DDIM-50.")
-    p_sample.add_argument("--checkpoint", type=str, required=True, help="Trained checkpoint .pt from WP3.")
-    p_sample.add_argument("--out-dir", type=str, required=True, help="Output directory for synthetic .npz pools.")
-    p_sample.add_argument(
-        "--pool",
-        type=str,
-        choices=["u", "c_matched", "both"],
-        default="both",
-        help="Pool to generate: `u` (Pool U), `c_matched` (Pool C-Matched), or `both`.",
-    )
-    p_sample.add_argument("--n-samples", type=int, default=10000, help="Samples per pool (ignored if --match-ds1).")
-    p_sample.add_argument("--match-ds1", action="store_true", help="Match exact DS1 beat count (~51,000 beats).")
-    p_sample.add_argument(
-        "--class-prior",
-        type=str,
-        default=None,
-        help="Optional custom prior for Pool C (e.g. '0.5,0.5'). Default: DS1 natural prior.",
-    )
-    p_sample.add_argument(
-        "--condition-data",
-        type=str,
-        default=None,
-        help="Fallback DS1 .npz path if checkpoint does not embed condition_bank.",
-    )
-    p_sample.add_argument("--ddim-steps", type=int, default=50, help="DDIM sampling steps. Default: 50.")
-    p_sample.add_argument("--eta", type=float, default=0.0, help="DDIM stochasticity eta (0.0=deterministic).")
-    p_sample.add_argument(
-        "--cfg-scale",
-        type=float,
-        default=1.0,
-        help="CFG scale for Pool C (1.0 preserves exact density; >1.0 sharpens modes).",
-    )
-    p_sample.add_argument("--clip-x0", type=float, default=15.0, help="Symmetric clamp on x0_pred during DDIM.")
-    p_sample.add_argument("--batch-size", type=int, default=256, help="Sampling batch size.")
-    p_sample.add_argument("--use-raw-weights", action="store_true", help="Sample from raw weights instead of EMA.")
-    p_sample.add_argument("--device", type=str, default="auto", help="Compute device (auto, cpu, cuda).")
-    p_sample.add_argument("--seed", type=int, default=42, help="Sampling seed.")
+    p_sample.add_argument("--checkpoint", type=str, required=True)
+    p_sample.add_argument("--out-dir", type=str, required=True)
+    p_sample.add_argument("--pool", type=str, choices=["u", "c_matched", "both"], default="both")
+    p_sample.add_argument("--n-samples", type=int, default=10000)
+    p_sample.add_argument("--match-ds1", action="store_true")
+    p_sample.add_argument("--class-prior", type=str, default=None)
+    p_sample.add_argument("--condition-data", type=str, default=None)
+    p_sample.add_argument("--ddim-steps", type=int, default=50)
+    p_sample.add_argument("--eta", type=float, default=0.0)
+    p_sample.add_argument("--cfg-scale", type=float, default=1.0)
+    p_sample.add_argument("--clip-x0", type=float, default=15.0)
+    p_sample.add_argument("--batch-size", type=int, default=256)
+    p_sample.add_argument("--use-raw-weights", action="store_true")
+    p_sample.add_argument("--device", type=str, default="auto")
+    p_sample.add_argument("--seed", type=int, default=42)
 
     return parser
 

@@ -1,13 +1,19 @@
+
+"""Diagnostic visualizations for real vs. synthetic ECG evaluation."""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import cast
 
+import matplotlib
+
+matplotlib.use("Agg", force=True)
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.fft import fftfreq, rfft
+from scipy.fft import rfft, rfftfreq
 from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
+
 
 def plot_pca_tsne(
     real: np.ndarray,
@@ -16,18 +22,6 @@ def plot_pca_tsne(
     perplexity: int = 30,
     seed: int = 42,
 ):
-    """Plot PCA and t-SNE projections of real and synthetic series side by side.
-
-    Args:
-        real: Real ECG series with shape ``(N, T, C)``.
-        fake: Synthetic ECG series with shape ``(M, T, C)``.
-        save_path: Destination image path.
-        perplexity: Requested t-SNE perplexity, clipped to a feasible value.
-        seed: Random seed shared by PCA and t-SNE.
-
-    Returns:
-        The Matplotlib figure with both projections, saved at 150 dpi.
-    """
     X_real = real.reshape(len(real), -1)
     X_fake = fake.reshape(len(fake), -1)
 
@@ -36,7 +30,7 @@ def plot_pca_tsne(
     pca_f = pca.transform(X_fake)
 
     X_all = np.concatenate([X_real, X_fake], axis=0)
-    eff_perp = min(perplexity, max(5, len(X_all) // 4))
+    eff_perp = min(perplexity, max(2, min(len(X_all) - 1, len(X_all) // 4)))
     tsne = TSNE(n_components=2, perplexity=eff_perp, random_state=seed)
     emb_all = tsne.fit_transform(X_all)
     tsne_r, tsne_f = emb_all[: len(X_real)], emb_all[len(X_real) :]
@@ -65,18 +59,6 @@ def plot_sample_traces(
     n_traces: int = 3,
     channel: int = 0,
 ):
-    """ Plot aligned historical/synthetic trace samples for visual waveform inspection
-
-    Args:
-        real: Real ECG series with shape ``(N, T, C)``.
-        fake: Synthetic ECG series with shape ``(M, T, C)``.
-        save_path: Destination image path.
-        n_traces: Number of rows to draw, capped by both sample counts.
-        channel: Channel index to display.
-
-    Returns:
-        The Matplotlib figure with real and synthetic columns, saved at 150 dpi.
-    """
     n_traces = min(n_traces, len(real), len(fake))
     fig, axes = plt.subplots(n_traces, 2, figsize=(12, 2.5 * n_traces), sharex=True)
     if n_traces == 1:
@@ -88,7 +70,7 @@ def plot_sample_traces(
         axes[i, 1].plot(fake[i, :, channel], color="#ff7f0e", lw=1.0)
         axes[i, 1].set_title(f"Generated #{i + 1}")
 
-    fig.suptitle("Real vs Unconditionally Generated ECG", fontsize=13)
+    fig.suptitle("Real vs Generated ECG", fontsize=13)
     fig.tight_layout()
     fig.savefig(save_path, dpi=150)
     return fig
@@ -101,24 +83,6 @@ def plot_psd_comparison(
     save_path: Path,
     channel: int = 0,
 ):
-    """Compare mean power-spectral densities of real and synthetic series.
-
-    Args:
-        real: Real ECG series with shape ``(N, T, C)``.
-        fake: Synthetic ECG series with shape ``(M, T, C)``.
-        fs: Sampling rate in Hz.
-        save_path: Destination image path.
-        channel: Channel index to display.
-
-    Returns:
-        The Matplotlib figure with both PSD curves, saved at 150 dpi.
-
-    References:
-        Welch, P. D. (1967). The use of fast Fourier transform for the
-        estimation of power spectra. *IEEE Transactions on Audio and
-        Electroacoustics*, 15(2), 70-73.
-        https://doi.org/10.1109/TAU.1967.1161901
-    """
     from scipy.signal import periodogram
 
     real = _as_ntc(real)
@@ -127,8 +91,8 @@ def plot_psd_comparison(
     _, psd_f = periodogram(fake[:, :, channel], fs=fs, axis=1, scaling="density")
 
     fig, ax = plt.subplots(figsize=(9, 4))
-    ax.semilogy(freqs, psd_r.mean(axis=0), label="Real", lw=1.5)
-    ax.semilogy(freqs, psd_f.mean(axis=0), label="Synthetic", ls="--", lw=1.5)
+    ax.semilogy(freqs, np.maximum(psd_r.mean(axis=0), 1e-12), label="Real", lw=1.5)
+    ax.semilogy(freqs, np.maximum(psd_f.mean(axis=0), 1e-12), label="Synthetic", ls="--", lw=1.5)
     ax.set_xlabel("Frequency (Hz)")
     ax.set_ylabel("Power spectral density")
     ax.set_title("PSD — Real vs Synthetic")
@@ -145,22 +109,6 @@ def plot_acf_comparison(
     max_lag: int | None = None,
     channel: int = 0,
 ):
-    """Plot mean autocorrelation functions of real and synthetic series.
-
-    Args:
-        real: Real ECG series with shape ``(N, T, C)``.
-        fake: Synthetic ECG series with shape ``(M, T, C)``.
-        save_path: Destination image path.
-        max_lag: Maximum lag in samples; defaults to ``T // 4``.
-        channel: Channel index to display.
-
-    Returns:
-        The Matplotlib figure with both ACF curves, saved at 150 dpi.
-
-    References:
-        Box, G. E. P., Jenkins, G. M., Reinsel, G. C., & Ljung, G. M. (2015).
-        *Time Series Analysis: Forecasting and Control* (5th ed.). Wiley.
-    """
     from .metrics.spectral import autocorrelation
 
     real = _as_ntc(real)
@@ -188,22 +136,6 @@ def plot_rr_histogram(
     save_path: Path,
     bins: int = 20,
 ):
-    """Plot overlaid RR-interval histograms.
-
-    Args:
-        real_rr_ms: Real RR intervals in milliseconds.
-        fake_rr_ms: Synthetic RR intervals in milliseconds.
-        save_path: Destination image path.
-        bins: Number of histogram bins.
-
-    Returns:
-        The Matplotlib figure, saved at 150 dpi.
-
-    References:
-        Task Force of the ESC and NASPE (1996). Heart rate variability:
-        Standards of measurement, physiological interpretation, and clinical
-        use. https://doi.org/10.1161/01.CIR.93.5.1043
-    """
     real_rr_ms = np.asarray(real_rr_ms, dtype=np.float64)
     fake_rr_ms = np.asarray(fake_rr_ms, dtype=np.float64)
     real_rr_ms = real_rr_ms[np.isfinite(real_rr_ms)]
@@ -228,16 +160,6 @@ def plot_metric_dashboard(
     save_path: Path,
     title: str = "Generation metrics",
 ):
-    """Draw a horizontal bar chart of scalar metric values.
-
-    Args:
-        metrics: Mapping from metric name to finite numeric value.
-        save_path: Destination image path.
-        title: Figure title.
-
-    Returns:
-        The Matplotlib figure, saved at 150 dpi.
-    """
     finite = {
         key: float(value)
         for key, value in metrics.items()
@@ -267,19 +189,6 @@ def plot_metric_history(
     save_path: Path,
     title: str = "Training metrics",
 ):
-    """Plot one or more metric curves over training steps.
-
-    Args:
-        history: Mapping from metric name to a sequence of values.
-        save_path: Destination image path.
-        title: Figure title.
-
-    Returns:
-        The Matplotlib figure, saved at 150 dpi.
-
-    Raises:
-        ValueError: If ``history`` is empty.
-    """
     if not history:
         raise ValueError("history must contain at least one metric")
     fig, ax = plt.subplots(figsize=(9, 4))
@@ -305,25 +214,6 @@ def plot_confusion_matrix(
     normalize: bool = False,
     title: str = "Confusion matrix",
 ):
-    """Plot a confusion matrix and save it as an image.
-
-    Args:
-        y_true: Ground-truth class indices.
-        y_pred: Predicted class indices.
-        save_path: Destination image path.
-        labels: Optional display names for the classes.
-        normalize: Whether to normalize rows to sum to one.
-        title: Figure title.
-
-    Returns:
-        The Matplotlib figure, saved at 150 dpi.
-
-    References:
-        Sokolova, M., & Lapalme, G. (2009). A systematic analysis of
-        performance measures for classification tasks. *Information
-        Processing & Management*, 45(4), 427-437.
-        https://doi.org/10.1016/j.ipm.2009.03.002
-    """
     from sklearn.metrics import confusion_matrix
 
     y_true = np.asarray(y_true).reshape(-1)
@@ -364,22 +254,6 @@ def plot_roc_curve(
     save_path: Path,
     title: str = "ROC curve",
 ):
-    """Plot a receiver-operating-characteristic curve.
-
-    Args:
-        y_true: Binary ground-truth labels.
-        y_score: Positive-class scores or probabilities.
-        save_path: Destination image path.
-        title: Figure title.
-
-    Returns:
-        The Matplotlib figure, saved at 150 dpi.
-
-    References:
-        Fawcett, T. (2006). An introduction to ROC analysis. *Pattern
-        Recognition Letters*, 27(8), 861-874.
-        https://doi.org/10.1016/j.patrec.2005.10.010
-    """
     from sklearn.metrics import auc, roc_curve
 
     y_true = np.asarray(y_true).reshape(-1)
@@ -400,17 +274,6 @@ def plot_roc_curve(
 
 
 def _as_ntc(data: np.ndarray) -> np.ndarray:
-    """Coerce an array to ``(N, T, C)`` for plotting helpers.
-
-    Args:
-        data: Array with shape ``(N, T)`` or ``(N, T, C)``.
-
-    Returns:
-        A three-dimensional float array.
-
-    Raises:
-        ValueError: If the input cannot be represented as ``(N, T, C)``.
-    """
     arr = np.asarray(data, dtype=np.float64)
     if arr.ndim == 2:
         arr = arr[:, :, np.newaxis]
@@ -422,31 +285,21 @@ def _as_ntc(data: np.ndarray) -> np.ndarray:
 def plot_fft_spectrum(
     real: np.ndarray,
     fake: np.ndarray,
-    fs: int,
+    fs: float,
     save_path: Path,
     channel: int = 0,
 ):
-    """Compare mean FFT amplitude spectra of real and synthetic series.
-
-    Args:
-        real: Real ECG series with shape ``(N, T, C)``.
-        fake: Synthetic ECG series with shape ``(M, T, C)``.
-        fs: Sampling rate in Hz used to build the frequency axis.
-        save_path: Destination image path.
-        channel: Channel index to display.
-
-    Returns:
-        The Matplotlib figure with both spectra, saved at 150 dpi.
-    """
+    """Compare mean one-sided FFT amplitude spectra using non-negative ``rfftfreq``."""
+    real = _as_ntc(real)
+    fake = _as_ntc(fake)
     seq_len = real.shape[1]
-    half_len = seq_len // 2 + 1
-    freqs = fftfreq(seq_len, d=1.0 / fs)[:half_len]
+    freqs = rfftfreq(seq_len, d=1.0 / float(fs))
 
     fft_r = cast(np.ndarray, rfft(real[:, :, channel], axis=1))
     fft_f = cast(np.ndarray, rfft(fake[:, :, channel], axis=1))
 
-    amp_r = np.mean(np.abs(fft_r)[:, :half_len], axis=0)
-    amp_f = np.mean(np.abs(fft_f)[:, :half_len], axis=0)
+    amp_r = np.mean(np.abs(fft_r), axis=0)
+    amp_f = np.mean(np.abs(fft_f), axis=0)
 
     fig, ax = plt.subplots(figsize=(9, 4))
     ax.plot(freqs, amp_r, label="Real", alpha=0.85, lw=1.5)
@@ -458,4 +311,3 @@ def plot_fft_spectrum(
     fig.tight_layout()
     fig.savefig(save_path, dpi=150)
     return fig
-

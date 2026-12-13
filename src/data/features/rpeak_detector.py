@@ -1,23 +1,15 @@
-"""R-peak detection for the adaptive RR-interval pipeline.
 
-The adaptive stage follows Niroshana et al. (2023), which relies on two learned
-predictors: ``f^p()`` (does a window contain a beat?) and ``f^c()`` (where is the
-critical point / R-peak?).  A trained BeatCNN is optional here, so this module
-also provides a deterministic, well-understood stand-in: the Hamilton-Tompkins
-QRS detector.  It supplies both ``f^p`` (a detected QRS is treated as a valid
-beat) and ``f^c`` (the refined R-peak sample).
+"""R-peak detection for the adaptive RR-interval pipeline (Hamilton-Tompkins).
 
-Hamilton-Tompkins chain implemented below:
+Implements the deterministic Hamilton-Tompkins QRS detection chain:
+1. Zero-phase 5-15 Hz Butterworth bandpass filter,
+2. Derivative -> square,
+3. Centered moving-window integration (~150 ms),
+4. Adaptive SPKI/NPKI thresholds + 200 ms refractory + search-back,
+5. Symmetric R-peak refinement around the centered integration peak.
 
-1. band-pass 5-15 Hz (removes baseline wander and muscle noise),
-2. derivative -> square (emphasises the high-frequency QRS slope),
-3. moving-window integration (~150 ms) -> QRS energy envelope,
-4. adaptive SPKI/NPKI thresholds + 200 ms refractory + search-back.
-
-``detect`` is run **once over the whole record**; running it on short windows
-creates spurious peaks at the filter boundaries.
+``detect`` is run once over the whole continuous record.
 """
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -26,6 +18,7 @@ from typing import Optional
 import numpy as np
 from scipy.signal import butter, filtfilt
 
+__all__ = ["HamiltonTompkinsConfig", "HamiltonTompkinsDetector"]
 
 
 @dataclass(frozen=True)
@@ -43,6 +36,7 @@ class HamiltonTompkinsConfig:
     min_rr_s: float = 0.2
     max_rr_s: float = 2.0
     init_seconds: float = 2.0
+    refine_half_ms: float = 50.0  # Symmetric +/-50 ms refinement window around centered envelope
 
     def as_dict(self) -> dict[str, float | int]:
         return asdict(self)
@@ -66,67 +60,81 @@ class HamiltonTompkinsDetector:
         }
 
     # ------------------------------------------------------------------ core
-    def _filtered_chain(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _filtered_chain(self, x: np.ndarray, eff_fs: float) -> tuple[np.ndarray, np.ndarray]:
         cfg = self.cfg
-        nyq = self.fs / 2.0
+        nyq = eff_fs / 2.0
         low, high = max(cfg.lowcut / nyq, 1e-6), min(cfg.highcut / nyq, 1 - 1e-6)
         if not 0 < low < high < 1:
-            raise ValueError(f"lowcut/highcut invalid for fs={self.fs}")
+            raise ValueError(f"lowcut/highcut invalid for fs={eff_fs}")
         b, a = butter(cfg.order, [low, high], btype="bandpass")
         filtered = filtfilt(b, a, x)
         deriv = np.diff(filtered, prepend=filtered[0])
         squared = deriv * deriv
-        win = max(1, int(round(cfg.integration_ms * self.fs / 1000.0)))
+        win = max(1, int(round(cfg.integration_ms * eff_fs / 1000.0)))
         integrated = np.convolve(squared, np.ones(win, dtype=np.float64) / win, mode="same")
         return filtered, integrated
 
     @staticmethod
     def _candidate_peaks(y: np.ndarray) -> np.ndarray:
         """Local maxima (rising -> falling transitions)."""
+        if y.size < 3:
+            return np.arange(y.size, dtype=np.int64)
         rising = np.diff(y) > 0
         cand = np.where(rising[:-1] & ~rising[1:])[0] + 1
-        cand = np.concatenate((cand, [int(np.argmax(y))])) if y.size else cand
+        cand = np.concatenate((cand, [int(np.argmax(y))]))
         return np.unique(cand)
 
-    def _refine_rpeak(self, filtered: np.ndarray, idx: int, win: int) -> int:
-        """Locate the actual R-peak around an integration-envelope maximum.
+    def _refine_rpeak(self, filtered: np.ndarray, idx: int, eff_fs: float) -> int:
+        """Locate the actual R-peak symmetrically around a centered envelope peak.
 
-        ``convolve(..., mode="same")`` centres the envelope, so its maximum
-        leads the true R-peak by roughly 0-0.5*win samples.  The search window
-        is therefore biased forward.
+        Both ``filtfilt`` and ``np.convolve(..., mode="same")`` are zero-phase /
+        centered, so the true R-peak lies symmetrically around ``idx`` rather
+        than strictly ahead of it.
         """
-        back = max(2, int(round(0.01 * self.fs)))
-        ahead = max(8, int(round(0.45 * win)))
-        lo = max(0, idx - back)
-        hi = min(len(filtered), idx + ahead + 1)
+        half = max(6, int(round(self.cfg.refine_half_ms * eff_fs / 1000.0)))
+        lo = max(0, int(idx) - half)
+        hi = min(len(filtered), int(idx) + half + 1)
         if lo >= hi:
             return int(idx)
         return int(lo + np.argmax(np.abs(filtered[lo:hi])))
 
     def detect(self, signal: np.ndarray, fs: Optional[float] = None) -> np.ndarray:
-        """Return sorted, unique R-peak sample indices."""
-        if fs is not None:
-            self.fs = float(fs)
+        """Return sorted, unique R-peak sample indices without mutating ``self.fs``."""
+        eff_fs = float(fs) if fs is not None else self.fs
+        if eff_fs <= 0:
+            raise ValueError("fs must be > 0")
         x = np.asarray(signal, dtype=np.float64).reshape(-1)
-        min_len = max(32, int(0.3 * self.fs))
+        min_len = max(32, int(0.3 * eff_fs))
         if x.size < min_len:
             return np.empty(0, dtype=np.int64)
 
         cfg = self.cfg
-        filtered, y = self._filtered_chain(x)
+        filtered, y = self._filtered_chain(x, eff_fs)
         y = np.maximum(y, 0.0)
-        win = max(1, int(round(cfg.integration_ms * self.fs / 1000.0)))
-        refractory = max(1, int(round(cfg.refractory_ms * self.fs / 1000.0)))
-        min_rr = max(1, int(round(cfg.min_rr_s * self.fs)))
-        max_rr = max(min_rr + 1, int(round(cfg.max_rr_s * self.fs)))
+        refractory = max(1, int(round(cfg.refractory_ms * eff_fs / 1000.0)))
+        min_rr = max(1, int(round(cfg.min_rr_s * eff_fs)))
+        max_rr = max(min_rr + 1, int(round(cfg.max_rr_s * eff_fs)))
 
-        init_n = min(y.size, max(1, int(cfg.init_seconds * self.fs)))
+        init_n = min(y.size, max(1, int(cfg.init_seconds * eff_fs)))
         spki = 0.6 * float(np.max(y[:init_n])) + 1e-12
         npki = 0.01 * spki
-        rr_avg = int(round(self.fs))  # start at ~60 bpm
+        rr_avg = int(round(eff_fs))  # start at ~60 bpm
 
         peaks: list[int] = []
         last_peak = -refractory
+
+        def _accept_peak(chosen_idx: int, peak_val: float) -> None:
+            nonlocal spki, rr_avg, last_peak
+            r = self._refine_rpeak(filtered, chosen_idx, eff_fs)
+            if peaks and (r - peaks[-1]) < refractory:
+                return
+            peaks.append(r)
+            spki = 0.125 * peak_val + 0.875 * spki
+            if len(peaks) >= 2:
+                rr = peaks[-1] - peaks[-2]
+                if min_rr <= rr <= max_rr:
+                    rr_avg = int(round(0.875 * rr_avg + 0.125 * rr))
+            last_peak = r
 
         for p in self._candidate_peaks(y):
             p = int(p)
@@ -137,29 +145,27 @@ class HamiltonTompkinsDetector:
             th2 = cfg.search_back_gain * th1
             val = float(y[p])
 
+            # True Hamilton-Tompkins search-back: if a long RR gap (>1.66 * rr_avg)
+            # occurred BEFORE this peak, recover any missed beat >= TH2 inside the gap.
+            if peaks and (p - last_peak) > cfg.search_back_factor * rr_avg:
+                sb_lo = max(0, last_peak + refractory)
+                sb_hi = min(y.size, p - refractory + 1)
+                if sb_lo < sb_hi:
+                    sb_rel = int(np.argmax(y[sb_lo:sb_hi]))
+                    sb_val = float(y[sb_lo + sb_rel])
+                    if sb_val >= th2:
+                        _accept_peak(sb_lo + sb_rel, sb_val)
+                        # Recompute thresholds after recovering the missed beat
+                        th1 = npki + cfg.noise_gain * (spki - npki)
+                        th2 = cfg.search_back_gain * th1
+                        if p - last_peak < refractory:
+                            continue
+
             if val >= th1:
-                chosen, peak_val = p, val
-            elif val >= th2 and (p - last_peak) > cfg.search_back_factor * rr_avg:
-                # search-back: recover a QRS missed by the high threshold
-                lo, hi = max(0, last_peak + refractory), min(y.size, p + 1)
-                if lo >= hi:
-                    npki = 0.125 * val + 0.875 * npki
-                    continue
-                chosen = lo + int(np.argmax(y[lo:hi]))
-                peak_val = float(y[chosen])
+                _accept_peak(p, val)
+            elif val >= th2 and peaks and (p - last_peak) > cfg.search_back_factor * rr_avg:
+                _accept_peak(p, val)
             else:
                 npki = 0.125 * val + 0.875 * npki
-                continue
-
-            r = self._refine_rpeak(filtered, chosen, win)
-            if peaks and (r - peaks[-1]) < refractory:
-                continue
-            peaks.append(r)
-            spki = 0.125 * peak_val + 0.875 * spki
-            if len(peaks) >= 2:
-                rr = peaks[-1] - peaks[-2]
-                if min_rr <= rr <= max_rr:
-                    rr_avg = int(round(0.875 * rr_avg + 0.125 * rr))
-            last_peak = r
 
         return np.asarray(peaks, dtype=np.int64)

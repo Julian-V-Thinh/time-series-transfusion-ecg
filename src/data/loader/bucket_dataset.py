@@ -1,30 +1,21 @@
 """Canonical variable-length ECG beat dataset, bucketing and condition bank.
 
-This module is the hand-off layer between Module 1 (segmentation) and Module 2
-(``MaskedConditionalTransFusion``).  It defines the on-disk ``.npz`` contract,
-a PyTorch ``Dataset``, length-bucketed batch sampling and the empirical
-condition sampler used by DDIM sampling.
-
 On-disk contract (``save_ecg_beats_npz`` / ``load_ecg_beats_npz``)
 -------------------------------------------------------------------
 ``beats``      ``object`` array of 1-D ``float32`` arrays, one per beat
 ``y_binary``   ``int64 (N,)``  0 = Normal, 1 = Abnormal (optionally 2 = NULL)
-``r_idx``      ``int64 (N,)``  absolute R-peak index inside the beat
+``y_aami``     optional ``int64 (N,)`` 0=N, 1=S, 2=V, 3=F (-1 if absent)
+``r_idx``      ``int64 (N,)``  local R-peak index inside the beat ``[0, L)``
 ``r_ratio``    ``float32 (N,)`` relative R-peak anchor in ``(0, 1)``
 ``lengths``    ``int64 (N,)``  exact beat length (no padding)
 ``record_ids`` optional ``str (N,)`` provenance
 ``meta``       JSON string with free-form provenance
-
-Variable-length beats are *never* padded on disk.  Padding only happens inside
-``collate_variable_ecg`` for a single training batch and is always paired with
-an explicit ``padding_mask`` (``True`` = padded token).
 """
-
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -42,16 +33,11 @@ __all__ = [
     "save_ecg_beats_npz",
 ]
 
-#: Class id used by the diffusion model for the unconditional (NULL) token.
 NULL_CLASS_ID = 2
-
-#: Default adaptive-RR length bucket upper bounds (samples @ 360 Hz).
 DEFAULT_BUCKET_BOUNDARIES: Tuple[int, ...] = (220, 280, 340, 420)
 
 
-# --------------------------------------------------------------------------- helpers
 def _as_1d(x: Any) -> np.ndarray:
-    """Return a finite ``float32`` 1-D beat, accepting ``(T,)`` or ``(T, 1)``."""
     arr = np.asarray(x, dtype=np.float32)
     if arr.ndim == 2 and arr.shape[1] == 1:
         arr = arr[:, 0]
@@ -65,7 +51,6 @@ def _as_1d(x: Any) -> np.ndarray:
 
 
 def _object_vector(items: Sequence[np.ndarray]) -> np.ndarray:
-    """Build a 1-D object array even when every item has the same length."""
     out = np.empty(len(items), dtype=object)
     for i, item in enumerate(items):
         out[i] = item
@@ -81,6 +66,7 @@ def save_ecg_beats_npz(
     r_ratio: Optional[Sequence[float]] = None,
     extra_meta: Optional[Dict[str, Any]] = None,
     record_ids: Optional[Sequence[str]] = None,
+    y_aami: Optional[Sequence[int]] = None,
 ) -> Path:
     """Persist variable-length beats using the canonical ``.npz`` contract."""
     path = Path(path)
@@ -92,15 +78,12 @@ def save_ecg_beats_npz(
     n = len(clean)
 
     y = np.zeros(n, dtype=np.int64) if y_binary is None else np.asarray(y_binary, dtype=np.int64).reshape(-1)
+    ya = np.full(n, -1, dtype=np.int64) if y_aami is None else np.asarray(y_aami, dtype=np.int64).reshape(-1)
     rr = np.full(n, 0.5, dtype=np.float32) if r_ratio is None else np.asarray(r_ratio, dtype=np.float32).reshape(-1)
-    ri = (
-        np.full(n, -1, dtype=np.int64)
-        if r_idx is None
-        else np.asarray(r_idx, dtype=np.int64).reshape(-1)
-    )
+    ri = np.full(n, -1, dtype=np.int64) if r_idx is None else np.asarray(r_idx, dtype=np.int64).reshape(-1)
     lengths = np.asarray([int(b.shape[0]) for b in clean], dtype=np.int64)
 
-    for name, arr in (("y_binary", y), ("r_ratio", rr), ("r_idx", ri)):
+    for name, arr in (("y_binary", y), ("y_aami", ya), ("r_ratio", rr), ("r_idx", ri)):
         if arr.shape[0] != n:
             raise ValueError(f"{name} has {arr.shape[0]} entries but received {n} beats")
 
@@ -122,6 +105,7 @@ def save_ecg_beats_npz(
         path,
         beats=_object_vector(clean),
         y_binary=y,
+        y_aami=ya,
         r_idx=ri,
         r_ratio=rr,
         lengths=lengths,
@@ -152,6 +136,11 @@ def load_ecg_beats_npz(path: Union[str, Path]) -> Dict[str, Any]:
             if "y_binary" in data.files
             else np.zeros(len(beats), dtype=np.int64)
         )
+        y_aami = (
+            np.asarray(data["y_aami"], dtype=np.int64)
+            if "y_aami" in data.files
+            else np.full(len(beats), -1, dtype=np.int64)
+        )
         r_idx = (
             np.asarray(data["r_idx"], dtype=np.int64)
             if "r_idx" in data.files
@@ -176,6 +165,7 @@ def load_ecg_beats_npz(path: Union[str, Path]) -> Dict[str, Any]:
     return {
         "beats": beats,
         "y_binary": y_binary,
+        "y_aami": y_aami,
         "r_idx": r_idx,
         "r_ratio": r_ratio,
         "lengths": lengths,
@@ -196,6 +186,7 @@ class ECGBeatDataset(Dataset):
         r_idx: Optional[Sequence[int]] = None,
         record_ids: Optional[Sequence[str]] = None,
         meta: Optional[Dict[str, Any]] = None,
+        y_aami: Optional[Sequence[int]] = None,
     ) -> None:
         self.beats: List[np.ndarray] = [_as_1d(b) for b in beats]
         if not self.beats:
@@ -205,6 +196,11 @@ class ECGBeatDataset(Dataset):
             np.zeros(n, dtype=np.int64)
             if y_binary is None
             else np.asarray(y_binary, dtype=np.int64).reshape(-1)
+        )
+        self.y_aami = (
+            np.full(n, -1, dtype=np.int64)
+            if y_aami is None
+            else np.asarray(y_aami, dtype=np.int64).reshape(-1)
         )
         self.r_ratio = (
             np.full(n, 0.5, dtype=np.float32)
@@ -222,7 +218,12 @@ class ECGBeatDataset(Dataset):
             else np.asarray([str(v) for v in record_ids], dtype=str).reshape(-1)
         )
         self.meta: Dict[str, Any] = dict(meta or {})
-        for name, arr in (("y_binary", self.y), ("r_ratio", self.r_ratio), ("r_idx", self.r_idx)):
+        for name, arr in (
+            ("y_binary", self.y),
+            ("y_aami", self.y_aami),
+            ("r_ratio", self.r_ratio),
+            ("r_idx", self.r_idx),
+        ):
             if arr.shape[0] != n:
                 raise ValueError(f"{name} has {arr.shape[0]} entries but dataset has {n} beats")
         if self.record_ids.size not in (0, n):
@@ -231,20 +232,19 @@ class ECGBeatDataset(Dataset):
             )
         self.lengths = np.asarray([int(b.shape[0]) for b in self.beats], dtype=np.int64)
 
-    # ------------------------------------------------------------------ ctors
     @classmethod
     def from_npz(cls, path: Union[str, Path]) -> "ECGBeatDataset":
         payload = load_ecg_beats_npz(path)
         return cls(
             beats=payload["beats"],
             y_binary=payload["y_binary"],
+            y_aami=payload["y_aami"],
             r_ratio=payload["r_ratio"],
             r_idx=payload["r_idx"],
             record_ids=payload["record_ids"] if payload["record_ids"].size else None,
             meta=payload["meta"],
         )
 
-    # ------------------------------------------------------------------ api
     def __len__(self) -> int:
         return len(self.beats)
 
@@ -254,6 +254,7 @@ class ECGBeatDataset(Dataset):
             "x": beat.astype(np.float32, copy=False).reshape(-1, 1),
             "length": int(beat.shape[0]),
             "y": int(self.y[index]),
+            "y_aami": int(self.y_aami[index]),
             "r_ratio": float(self.r_ratio[index]),
             "r_idx": int(self.r_idx[index]),
         }
@@ -263,7 +264,7 @@ class ECGBeatDataset(Dataset):
 
     def summary(self) -> Dict[str, Any]:
         unique, counts = np.unique(self.y, return_counts=True)
-        return {
+        out: Dict[str, Any] = {
             "n_beats": int(len(self.beats)),
             "min_len": int(self.lengths.min()),
             "max_len": int(self.lengths.max()),
@@ -272,6 +273,11 @@ class ECGBeatDataset(Dataset):
             "class_counts": {int(k): int(v) for k, v in zip(unique, counts)},
             "n_records": int(np.unique(self.record_ids).size) if self.record_ids.size else 0,
         }
+        valid_aami = self.y_aami[self.y_aami >= 0]
+        if valid_aami.size:
+            ua, ca = np.unique(valid_aami, return_counts=True)
+            out["aami_counts"] = {int(k): int(v) for k, v in zip(ua, ca)}
+        return out
 
 
 # --------------------------------------------------------------------------- collate
@@ -306,10 +312,11 @@ def collate_variable_ecg(batch: Sequence[Dict[str, Any]]) -> Dict[str, torch.Ten
 
 # --------------------------------------------------------------------------- bucketing
 class GlobalBucketBatchSampler(Sampler[List[int]]):
-    """Length-bucketed batch sampler minimising padding waste.
+    """Length-bucketed batch sampler minimising padding waste with inter-bucket shuffle.
 
-    Every batch only contains beats from a single length bucket, so the batch is
-    padded to the longest beat it actually contains instead of the global max.
+    Every batch contains beats from a single length bucket (minimizing padding),
+    while the global order of batches across buckets is shuffled each epoch so
+    the optimizer never sees a curriculum of short-to-long beats every epoch.
     """
 
     def __init__(
@@ -318,6 +325,7 @@ class GlobalBucketBatchSampler(Sampler[List[int]]):
         batch_size: int,
         boundaries: Sequence[int] = DEFAULT_BUCKET_BOUNDARIES,
         drop_last: bool = False,
+        shuffle: bool = True,
         seed: int = 42,
     ) -> None:
         self.lengths = np.asarray(lengths, dtype=np.int64).reshape(-1)
@@ -328,10 +336,10 @@ class GlobalBucketBatchSampler(Sampler[List[int]]):
         self.batch_size = int(batch_size)
         self.boundaries = tuple(sorted(int(b) for b in boundaries))
         self.drop_last = bool(drop_last)
+        self.shuffle = bool(shuffle)
         self.seed = int(seed)
         self.epoch = 0
 
-        # searchsorted(left): bucket 0 = length <= boundaries[0], last = > last bound.
         self.buckets = np.searchsorted(
             np.asarray(self.boundaries, dtype=np.int64), self.lengths, side="left"
         ).astype(np.int64)
@@ -352,18 +360,27 @@ class GlobalBucketBatchSampler(Sampler[List[int]]):
         return total
 
     def __iter__(self):
-        # Deterministic order per epoch; shuffle inside each bucket only.
+        rng = np.random.default_rng(self.seed + self.epoch)
+        batches: List[List[int]] = []
         for bucket in sorted(self._indices_by_bucket):
             indices = self._indices_by_bucket[bucket].copy()
-            self._rng.shuffle(indices)
+            if self.shuffle:
+                rng.shuffle(indices)
             for start in range(0, len(indices), self.batch_size):
                 chunk = indices[start : start + self.batch_size]
                 if self.drop_last and len(chunk) < self.batch_size:
                     continue
-                yield [int(i) for i in chunk]
+                batches.append([int(i) for i in chunk])
+
+        # Global inter-bucket batch shuffle prevents within-epoch length drift
+        if self.shuffle and len(batches) > 1:
+            order = rng.permutation(len(batches))
+            batches = [batches[int(i)] for i in order]
+
+        for batch in batches:
+            yield batch
 
     def bucket_summary(self, global_max_len: int = 512) -> Dict[str, Any]:
-        """Report bucket counts and padding waste versus a naive global max."""
         global_max = max(int(global_max_len), int(self.lengths.max()))
         valid_total = int(self.lengths.sum())
         naive_padded = int(self.lengths.size) * global_max
@@ -420,7 +437,6 @@ class EmpiricalConditionSampler:
         total = counts.sum()
         self.natural_prior = counts / total if total > 0 else counts
 
-    # ------------------------------------------------------------------ ctors
     @classmethod
     def from_dataset(cls, dataset: ECGBeatDataset, num_classes: int = 2) -> "EmpiricalConditionSampler":
         return cls(
@@ -451,9 +467,7 @@ class EmpiricalConditionSampler:
             meta=payload.get("meta", {}),
         )
 
-    # ------------------------------------------------------------------ sampling
     def sample_pool_u(self, n_samples: int, seed: int = 42) -> Dict[str, np.ndarray]:
-        """Pool U: empirical length/r_ratio with the unconditional NULL class."""
         rng = np.random.default_rng(seed)
         idx = rng.integers(0, self.lengths.size, size=int(n_samples))
         return {
@@ -468,7 +482,6 @@ class EmpiricalConditionSampler:
         seed: int = 42,
         class_prior: Optional[Sequence[float]] = None,
     ) -> Dict[str, np.ndarray]:
-        """Pool C-Matched: ``y ~ prior`` then length/r_ratio from that class."""
         rng = np.random.default_rng(seed)
         n = int(n_samples)
 
@@ -503,7 +516,6 @@ class EmpiricalConditionSampler:
         }
 
 
-# --------------------------------------------------------------------------- smoke
 def make_synthetic_ecg_smoke_dataset(
     mode: str = "adaptive",
     n_samples: int = 256,
@@ -522,22 +534,36 @@ def make_synthetic_ecg_smoke_dataset(
 
     beats: List[np.ndarray] = []
     y: List[int] = []
+    y_aami: List[int] = []
     r_ratio: List[float] = []
     for i, length in enumerate(lengths):
         t = np.linspace(0.0, 1.0, int(length), dtype=np.float32)
         phase = float(rng.uniform(0.0, 2.0 * np.pi))
-        beat = 0.55 * np.sin(2.0 * np.pi * 1.3 * t + phase)
-        beat += 0.25 * np.exp(-((t - 0.42) ** 2) / (2 * 0.01**2))
+        is_abn = int(i % 2)
+        # Physiologically shaped P-QRS-T synthetic beat with class-dependent morphology
+        p_wave = 0.15 * np.exp(-((t - 0.24) ** 2) / (2 * 0.025**2))
+        q_wave = -0.18 * np.exp(-((t - 0.39) ** 2) / (2 * 0.008**2))
+        r_amp = 2.8 if is_abn == 0 else -2.4
+        r_width = 0.012 if is_abn == 0 else 0.022
+        r_wave = r_amp * np.exp(-((t - 0.42) ** 2) / (2 * r_width**2))
+        s_wave = -0.35 * np.exp(-((t - 0.455) ** 2) / (2 * 0.010**2))
+        t_wave = (0.35 if is_abn == 0 else -0.30) * np.exp(-((t - 0.68) ** 2) / (2 * 0.045**2))
+        beat = p_wave + q_wave + r_wave + s_wave + t_wave
+        beat += 0.05 * np.sin(2.0 * np.pi * 1.0 * t + phase)
         beat += rng.normal(0.0, 0.02, size=int(length)).astype(np.float32)
+        # Standardize to zero-mean, unit-std matching zscore preprocessing
+        beat = (beat - beat.mean()) / (beat.std() + 1e-8)
         beats.append(beat.astype(np.float32))
-        y.append(int(i % 2))
+        y.append(is_abn)
+        y_aami.append(0 if is_abn == 0 else (1 + (i // 2) % 3))
         r_ratio.append(0.42)
 
     return ECGBeatDataset(
         beats=beats,
         y_binary=y,
+        y_aami=y_aami,
         r_ratio=r_ratio,
         r_idx=np.round(np.asarray(r_ratio) * lengths).astype(np.int64),
-        record_ids=[f"smoke_{i:04d}" for i in range(len(beats))],
+        record_ids=[f"smoke_{i % 8:02d}" for i in range(len(beats))],
         meta={"source": "synthetic_smoke", "mode": mode, "seed": int(seed)},
     )

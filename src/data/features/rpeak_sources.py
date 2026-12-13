@@ -1,40 +1,25 @@
-"""R-peak sources for adaptive RR-interval windowing.
-
-Three strategies are supported, matching the specification:
-
-``ann``
-    Read the cardiologist beat annotations (``.atr``) and keep every symbol in
-    :data:`configs.base.beat_symbols`.  This is the default because it needs no
-    model and is the ground truth for MIT-BIH.
-
-``detector``
-    Run :class:`HamiltonTompkinsDetector` over the record.  Deterministic and
-    checkpoint-free; used as the documented stand-in for the Niroshana et al.
-    (2023) ``f^p``/``f^c`` predictors when no CNN is available.
-
-``cnn``
-    Use a trained BeatCNN (valid-beat classifier) as ``f^p``.  BeatCNN has no
-    critical-point regression head, so ``f^c`` is approximated by the candidate
-    peaks produced by the Hamilton-Tompkins detector; the CNN only accepts or
-    rejects each candidate window.  This approximation and its conditions are
-    recorded in the returned metadata.
-
-Every source returns an :class:`RPeakResult` whose ``metadata`` field documents
-where the peaks came from, which parameters were used and (for ``cnn``) which
-checkpoint was loaded.  That metadata is persisted into the segmentation trace
-so any run can be reproduced or audited.
-"""
-
+"""R-peak sources for adaptive RR-interval windowing."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Optional, Protocol, Sequence
+from typing import Any, Literal, Protocol, Sequence, Tuple
 
 import numpy as np
 
+from .beat_labels import load_atr_annotations
 from .rpeak_detector import HamiltonTompkinsConfig, HamiltonTompkinsDetector
 
+__all__ = [
+    "RPeakStrategy",
+    "PROVENANCE",
+    "RPeakResult",
+    "RPeakSource",
+    "AnnRPeakSource",
+    "DetectorRPeakSource",
+    "CNNRPeakSource",
+    "build_rpeak_source",
+]
 
 RPeakStrategy = Literal["ann", "detector", "cnn"]
 
@@ -42,7 +27,7 @@ PROVENANCE: dict[str, dict[str, Any]] = {
     "ann": {
         "description": "MIT-BIH expert beat annotations (.atr)",
         "reference": "Moody & Mark (2001), MIT-BIH Arrhythmia Database",
-        "conditions": "Requires the WFDB .atr file next to the raw record.",
+        "conditions": "Requires the WFDB .atr file (or offline .npz annotations) next to the raw record.",
         "accuracy": "Reference standard for this dataset.",
     },
     "detector": {
@@ -62,12 +47,9 @@ PROVENANCE: dict[str, dict[str, Any]] = {
             "src/models/beatcnn.py"
         ),
         "conditions": (
-            "Requires a trained BeatCNN checkpoint. BeatCNN predicts valid vs "
-            "non-valid beat for a 512-sample single-lead window; it does not "
-            "regress a critical point. Candidate peaks therefore come from the "
-            "Hamilton-Tompkins detector and the CNN accepts/rejects them. "
-            "Windows are per-window min-max normalised to match BeatCNN "
-            "training (src/data/loader/loader_clf.py)."
+            "Requires a trained BeatCNN checkpoint. Candidate peaks come from the "
+            "Hamilton-Tompkins detector and the CNN accepts/rejects them using "
+            "per-window min-max normalization matching loader_clf."
         ),
         "accuracy": "Bounded by the candidate generator; CNN filters artifacts.",
     },
@@ -105,16 +87,16 @@ class RPeakSource(Protocol):
 
 
 class AnnRPeakSource:
-    """R-peaks from MIT-BIH beat annotations."""
+    """R-peaks from MIT-BIH beat annotations (.atr or offline .npz)."""
 
     name = "ann"
 
     def __init__(self, data_dir: str | Path, *, beat_symbols: Sequence[str] | None = None):
         self.data_dir = Path(data_dir)
         if beat_symbols is None:
-            from configs import beat_symbols as _symbols
+            from configs import BEAT_SYMBOLS
 
-            beat_symbols = _symbols
+            beat_symbols = BEAT_SYMBOLS
         self.beat_symbols = frozenset(beat_symbols)
 
     def extract(
@@ -126,22 +108,23 @@ class AnnRPeakSource:
     ) -> RPeakResult:
         if record_id is None:
             raise ValueError("AnnRPeakSource requires record_id")
-        import wfdb
-
         root = Path(data_dir) if data_dir is not None else self.data_dir
-        path = str(root / str(record_id))
-        ann = wfdb.rdann(path, "atr")
-        symbols = np.asarray(ann.symbol, dtype=object)
-        mask = np.array([sym in self.beat_symbols for sym in symbols], dtype=bool)
-        peaks = np.asarray(ann.sample, dtype=np.int64)[mask]
-        uniq, counts = np.unique(symbols[mask].astype(str), return_counts=True)
+        samples, sym_list = load_atr_annotations(root, str(record_id), extension="atr")
+        symbols = np.asarray(sym_list, dtype=object)
+        mask = np.array([str(sym) in self.beat_symbols for sym in symbols], dtype=bool)
+        peaks = np.asarray(samples, dtype=np.int64)[mask]
+        if peaks.size > 0:
+            uniq, counts = np.unique(symbols[mask].astype(str), return_counts=True)
+            sym_counts = {str(k): int(v) for k, v in zip(uniq, counts)}
+        else:
+            sym_counts = {}
         metadata = {
             "source": self.name,
             "provenance": PROVENANCE[self.name],
-            "annotation_path": f"{path}.atr",
+            "annotation_path": str(root / f"{record_id}.atr"),
             "n_annotations": int(symbols.size),
             "n_beats": int(peaks.size),
-            "symbol_counts": {str(k): int(v) for k, v in zip(uniq, counts)},
+            "symbol_counts": sym_counts,
             "beat_symbols": "".join(sorted(self.beat_symbols)),
         }
         return RPeakResult(peaks=peaks, source=self.name, metadata=metadata)
@@ -188,6 +171,7 @@ class CNNRPeakSource:
         fs: float = 360.0,
         threshold: float = 0.5,
         input_len: int = 512,
+        batch_size: int = 256,
         device: str = "cpu",
         candidate_source: DetectorRPeakSource | None = None,
         allow_fallback: bool = False,
@@ -196,6 +180,7 @@ class CNNRPeakSource:
         self.fs = float(fs)
         self.threshold = float(threshold)
         self.input_len = int(input_len)
+        self.batch_size = max(1, int(batch_size))
         self.device = device
         self.candidate_source = candidate_source or DetectorRPeakSource(fs=fs)
         self.allow_fallback = allow_fallback
@@ -215,8 +200,7 @@ class CNNRPeakSource:
             if not self.allow_fallback:
                 raise RuntimeError(
                     f"Could not load BeatCNN checkpoint '{self.checkpoint}'. "
-                    "Train one with src/train/classify_beat_cnn.py or pass "
-                    "--rpeak-strategy detector. "
+                    "Pass --rpeak-strategy ann or detector when no BeatCNN checkpoint exists. "
                     f"Original error: {self._load_error}"
                 ) from exc
         return self._model
@@ -230,7 +214,9 @@ class CNNRPeakSource:
             return np.zeros_like(window, dtype=np.float32)
         return ((window - lo) / denom).astype(np.float32)
 
-    def _validity_scores(self, signal: np.ndarray, candidates: np.ndarray) -> np.ndarray:
+    def _validity_scores(
+        self, signal: np.ndarray, candidates: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
         import torch
 
         model = self._load_model()
@@ -251,11 +237,15 @@ class CNNRPeakSource:
             kept.append(int(peak))
         if not windows:
             return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.int64)
-        batch = torch.from_numpy(np.stack(windows)[:, None, :]).float().to(self.device)
+
+        all_probs = []
+        arr = np.stack(windows)[:, None, :]
         with torch.no_grad():
-            probs = model.predict_proba(batch)
-        probs = probs.detach().cpu().numpy().reshape(-1)
-        return probs.astype(np.float32), np.asarray(kept, dtype=np.int64)
+            for start_i in range(0, arr.shape[0], self.batch_size):
+                batch = torch.from_numpy(arr[start_i : start_i + self.batch_size]).float().to(self.device)
+                probs = model.predict_proba(batch).detach().cpu().numpy().reshape(-1)
+                all_probs.append(probs.astype(np.float32))
+        return np.concatenate(all_probs, axis=0), np.asarray(kept, dtype=np.int64)
 
     def extract(
         self,
@@ -268,11 +258,7 @@ class CNNRPeakSource:
         if x.ndim == 2:
             x = x[:, 0]
         candidates = self.candidate_source.extract(x, record_id=record_id).peaks
-        result = self._validity_scores(x, candidates)
-        if isinstance(result, tuple):
-            probs, kept = result
-        else:  # fallback path returns only scores
-            probs, kept = result, candidates
+        probs, kept = self._validity_scores(x, candidates)
 
         if probs.size == 0:
             peaks = np.empty(0, dtype=np.int64)
