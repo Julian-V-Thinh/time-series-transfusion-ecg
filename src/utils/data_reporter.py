@@ -11,6 +11,22 @@ REPORT_CHECKLIST_ITEMS = {
 
 }
 
+
+def _as_object_array(values: Any) -> np.ndarray:
+    """Return a 1-D array that safely holds variable-length beats.
+
+    ``np.asarray`` raises on ragged input in NumPy >= 1.24, so fall back to an
+    object array while keeping fixed-length input unchanged.
+    """
+    try:
+        arr = np.asarray(values)
+    except ValueError:
+        items = list(values)
+        arr = np.empty(len(items), dtype=object)
+        arr[:] = items
+    return arr
+
+
 def build_eval_markdown(
     report: Mapping[str, Any],
     *,
@@ -68,7 +84,14 @@ def write_eval_report(
 
 
 def summarize_beat_lengths(beats: Any, name: str = "beats") -> dict[str, float]:
-    arr = np.asarray(beats)
+    try:
+        arr = np.asarray(beats)
+    except ValueError:
+        # Ragged list of variable-length beats (NumPy >= 1.24 refuses to infer
+        # a homogeneous shape); keep it as a 1-D object array instead.
+        items = list(beats)
+        arr = np.empty(len(items), dtype=object)
+        arr[:] = items
     if arr.dtype == object:
         lengths = np.asarray([len(np.asarray(x)) for x in arr], dtype=np.float64)
     else:
@@ -167,8 +190,8 @@ def render_data_evidence_figures(
 
     # 3. Real vs Synthetic side-by-side with same label
     if real_beats is not None and synth_beats is not None:
-        r_arr = np.asarray(real_beats)
-        s_arr = np.asarray(synth_beats)
+        r_arr = _as_object_array(real_beats)
+        s_arr = _as_object_array(synth_beats)
         if len(r_arr) > 0 and len(s_arr) > 0:
             r_idx = 0
             s_idx = 0

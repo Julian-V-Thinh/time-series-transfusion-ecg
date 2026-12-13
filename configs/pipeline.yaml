@@ -1,0 +1,160 @@
+# End-to-end pipeline configuration for adaptive-length ECG TransFusion.
+#
+# Every path is resolved relative to the repository root by
+# ``scripts/run_pipeline.py``; use ``--smoke`` to run a tiny patient-disjoint
+# subset suitable for CPU smoke testing.
+exp_name: adaptive_length_ecg_transfusion
+run_name: null          # null -> "<exp_name>_<timestamp>"; --run-name overrides
+seed: 42
+
+paths:
+  root: .
+  raw_data_dir: data/mitbih
+  processed_dir: artifacts/1_processed_data
+  training_dir: artifacts/2_training_runs
+  synthetic_dir: artifacts/3_synthetic_datasets
+  eval_dir: artifacts/4_evaluations
+  reports_dir: artifacts/reports
+  logs_dir: artifacts/logs
+
+dataset:
+  name: mitdb
+  fs: 360.0
+  lead: MLII
+  lead_fallback: true
+
+preprocessing:
+  lowcut: 0.5
+  highcut: 40.0
+  order: 2
+  norm_method: robust_zscore
+
+# ``use_canonical: true`` uses the locked de Chazal DS1/DS2 split from
+# ``configs.base``.  Explicit record lists override it when set.
+split:
+  use_canonical: true
+  train: null
+  val: null
+  test: null
+  paced: null
+
+segmentation:
+  mode: adaptive          # adaptive | fixed
+  smoke: false
+  save_cache: true
+  # fixed windowing knobs (used when mode=fixed)
+  seq_len: 512
+  stride: 512
+  fixed_mode: single_beat  # rpeak_aligned | hard | single_beat
+  r_peak_offset: 256
+  step_beats: 2
+  before: 108
+  after: 180
+  # adaptive windowing knobs
+  adaptive:
+    refine_anchor: true
+  rpeak:
+    strategy: ann
+    allow_fallback: false
+    threshold: 0.5
+    device: cpu
+    checkpoint: null
+
+model:
+  d_model: 256
+  nhead: 8
+  num_layers: 6
+  dim_feedforward: 1024
+  dropout: 0.1
+  max_seq_len: 600
+  num_classes: 2
+  label_dropout: 0.2
+  use_r_ratio: true
+  timesteps: 1000
+  cosine_s: 0.008
+
+training:
+  epochs: 120
+  batch_size: 128
+  grad_accum: 2
+  lr: 0.0002
+  weight_decay: 0.0001
+  warmup_frac: 0.05
+  grad_clip: 1.0
+  ema_decay: 0.999
+  buckets: "220,280,340,420"
+  drop_last: false
+  num_workers: 0
+  amp: false
+  save_every: 30
+  log_every: 5
+  resume: null
+  device: auto
+
+sampling:
+  pool: both
+  n_samples: 10000
+  match_ds1: false
+  class_prior: null
+  ddim_steps: 50
+  eta: 0.0
+  cfg_scale: 1.0
+  clip_x0: 15.0
+  batch_size: 256
+  use_raw_weights: false
+  device: auto
+
+evaluation:
+  max_samples: 250
+  clinical_max_samples: 50
+  fit_context_fid: false
+  context_fid_iters: 50
+  include_dtw: false
+  include_prdc: true
+  include_discriminative: true
+  include_pearson: true
+  key_style: registry
+  save_visuals: true
+  include_projection: true
+  strict: false
+
+# Overlay deep-merged when ``--smoke`` is passed.  The split is patient
+# disjoint (101 / 116 / 100) and the model is deliberately tiny for CPU.
+smoke:
+  exp_name: adaptive_length_ecg_transfusion
+  run_name: smoke
+  split:
+    use_canonical: false
+    train: ["101"]
+    val: ["116"]
+    test: ["100"]
+    paced: []
+  segmentation:
+    smoke: true
+  model:
+    d_model: 32
+    nhead: 2
+    num_layers: 1
+    dim_feedforward: 64
+    dropout: 0.0
+  training:
+    epochs: 1
+    batch_size: 16
+    grad_accum: 1
+    warmup_frac: 0.1
+    save_every: 0
+    log_every: 1
+    num_workers: 0
+  sampling:
+    n_samples: 12
+    ddim_steps: 5
+    batch_size: 8
+  evaluation:
+    max_samples: 16
+    clinical_max_samples: 8
+    fit_context_fid: false
+    include_prdc: false
+    include_discriminative: true
+    include_pearson: true
+    save_visuals: true
+    include_projection: false

@@ -32,12 +32,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-# Ensure sibling imports work regardless of current working directory
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+# Ensure package imports work regardless of current working directory / direct execution.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-from bucket_dataset import (
+from src.data.loader.bucket_dataset import (  # noqa: E402
     DEFAULT_BUCKET_BOUNDARIES,
     ECGBeatDataset,
     EmpiricalConditionSampler,
@@ -47,7 +47,7 @@ from bucket_dataset import (
     make_synthetic_ecg_smoke_dataset,
     save_ecg_beats_npz,
 )
-from src.cond_transfusion import (
+from src.models.cond_transfusion import (  # noqa: E402
     NULL_CLASS_ID,
     CosineDiffusion,
     ExponentialMovingAverage,
@@ -55,7 +55,7 @@ from src.cond_transfusion import (
     TransFusionConfig,
 )
 
-from src.utils.utils import (
+from src.utils.utils import (  # noqa: E402
     set_global_seed,
 )
 

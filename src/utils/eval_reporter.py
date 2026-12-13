@@ -80,35 +80,67 @@ Self-contained interactive HTML report generator.
 
 Produces a single .html file embedding all Plotly figures, metric tables,
 citations, and ECG sample galleries.
-"""
 
-from __future__ import annotations
+``plotly`` and ``ecgen_eval`` are optional.  They are imported lazily via a
+guard below so that importing :mod:`src.utils.eval_reporter` (and therefore
+using :func:`save_run_report`) never requires the heavy visualisation stack.
+"""
 
 import json
 from datetime import datetime
-from pathlib import Path
-from typing import Dict, List, Optional, Union
 
 import numpy as np
-import plotly.graph_objects as go
 
-from ecgen_eval.data.dataset import ECGDataset
-from ecgen_eval.metrics.base import MetricResult
-from ecgen_eval.visualization.ecg_waveform import plot_ecg_comparison
-from ecgen_eval.visualization.metric_plots import (
-    plot_per_lead_bar,
-    plot_metric_violin,
-    plot_psd_overlay,
-    plot_amplitude_hist,
-    plot_radar_chart,
-)
-from ecgen_eval.visualization.beat_plots import plot_beat_bands
-from ecgen_eval.visualization.feature_plots import (
-    plot_feature_pair_grid,
-    plot_feature_triple_grid,
-    DEFAULT_2D_PAIRS,
-    DEFAULT_3D_TRIPLES,
-)
+try:  # optional visualisation stack
+    import plotly.graph_objects as go
+
+    from ecgen_eval.data.dataset import ECGDataset
+    from ecgen_eval.metrics.base import MetricResult
+    from ecgen_eval.visualization.ecg_waveform import plot_ecg_comparison
+    from ecgen_eval.visualization.metric_plots import (
+        plot_per_lead_bar,
+        plot_metric_violin,
+        plot_psd_overlay,
+        plot_amplitude_hist,
+        plot_radar_chart,
+    )
+    from ecgen_eval.visualization.beat_plots import plot_beat_bands
+    from ecgen_eval.visualization.feature_plots import (
+        plot_feature_pair_grid,
+        plot_feature_triple_grid,
+        DEFAULT_2D_PAIRS,
+        DEFAULT_3D_TRIPLES,
+    )
+
+    _HTML_REPORT_AVAILABLE = True
+    _HTML_REPORT_ERROR: Optional[str] = None
+except ImportError as exc:  # pragma: no cover - exercised only without optional deps
+    go = None  # type: ignore[assignment]
+    ECGDataset = Any  # type: ignore[assignment,misc]
+    MetricResult = Any  # type: ignore[assignment,misc]
+    plot_ecg_comparison = None  # type: ignore[assignment]
+    plot_per_lead_bar = None  # type: ignore[assignment]
+    plot_metric_violin = None  # type: ignore[assignment]
+    plot_psd_overlay = None  # type: ignore[assignment]
+    plot_amplitude_hist = None  # type: ignore[assignment]
+    plot_radar_chart = None  # type: ignore[assignment]
+    plot_beat_bands = None  # type: ignore[assignment]
+    plot_feature_pair_grid = None  # type: ignore[assignment]
+    plot_feature_triple_grid = None  # type: ignore[assignment]
+    DEFAULT_2D_PAIRS = []
+    DEFAULT_3D_TRIPLES = []
+    _HTML_REPORT_AVAILABLE = False
+    _HTML_REPORT_ERROR = f"{type(exc).__name__}: {exc}"
+
+
+def _require_html_report_deps() -> None:
+    """Raise a clear error when the optional HTML reporter is requested."""
+    if not _HTML_REPORT_AVAILABLE:
+        raise ImportError(
+            "generate_report requires the optional 'plotly' and 'ecgen_eval' "
+            f"packages ({_HTML_REPORT_ERROR}). Install them to build HTML reports; "
+            "save_run_report and init_experiment work without them."
+        )
 
 
 # ------------------------------------------------------------------ #
@@ -163,6 +195,7 @@ def generate_report(
     -------
     Path to the written HTML file.
     """
+    _require_html_report_deps()
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 

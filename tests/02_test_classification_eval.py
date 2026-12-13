@@ -1,4 +1,4 @@
-"""Tests for the downstream classifier evaluation helpers in ``evl_clf``."""
+"""Tests for downstream classification evaluation helpers and diagnostic plots."""
 
 from __future__ import annotations
 
@@ -10,142 +10,138 @@ matplotlib.use("Agg")
 
 import numpy as np
 import pytest
-import torch
+from sklearn.dummy import DummyClassifier
 
-from src.evaluation.evl_clf import _binary_metrics, evaluate, evaluate_in_training
-
-
-class _BinaryScoreModel(torch.nn.Module):
-    """Return logits derived from a single feature so predictions are known."""
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        score = x[:, 0]
-        return torch.stack([torch.zeros_like(score), score], dim=1)
-
-
-class _MulticlassModel(torch.nn.Module):
-    """Return peaked logits for a class index stored in the first feature."""
-
-    def __init__(self, n_classes: int = 3) -> None:
-        super().__init__()
-        self.n_classes = n_classes
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits = torch.zeros(x.shape[0], self.n_classes)
-        index = x[:, 0].long().clamp(0, self.n_classes - 1)
-        rows = torch.arange(x.shape[0])
-        logits[rows, index] = 10.0
-        return logits
+from src.evaluation.metrics.arrays import flatten_samples
+from src.evaluation.metrics.utility import (
+    TSTR,
+    classification_metrics,
+    compute_detection_slice_metrics,
+    make_classifier,
+)
+from src.evaluation.visualization import plot_confusion_matrix, plot_roc_curve
 
 
-def _binary_loader(n_negative: int = 6, n_positive: int = 4) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Build a loader where feature 0 separates the two classes."""
-    y = torch.cat(
-        [torch.zeros(n_negative, dtype=torch.long), torch.ones(n_positive, dtype=torch.long)]
+def test_classification_metrics_known_counts() -> None:
+    """Accuracy, macro precision/recall, F1 and ROC-AUC match hand counts."""
+    metrics = classification_metrics(
+        y_true=np.array([0, 0, 1, 1]),
+        y_pred=np.array([0, 1, 1, 1]),
+        y_score=np.array([0.1, 0.7, 0.8, 0.9]),
     )
-    x = torch.zeros(len(y), 4)
-    x[:, 0] = y.float() * 4.0 - 2.0
-    return [(x, y)]
+    assert metrics["accuracy"] == pytest.approx(0.75)
+    assert metrics["balanced_accuracy"] == pytest.approx(0.75)
+    assert metrics["recall_macro"] == pytest.approx(0.75)
+    assert metrics["precision_macro"] == pytest.approx(5 / 6)
+    assert metrics["f1_macro"] == pytest.approx(0.7333333333333334)
+    assert metrics["roc_auc"] == pytest.approx(1.0)
 
 
-def _multiclass_loader(n_classes: int = 3, per_class: int = 5) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Build a loader with perfectly separated class indices."""
-    y = torch.arange(n_classes).repeat_interleave(per_class)
-    x = torch.zeros(len(y), 4)
-    x[:, 0] = y.float()
-    return [(x, y)]
+def test_classification_metrics_without_scores_and_single_class() -> None:
+    no_scores = classification_metrics(np.array([0, 1, 1]), np.array([0, 1, 0]))
+    assert np.isnan(no_scores["roc_auc"])
+
+    # A single class yields no ROC curve; scikit-learn warns about the
+    # degenerate confusion matrix, which is expected here.
+    with pytest.warns(UserWarning):
+        single_class = classification_metrics(
+            np.array([1, 1, 1]), np.array([1, 1, 1]), np.array([0.9, 0.8, 0.7])
+        )
+    assert np.isnan(single_class["roc_auc"])
 
 
-def test_binary_metrics_known_counts() -> None:
-    """Sensitivity, precision, specificity, F1 and accuracy match hand counts."""
-    metrics = _binary_metrics(
-        y_true=np.array([1, 1, 0, 0]),
-        y_pred=np.array([1, 0, 0, 0]),
-        y_score=np.array([0.9, 0.3, 0.4, 0.1]),
+def test_classification_metrics_multiclass_one_hot() -> None:
+    y_true = np.eye(3)[np.array([0, 1, 2, 0, 1, 2])]
+    y_pred = np.eye(3)[np.array([0, 1, 2, 0, 2, 2])]
+    y_score = np.eye(3)[np.array([0, 1, 2, 0, 2, 2])]
+    metrics = classification_metrics(y_true, y_pred, y_score)
+    assert metrics["accuracy"] == pytest.approx(5 / 6)
+    assert np.isfinite(metrics["f1_macro"])
+    assert 0.0 <= metrics["roc_auc"] <= 1.0
+
+
+def test_compute_detection_slice_metrics_per_class_counts() -> None:
+    """AAMI N/S/V/F counts and abnormal-vs-normal metrics are computed correctly."""
+    result = compute_detection_slice_metrics(
+        y_true=np.array([0, 1, 2, 3]),
+        y_pred=np.array([0, 1, 2, 2]),
+        y_score_abnormal=np.array([0.1, 0.8, 0.9, 0.7]),
     )
-    assert metrics["tp"] == 1.0
-    assert metrics["fn"] == 1.0
-    assert metrics["tn"] == 2.0
-    assert metrics["fp"] == 0.0
-    assert metrics["Se"] == pytest.approx(0.5)
-    assert metrics["Pplus"] == pytest.approx(1.0)
-    assert metrics["Sp"] == pytest.approx(1.0)
-    assert metrics["F1"] == pytest.approx(2.0 / 3.0)
-    assert metrics["Acc"] == pytest.approx(0.75)
-    assert metrics["roc_auc"] == pytest.approx(0.75)
-    assert metrics["pr_auc"] > 0.0
-
-
-def test_evaluate_binary_perfect_model() -> None:
-    """A perfectly separating binary model yields ideal metrics and counts."""
-    model = _BinaryScoreModel()
-    result = evaluate(model, _binary_loader(6, 4))
-
-    assert result["tp"] == pytest.approx(4.0)
-    assert result["tn"] == pytest.approx(6.0)
-    assert result["fp"] == pytest.approx(0.0)
-    assert result["fn"] == pytest.approx(0.0)
-    assert result["Se"] == pytest.approx(1.0)
-    assert result["Pplus"] == pytest.approx(1.0)
-    assert result["Sp"] == pytest.approx(1.0)
-    assert result["F1"] == pytest.approx(1.0)
-    assert result["Acc"] == pytest.approx(1.0)
+    assert result["n_samples"] == pytest.approx(4.0)
+    assert result["abnormal_f1"] == pytest.approx(1.0)
+    assert result["sensitivity"] == pytest.approx(1.0)
+    assert result["ppv"] == pytest.approx(1.0)
     assert result["roc_auc"] == pytest.approx(1.0)
     assert result["pr_auc"] == pytest.approx(1.0)
-    assert result["n_samples"] == pytest.approx(10.0)
-    assert np.isfinite(result["loss"])
-    assert result["confusion_matrix"] == [[6, 0], [0, 4]]
+
+    assert result["aami"]["N"]["support"] == pytest.approx(1.0)
+    assert result["aami"]["S"]["f1"] == pytest.approx(1.0)
+    assert result["aami"]["V"]["f1"] == pytest.approx(2.0 / 3.0)
+    assert result["aami"]["V"]["ppv"] == pytest.approx(0.5)
+    assert result["aami"]["F"]["f1"] == pytest.approx(0.0)
 
 
-def test_evaluate_returns_roc_curves() -> None:
-    """Requesting curves returns JSON-serializable ROC arrays."""
-    result = evaluate(_BinaryScoreModel(), _binary_loader(), return_curves=True)
-    curves = result["curves"]
-    assert {"fpr", "tpr", "thresholds"}.issubset(curves)
-    assert isinstance(curves["fpr"], list)
-    assert len(curves["fpr"]) == len(curves["tpr"]) == len(curves["thresholds"])
+def test_compute_detection_slice_metrics_rejects_shape_mismatch() -> None:
+    with pytest.raises(ValueError, match="shape mismatch"):
+        compute_detection_slice_metrics(np.array([0, 1, 2]), np.array([0, 1]))
 
 
-def test_evaluate_multiclass() -> None:
-    """A perfectly separating multiclass model yields diagonal confusion counts."""
-    model = _MulticlassModel(n_classes=3)
-    result = evaluate(model, _multiclass_loader(n_classes=3, per_class=5))
+def test_make_classifier_is_fitted_and_reproducible() -> None:
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=(40, 6))
+    y = (x[:, 0] > 0).astype(int)
+    model = make_classifier(seed=42).fit(x, y)
+    prediction = model.predict(x)
+    assert prediction.shape == y.shape
+    assert np.mean(prediction == y) > 0.8
 
-    assert result["Acc"] == pytest.approx(1.0)
-    assert result["F1"] == pytest.approx(1.0)
-    assert result["roc_auc"] == pytest.approx(1.0)
-    assert result["n_samples"] == pytest.approx(15.0)
-    matrix = np.asarray(result["confusion_matrix"])
-    assert matrix.shape == (3, 3)
-    np.testing.assert_array_equal(matrix, np.eye(3, dtype=int) * 5)
-
-
-class _RecordingWriter:
-    """Collect scalar logs so logging can be asserted without TensorBoard."""
-
-    def __init__(self) -> None:
-        self.scalars: list[tuple[str, float, int | None]] = []
-
-    def add_scalar(self, tag: str, value: float, step: int | None) -> None:
-        self.scalars.append((tag, value, step))
+    custom = make_classifier(seed=1, factory=lambda random_state: DummyClassifier(strategy="most_frequent"))
+    assert isinstance(custom, DummyClassifier)
 
 
-def test_evaluate_in_training_logs_and_saves_figures(tmp_path: Path) -> None:
-    """The training wrapper logs finite scalars and writes diagnostic plots."""
-    writer = _RecordingWriter()
-    result = evaluate_in_training(
-        _BinaryScoreModel(),
-        _binary_loader(),
-        writer=writer,
-        step=11,
-        prefix="val",
-        save_dir=tmp_path,
-        class_names=["normal", "abnormal"],
+def test_tstr_honours_custom_classifier_factory() -> None:
+    """TSTR uses the supplied classifier factory (here a majority-vote baseline)."""
+    rng = np.random.default_rng(1)
+    real = rng.normal(size=(20, 8, 1))
+    fake = rng.normal(size=(20, 8, 1))
+    labels = np.array([0] * 15 + [1] * 5)
+
+    result = TSTR(
+        classifier=lambda random_state: DummyClassifier(strategy="most_frequent"),
+        max_samples=20,
+        seed=7,
+    ).compute(real, labels, fake, labels)
+    # Predicting the majority class everywhere gives 75% accuracy on this test set.
+    assert result["accuracy"] == pytest.approx(0.75)
+    assert result["n_test"] == pytest.approx(20.0)
+
+
+def test_classifier_evaluation_and_diagnostic_plots(tmp_path: Path) -> None:
+    """A trained classifier is scored and its confusion/ROC curves are saved."""
+    rng = np.random.default_rng(2)
+    x = rng.normal(size=(120, 10, 1))
+    y = (x[:, 0, 0] > 0).astype(np.int64)
+    train, test = slice(0, 80), slice(80, 120)
+
+    model = make_classifier(seed=3).fit(flatten_samples(x[train]), y[train])
+    prediction = model.predict(flatten_samples(x[test]))
+    scores = model.predict_proba(flatten_samples(x[test]))[:, 1]
+
+    metrics = classification_metrics(y[test], prediction, scores)
+    assert metrics["accuracy"] >= 0.9
+    assert metrics["roc_auc"] > 0.9
+
+    confusion = plot_confusion_matrix(
+        y[test],
+        prediction,
+        tmp_path / "confusion.png",
+        labels=["negative", "positive"],
+        normalize=True,
+        title="Held-out confusion",
     )
-
-    assert result["Acc"] == pytest.approx(1.0)
-    assert writer.scalars
-    assert all(tag.startswith("val/") for tag, _, _ in writer.scalars)
-    assert all(step == 11 for _, _, step in writer.scalars)
-    assert (tmp_path / "val_confusion_matrix.png").is_file()
-    assert (tmp_path / "val_roc_curve.png").is_file()
+    roc = plot_roc_curve(y[test], scores, tmp_path / "roc.png")
+    for figure in (confusion, roc):
+        assert figure is not None
+        matplotlib.pyplot.close(figure)
+    for name in ("confusion.png", "roc.png"):
+        assert (tmp_path / name).is_file()

@@ -161,7 +161,7 @@ def plot_acf_comparison(
         Box, G. E. P., Jenkins, G. M., Reinsel, G. C., & Ljung, G. M. (2015).
         *Time Series Analysis: Forecasting and Control* (5th ed.). Wiley.
     """
-    from ..metrics.utils import autocorrelation
+    from .metrics.spectral import autocorrelation
 
     real = _as_ntc(real)
     fake = _as_ntc(fake)

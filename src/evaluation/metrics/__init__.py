@@ -1,5 +1,6 @@
+from .arrays import flatten_metrics
 
-__all__ = ["METRIC_REGISTRY", "register_metric", "build_metric", "list_metrics"]
+__all__ = ["METRIC_REGISTRY", "register_metric", "build_metric", "list_metrics", "flatten_metrics"]
 
 METRIC_REGISTRY: dict = {}
 
@@ -24,4 +25,8 @@ def build_metric(cfg: dict):
 
 def list_metrics(prefix: str = "") -> list:
     return sorted(k for k in METRIC_REGISTRY if k.startswith(prefix))
+
+
+# Import metric modules so their ``@register_metric`` decorators populate the registry.
+from . import clinical, diversity, fidelity, utility  # noqa: E402,F401
 
