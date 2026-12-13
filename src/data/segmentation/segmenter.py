@@ -803,8 +803,18 @@ def _build_metadata(cfg: SegmentationConfig, counts: dict[str, int], fingerprint
                     "padding": "edge",
                 }
             )
-    same_201_202 = ("201" in cfg.split.ds1_full and "202" in cfg.split.ds1_full) or (
-        "201" in cfg.split.test and "202" in cfg.split.test
+    ds1_records = set(cfg.split.train) | set(cfg.split.val)
+    ds2_records = set(cfg.split.test)
+    same_201_202 = ({"201", "202"} <= ds1_records) or ({"201", "202"} <= ds2_records)
+    flag_232 = (
+        cfg.split.flag_232()
+        if hasattr(cfg.split, "flag_232")
+        else {
+            "record_id": "232",
+            "in_test": "232" in ds2_records,
+            "in_train": "232" in set(cfg.split.train),
+            "in_val": "232" in set(cfg.split.val),
+        }
     )
     return {
         "dataset_name": cfg.dataset_name,
@@ -817,7 +827,7 @@ def _build_metadata(cfg: SegmentationConfig, counts: dict[str, int], fingerprint
         "split": split_dict,
         "split_fingerprint": fingerprint,
         "flags": {
-            "record_232": cfg.split.flag_232(),
+            "record_232": flag_232,
             "ds2_locked": True,
             "inner_validation": {
                 "train": len(cfg.split.train),
@@ -904,7 +914,9 @@ def run_segmentation(cfg: SegmentationConfig) -> dict[str, Any]:
 
     metadata = _build_metadata(cfg, counts, fingerprint)
     written = save_split_manifest(cfg.split, output_dir / "split", raw_data_dir=cfg.raw_data_dir)
-    metadata["split_manifest"] = written["manifest"]
+    metadata["split_manifest"] = (
+        written["manifest"] if isinstance(written, dict) and "manifest" in written else written
+    )
     with (output_dir / "metadata.json").open("w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
 
