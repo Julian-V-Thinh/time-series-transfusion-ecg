@@ -25,41 +25,41 @@ Per-beat context (``r_idx``, ``rr_pre``, ``rr_post``, ``length``) is attached to
 trace next to each window.
 """
 
-from __future__ import annotations
 
-from dataclasses import dataclass, field
-from math import ceil
-from typing import Any, List, Optional, Sequence, Tuple
+_REF_FS = 360.0
 
-import numpy as np
-
-from .base import BaseWindower
-from .rpeak_detector import HamiltonTompkinsConfig, HamiltonTompkinsDetector
 
 DEFAULT_FS = 360.0
+
 DEFAULT_K = 16
 DEFAULT_MIN_LEN = 144
 DEFAULT_MAX_LEN = 540
 DEFAULT_PAUSE_CAP = 504
 DEFAULT_REFINE_HALF = 18  # +/-50 ms at 360 Hz
 
-__all__ = [
-    "RRDetection",
-    "RRSegmentationResult",
-    "AdaptiveRRIntervalSegmenter",
-    "AdaptiveRRWindower",
-    "RRintervalAdaptiveWindowing",
-    "AdaptiveRRintervalWindowing",
-    "legacy_rpeak_bounds",
-    "refine_rpeaks_argmax_median",
-]
+@dataclass
+class AdaptiveRRConfig:
+    """Locked Niroshana-RR single-beat variable-length segmentation parameters (360 Hz)."""
 
+    fs: float = 360.0
+    fifo_k: int = 16
+    rr_min_init: int = 108  # 0.30 s (200 bpm) physiological lower bound for FIFO init
+    rr_max_init: int = 720  # 2.00 s (30 bpm) physiological upper bound for FIFO init
+    ratio_low: float = 0.45  # Double-check lower multiplier against mean(FIFO)
+    ratio_high: float = 1.45  # Double-check upper multiplier against mean(FIFO)
+    rr_cap: int = 504  # 1.40 s cap preventing extreme pauses from inflating window
+    alpha_left: float = 0.38  # Pre-R fraction (P-wave + PR + Q)
+    alpha_right: float = 0.52  # Post-R fraction (S + ST + T-wave)
+    guard_samples: int = 36  # 100 ms clearance from adjacent R_{j-1} and R_{j+1}
+    min_len: int = 144  # 0.40 s hard minimum beat length
+    max_len: int = 540  # 1.50 s hard maximum beat length
+    retrack_patience: int = 3  # Consecutive consistent beats to re-anchor FIFO on sustained rate shift
 
 @dataclass
 class RRDetection:
     """One beat window and its RR context."""
 
-    r_idx: int
+    r_target: int
     rr_pre: int
     rr_post: int
     rr: int
@@ -74,12 +74,12 @@ class RRDetection:
     @property
     def r_left(self) -> int:
         """Backwards-compatible alias for the beat centre."""
-        return self.r_idx
+        return self.r_target
 
     @property
     def r_right(self) -> int:
         """Backwards-compatible alias (single-beat windows have one R)."""
-        return self.r_idx
+        return self.r_target
 
 
 @dataclass
@@ -149,6 +149,7 @@ def refine_rpeaks_argmax_median(
     if not refined:
         return np.empty(0, dtype=np.int64)
     return np.unique(np.asarray(refined, dtype=np.int64))
+
 
 
 class AdaptiveRRIntervalSegmenter:
@@ -472,3 +473,279 @@ class AdaptiveRRWindower(BaseWindower):
 # Aliases kept for compatibility with the original module names.
 RRintervalAdaptiveWindowing = AdaptiveRRWindower
 AdaptiveRRintervalWindowing = AdaptiveRRWindower
+
+
+
+
+def _init_rr_fifo(r_peaks: np.ndarray, cfg: AdaptiveRRConfig) -> deque:
+    """Initialize K-element FIFO buffer from early physiological RR intervals."""
+    rr_fifo: deque = deque(maxlen=cfg.fifo_k)
+    if len(r_peaks) >= 2:
+        all_rr = np.diff(r_peaks)
+        phys_rr = all_rr[(all_rr >= cfg.rr_min_init) & (all_rr <= cfg.rr_max_init)]
+        if len(phys_rr) > 0:
+            for val in phys_rr[: cfg.fifo_k]:
+                rr_fifo.append(float(val))
+        else:
+            med_rr = float(np.clip(np.median(all_rr), cfg.rr_min_init, cfg.rr_cap))
+            rr_fifo.append(med_rr)
+    else:
+        # Fallback to 75 bpm (0.80 s = 288 samples @ 360 Hz)
+        rr_fifo.append(float(round(0.80 * cfg.fs)))
+    return rr_fifo
+
+def _count_neighbor_r_peaks(
+    r_peaks: np.ndarray, beat_idx: int, start: int, end: int
+) -> int:
+    """Count how many OTHER R-peaks (k != beat_idx) fall inside [start, end)."""
+    left_pos = int(np.searchsorted(r_peaks, start, side="left"))
+    right_pos = int(np.searchsorted(r_peaks, end, side="left"))
+    count = max(right_pos - left_pos, 0)
+    if left_pos <= beat_idx < right_pos:
+        count -= 1
+    return max(count, 0)
+
+def segment_adaptive_rr(
+    signal: np.ndarray,
+    r_peaks: Sequence[int],
+    y_binary: Optional[Sequence[int]] = None,
+    y_aami: Optional[Sequence[Any]] = None,
+    keep_mask: Optional[Sequence[bool]] = None,
+    record_id: Optional[Any] = None,
+    cfg: Optional[AdaptiveRRConfig] = None,
+) -> Dict[str, Any]:
+    """
+    Segment one already-filtered & normalized 1D ECG recording into variable-length
+    single beats L_j in [144, 540] using the adapted Niroshana-RR algorithm.
+
+    Args:
+        signal: Preprocessed 1D ECG waveform (already filtered & normalized).
+        r_peaks: Sorted 1D array of ALL cardiac R-peak sample indices in the record
+                 (keep all true beats here so inter-beat RR timing is exact!).
+        y_binary: Optional binary labels (0=Normal, 1=Abnormal) aligned with `r_peaks`.
+        y_aami: Optional AAMI labels ('N','S','V','F','Q' or ints) aligned with `r_peaks`.
+        keep_mask: Optional bool mask aligned with `r_peaks` selecting which beats to
+                   export (e.g., True for AAMI N/S/V/F and False for Q) while still using
+                   all cardiac R-peaks for exact FIFO RR estimation and neighbor guards.
+        record_id: Optional record identifier (e.g. '101', '202', '232').
+        cfg: AdaptiveRRConfig (uses locked defaults if None).
+
+    Returns:
+        Dict with `beats` (list of 1D float32 arrays), `lengths`, `r_idx`, `r_ratio`,
+        `starts`, `ends`, `source_peak_indices`, optional `y_binary`/`y_aami`/`record_ids`,
+        and `stats` (comprehensive diagnostic counters).
+    """
+    cfg = cfg or AdaptiveRRConfig()
+    sig = np.asarray(signal, dtype=np.float32).reshape(-1)
+    n_sig = len(sig)
+    peaks = np.asarray(r_peaks, dtype=np.int64).reshape(-1)
+    n_peaks = len(peaks)
+
+    if n_peaks > 1 and not bool(np.all(np.diff(peaks) > 0)):
+        raise ValueError("`r_peaks` must be strictly increasing sample indices.")
+
+    y_bin_in = np.asarray(y_binary, dtype=np.int64).reshape(-1) if y_binary is not None else None
+    y_aami_in = np.asarray(y_aami).reshape(-1) if y_aami is not None else None
+    keep_in = np.asarray(keep_mask, dtype=bool).reshape(-1) if keep_mask is not None else None
+
+    for name, arr in (("y_binary", y_bin_in), ("y_aami", y_aami_in), ("keep_mask", keep_in)):
+        if arr is not None and len(arr) != n_peaks:
+            raise ValueError(f"Length mismatch: `r_peaks` has {n_peaks}, `{name}` has {len(arr)}.")
+
+    rr_fifo = _init_rr_fifo(peaks, cfg)
+    pending_shift: List[float] = []
+
+    beats: List[np.ndarray] = []
+    lengths_out: List[int] = []
+    r_idx_out: List[int] = []
+    r_ratio_out: List[float] = []
+    starts_out: List[int] = []
+    ends_out: List[int] = []
+    src_idx_out: List[int] = []
+    y_bin_out: List[int] = []
+    y_aami_out: List[Any] = []
+    rec_out: List[Any] = []
+
+    n_filtered_mask = 0
+    n_dropped_boundary = 0
+    n_dropped_too_short = 0
+    n_fifo_outliers = 0
+    n_fifo_rate_retracks = 0
+    n_guard_clamps = 0
+    n_min_len_expansions = 0
+    n_max_len_trims = 0
+    n_neighbor_contaminated = 0
+
+    frac_l = cfg.alpha_left / (cfg.alpha_left + cfg.alpha_right)
+
+    for j in range(n_peaks):
+        r_cur = int(peaks[j])
+        rr_mean = float(np.mean(rr_fifo))
+        lo_bound = cfg.ratio_low * rr_mean
+        hi_bound = cfg.ratio_high * rr_mean
+
+        rr_prev = int(r_cur - peaks[j - 1]) if j > 0 else None
+        rr_next = int(peaks[j + 1] - r_cur) if (j + 1) < n_peaks else None
+
+        # Double-check backward RR interval against [0.45, 1.45] * RR_mean
+        prev_ok = (rr_prev is not None) and (lo_bound <= rr_prev <= hi_bound)
+        if rr_prev is not None:
+            if prev_ok:
+                rr_fifo.append(float(rr_prev))
+                pending_shift.clear()
+            else:
+                n_fifo_outliers += 1
+                # Track sustained physiological rate transitions (e.g., tachy <-> brady)
+                # without letting isolated ectopic couplets or extreme pauses corrupt FIFO
+                if cfg.rr_min_init <= rr_prev <= cfg.rr_max_init:
+                    pending_shift.append(float(rr_prev))
+                    if len(pending_shift) >= cfg.retrack_patience:
+                        med_p = float(np.median(pending_shift))
+                        if all(0.65 * med_p <= v <= 1.35 * med_p for v in pending_shift):
+                            rr_fifo.clear()
+                            for v in pending_shift:
+                                rr_fifo.append(v)
+                            pending_shift.clear()
+                            n_fifo_rate_retracks += 1
+                            rr_mean = float(np.mean(rr_fifo))
+                            lo_bound = cfg.ratio_low * rr_mean
+                            hi_bound = cfg.ratio_high * rr_mean
+                            prev_ok = lo_bound <= rr_prev <= hi_bound
+                        else:
+                            # Inconsistent couplet (e.g. PVC + compensatory pause): slide window
+                            pending_shift.pop(0)
+                else:
+                    pending_shift.clear()
+
+        next_ok = (rr_next is not None) and (lo_bound <= rr_next <= hi_bound)
+
+        # Determine capped effective left/right RR scales without letting pauses explode span
+        rr_left_eff = float(min(rr_prev if prev_ok else rr_mean, cfg.rr_cap))
+        rr_right_eff = float(min(rr_next if next_ok else rr_mean, cfg.rr_cap))
+
+        # Skip exporting non-target beats AFTER updating FIFO so rhythm history stays exact
+        if keep_in is not None and not bool(keep_in[j]):
+            n_filtered_mask += 1
+            continue
+
+        left_span = int(round(cfg.alpha_left * rr_left_eff))
+        right_span = int(round(cfg.alpha_right * rr_right_eff))
+        start = r_cur - left_span
+        end = r_cur + right_span
+
+        # Neighbor R-peak guard bounds (zero adjacent QRS contamination)
+        guard_left = (int(peaks[j - 1]) + cfg.guard_samples) if j > 0 else 0
+        guard_right = (int(peaks[j + 1]) - cfg.guard_samples) if (j + 1) < n_peaks else n_sig
+
+        if j > 0 and start < guard_left:
+            start = guard_left
+            n_guard_clamps += 1
+        if (j + 1) < n_peaks and end > guard_right:
+            end = guard_right
+            n_guard_clamps += 1
+
+        # Reject segments truncated by recording boundaries
+        if start < 0 or end > n_sig:
+            n_dropped_boundary += 1
+            continue
+
+        # Guard-safe proportional expansion if rapid tachycardia dips slightly below min_len
+        seg_len = end - start
+        if seg_len < cfg.min_len:
+            need = cfg.min_len - seg_len
+            max_add_l = max(0, start - max(0, guard_left))
+            max_add_r = max(0, min(n_sig, guard_right) - end)
+            if (max_add_l + max_add_r) >= need:
+                add_l = min(max_add_l, int(round(need * frac_l)))
+                add_r = min(max_add_r, need - add_l)
+                # Spill remaining samples to whichever side still has guard-free room
+                rem = need - (add_l + add_r)
+                if rem > 0 and (max_add_l - add_l) > 0:
+                    extra = min(rem, max_add_l - add_l)
+                    add_l += extra
+                    rem -= extra
+                if rem > 0 and (max_add_r - add_r) > 0:
+                    extra = min(rem, max_add_r - add_r)
+                    add_r += extra
+                    rem -= extra
+                start -= add_l
+                end += add_r
+                seg_len = end - start
+                n_min_len_expansions += 1
+
+        # Enforce upper length cap while keeping R-peak proportionally anchored
+        if seg_len > cfg.max_len:
+            excess = seg_len - cfg.max_len
+            trim_l = int(round(excess * frac_l))
+            trim_r = excess - trim_l
+            start += trim_l
+            end -= trim_r
+            seg_len = end - start
+            n_max_len_trims += 1
+
+        # Enforce minimum valid beat length and valid R-peak containment
+        r_local = r_cur - start
+        if seg_len < cfg.min_len or not (0 < r_local < seg_len):
+            n_dropped_too_short += 1
+            continue
+
+        if _count_neighbor_r_peaks(peaks, j, start, end) > 0:
+            n_neighbor_contaminated += 1
+
+        beat = sig[start:end].copy()
+        beats.append(beat)
+        lengths_out.append(int(seg_len))
+        r_idx_out.append(int(r_local))
+        r_ratio_out.append(float(r_local / seg_len))
+        starts_out.append(int(start))
+        ends_out.append(int(end))
+        src_idx_out.append(int(j))
+        if y_bin_in is not None:
+            y_bin_out.append(int(y_bin_in[j]))
+        if y_aami_in is not None:
+            y_aami_out.append(y_aami_in[j])
+        if record_id is not None:
+            rec_out.append(record_id)
+
+    lens_arr = np.asarray(lengths_out, dtype=np.int32)
+    r_idx_arr = np.asarray(r_idx_out, dtype=np.int32)
+    r_ratio_arr = np.asarray(r_ratio_out, dtype=np.float32)
+
+    stats = {
+        "method": "adaptive_rr",
+        "record_id": record_id,
+        "n_input_rpeaks": int(n_peaks),
+        "n_kept": int(len(beats)),
+        "n_filtered_by_keep_mask": int(n_filtered_mask),
+        "n_dropped_boundary": int(n_dropped_boundary),
+        "n_dropped_too_short": int(n_dropped_too_short),
+        "n_fifo_outliers_rejected": int(n_fifo_outliers),
+        "n_fifo_rate_retracks": int(n_fifo_rate_retracks),
+        "n_neighbor_guard_clamps": int(n_guard_clamps),
+        "n_min_len_expansions": int(n_min_len_expansions),
+        "n_max_len_trims": int(n_max_len_trims),
+        "neighbor_rpeak_contamination_pct": (
+            round(100.0 * n_neighbor_contaminated / len(beats), 4) if len(beats) > 0 else 0.0
+        ),
+        "len_min": int(lens_arr.min()) if len(lens_arr) else 0,
+        "len_median": float(np.median(lens_arr)) if len(lens_arr) else 0.0,
+        "len_p95": float(np.percentile(lens_arr, 95)) if len(lens_arr) else 0.0,
+        "len_max": int(lens_arr.max()) if len(lens_arr) else 0,
+        "r_ratio_mean": round(float(r_ratio_arr.mean()), 4) if len(r_ratio_arr) else 0.0,
+        "r_ratio_std": round(float(r_ratio_arr.std()), 4) if len(r_ratio_arr) else 0.0,
+    }
+
+    return {
+        "beats": beats,
+        "lengths": lens_arr,
+        "r_idx": r_idx_arr,
+        "r_ratio": r_ratio_arr,
+        "starts": np.asarray(starts_out, dtype=np.int64),
+        "ends": np.asarray(ends_out, dtype=np.int64),
+        "source_peak_indices": np.asarray(src_idx_out, dtype=np.int64),
+        "y_binary": np.asarray(y_bin_out, dtype=np.int64) if y_bin_in is not None else None,
+        "y_aami": np.asarray(y_aami_out) if y_aami_in is not None else None,
+        "record_ids": np.asarray(rec_out) if record_id is not None else None,
+        "stats": stats,
+    }
+

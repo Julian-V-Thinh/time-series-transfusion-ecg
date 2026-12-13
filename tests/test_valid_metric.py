@@ -1,8 +1,0 @@
-"""
-Assert:
-    Shape 
-    NAN/INF
-"""
-
-
-

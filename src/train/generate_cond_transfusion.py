@@ -55,13 +55,10 @@ from src.cond_transfusion import (
     TransFusionConfig,
 )
 
+from src.utils.utils import (
+    set_global_seed,
+)
 
-def set_global_seed(seed: int) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 def resolve_device(device_arg: str) -> torch.device:
@@ -148,6 +145,7 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
         lr=args.lr,
         weight_decay=args.weight_decay,
         betas=(0.9, 0.99),
+        # fused= True,
     )
 
     steps_per_epoch = max(1, math.ceil(len(loader) / max(args.grad_accum, 1)))
@@ -213,7 +211,7 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
         batch_sampler.set_epoch(epoch)
         model.train()
         diffusion.train()
-        optimizer.zero_grad(set_to_none=True)
+        optimizer.zero_grad(set_to_none=True) 
 
         epoch_loss_sum = 0.0
         epoch_drop_sum = 0.0

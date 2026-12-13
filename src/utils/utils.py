@@ -9,11 +9,18 @@ from typing import Any
 import numpy as np
 import torch
 
-# channel_first = True
-# if  channel_first :
-#     lead  = leads[0]
-
 DEFAULT_LEAD_NAME = "MLII"
+
+
+def set_global_seed(seed: int) -> None:
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 
 
 @dataclass(frozen=True)
@@ -245,15 +252,6 @@ def extract_beats_from_record(
         labels.append(int(label))
     return beats, labels
 
-
-def set_global_seed(seed: int) -> None:
-
-    os.environ["PYTHONHASHSEED"] = str(seed)
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
 
 
 

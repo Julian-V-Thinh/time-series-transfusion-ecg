@@ -1,45 +1,30 @@
-from .base import BaseWindower
-from .fiwin import HardFixedWindowing, RPeakAlignedWindowing, SingleBeatFixedWindowing, compute_matched_stride
-from .rpeak_detector import HamiltonTompkinsConfig, HamiltonTompkinsDetector
-from .rpeak_sources import (
-    AnnRPeakSource,
-    CNNRPeakSource,
-    DetectorRPeakSource,
-    RPeakResult,
-    RPeakSource,
-    build_rpeak_source,
-)
-from .adwin import (
-    AdaptiveRRintervalWindowing,
-    AdaptiveRRIntervalSegmenter,
-    AdaptiveRRWindower,
-    RRDetection,
-    RRintervalAdaptiveWindowing,
-    RRSegmentationResult,
-    legacy_rpeak_bounds,
-    refine_rpeaks_argmax_median,
-)
-
 __all__ = [
-    "BaseWindower",
-    "HardFixedWindowing",
-    "RPeakAlignedWindowing",
-    "SingleBeatFixedWindowing",
-    "compute_matched_stride",
-    "HamiltonTompkinsConfig",
-    "HamiltonTompkinsDetector",
-    "AnnRPeakSource",
-    "CNNRPeakSource",
-    "DetectorRPeakSource",
-    "RPeakResult",
-    "RPeakSource",
-    "build_rpeak_source",
-    "AdaptiveRRIntervalSegmenter",
-    "AdaptiveRRWindower",
-    "RRintervalAdaptiveWindowing",
-    "AdaptiveRRintervalWindowing",
-    "RRDetection",
-    "RRSegmentationResult",
-    "legacy_rpeak_bounds",
-    "refine_rpeaks_argmax_median",
+    "WINDOW_REGISTRY",
+    "register_windower",
+    "build_windower",
 ]
+
+
+WINDOW_REGISTRY = {}
+
+
+def register_windower(name: str):
+    def decorator(cls):
+        WINDOW_REGISTRY[name] = cls
+        return cls
+
+    return decorator
+
+
+def build_windower(cfg: dict):
+    name = cfg["method"]
+
+    if name not in WINDOW_REGISTRY:
+        available = list(WINDOW_REGISTRY.keys())
+        raise ValueError(
+            f"Unknown windowing method: {name}. "
+            f"Available: {available}"
+        )
+
+    return WINDOW_REGISTRY[name](**cfg.get("params", {}))
+

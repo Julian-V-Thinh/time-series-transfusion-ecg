@@ -50,6 +50,8 @@ def bandpass_filter(
     arr = np.asarray(signal, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr[:, None]
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        raise ValueError("Input signal is empty or contains NaN/Inf.")
 
     nyquist = fs / 2.0
     if not (0 < lowcut < highcut < nyquist):
@@ -59,6 +61,13 @@ def bandpass_filter(
         )
 
     sos = butter(order, [lowcut, highcut], btype="band", fs=fs, output="sos")
+    # sosfiltfilt requires signal length > padlen (default 3 * (2 * n_sections + 1))
+    min_samples = 3 * (2 * sos.shape[0] + 1) + 1 #type: ignore
+    if arr.shape[0] < min_samples:
+        raise ValueError(
+            f"Signal length ({arr.shape[0]}) is too short for sosfiltfilt "
+            f"(minimum {min_samples} samples required)."
+        )
     return sosfiltfilt(sos, arr, axis=0)
 
 
@@ -68,11 +77,7 @@ def normalize(
     eps: float,
     clip_sigma: float | None,
 ) -> tuple[np.ndarray, RecordNormStats]:
-    """Normalize a signal per-record and return normalization stats.
-
-    Normalization is computed on the provided signal values as a whole record.
-    The returned stats allow deterministic inverse transform.
-    """
+    """Normalize a signal per-record and return normalization stats."""
     x = np.asarray(signal, dtype=np.float32)
     if x.size == 0 or not np.all(np.isfinite(x)):
         raise ValueError("Input signal is empty or contains NaN/Inf.")
@@ -81,13 +86,10 @@ def normalize(
         center = float(np.mean(x))
         scale = float(np.std(x))
     elif method == "robust_zscore":
-        # WP1 contract: (x - median) / (IQR + eps), computed per record.
         center = float(np.median(x))
         q75, q25 = np.percentile(x, [75.0, 25.0])
         scale = float(q75 - q25)
         if scale < eps:
-            # Degenerate IQR (e.g. a flat/quantised record): fall back to std so
-            # the transform remains invertible instead of dividing by ~eps.
             scale = float(np.std(x))
     else:
         raise ValueError(f"Unsupported normalization method: {method}")
@@ -110,10 +112,7 @@ def denormalize_record(norm_signal: np.ndarray, stats: RecordNormStats) -> np.nd
 
 
 def preprocess_record(signal: np.ndarray, cfg: PreprocessConfig) -> tuple[np.ndarray, RecordNormStats]:
-    """Bandpass-filter and normalize one record.
-
-    The record is processed independently to avoid cross-record leakage.
-    """
+    """Bandpass-filter and normalize one record independently."""
     arr = np.asarray(signal, dtype=np.float64)
     if arr.ndim == 1:
         arr = arr[:, None]
@@ -133,10 +132,9 @@ def preprocess_record(signal: np.ndarray, cfg: PreprocessConfig) -> tuple[np.nda
     )
     return normalized.astype(np.float32), stats
 
-
 @dataclass(frozen=True)
 class RecordPreprocessResult:
-    """Preprocessing outputs plus an auditable metadata payload."""
+    """Preprocessing outputs plus auditable metadata."""
 
     raw: np.ndarray
     filtered: np.ndarray
@@ -164,14 +162,13 @@ def filter_metadata(cfg: PreprocessConfig, shape: tuple[int, ...]) -> dict[str, 
 
 
 def normalization_metadata(stats: RecordNormStats, cfg: PreprocessConfig) -> dict[str, object]:
-    """Describe the normalization so downstream users can invert it."""
+    """Describe normalization parameters for inverse transform."""
     return {
         "method": stats.method,
         "center": float(stats.mean),
         "scale": float(stats.std),
         "eps": float(cfg.eps),
         "clip_sigma": cfg.clip_sigma,
-        # For robust z-score ``center`` is the median and ``scale`` is IQR.
         "formula": (
             "(x - median) / (IQR + eps)"
             if stats.method == "robust_zscore"
@@ -190,11 +187,7 @@ def preprocess_record_traced(
     lead_name: str | None = None,
     raw_dtype: str | None = None,
 ) -> RecordPreprocessResult:
-    """Preprocess one record and return the intermediate signals + trace metadata.
-
-    Everything needed to audit or invert the transform is retained: the filtered
-    signal, the normalized signal, normalization stats and filter parameters.
-    """
+    """Preprocess one record and retain intermediate signals + trace metadata."""
     arr = np.asarray(signal)
     if arr.ndim == 1:
         arr = arr[:, None]
@@ -249,7 +242,6 @@ def preprocess_record_traced(
         stats=stats,
         metadata=meta,
     )
-
 
 class Normalizer:
     """Train-only normalization helper.

@@ -32,8 +32,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-NULL_CLASS_ID = 2  # 0 = Normal, 1 = Abnormal, 2 = NULL (unconditional)
 
+
+NULL_CLASS_ID = 2  # 0 = Normal, 1 = Abnormal, 2 = NULL (unconditional)
 
 @dataclass
 class TransFusionConfig:

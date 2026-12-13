@@ -1,21 +1,3 @@
-"""Unified fixed / adaptive ECG segmentation with auditable traces.
-
-One record is processed as::
-
-    load_raw_record
-        -> preprocess_record_traced  (band-pass + per-record normalisation)
-        -> R-peak source             (ann | detector | cnn)
-        -> windower.apply            (hard-fixed | R-peak-aligned | adaptive RR)
-        -> trace row per window      (record, span, length, normalisation, ...)
-
-For every record an optional ``cache/{split}/{record}.npz`` stores the raw,
-filtered and normalised signals plus the R-peaks and window spans, so each
-preprocessing/segmentation step can be retrieved and audited.  ``metadata.json``
-and the split manifest (IDs + SHA-256 fingerprint + raw-file hashes) are written
-next to the ``{split}.npy`` / ``{split}_trace.csv`` artifacts consumed by
-:class:`src.data.loader.loader_gen.ECGDataset`.
-"""
-
 from __future__ import annotations
 
 import csv
@@ -39,7 +21,7 @@ from configs import (
     save_split_manifest,
     split_fingerprint,
 )
-from src.data.processing.preprocessing import (
+from src.data.processing import (
     PreprocessConfig,
     RecordPreprocessResult,
     preprocess_record_traced,
@@ -53,7 +35,7 @@ from src.data.segmentation.windowing.fiwin import (
     RPeakAlignedWindowing,
     SingleBeatFixedWindowing,
 )
-from src.data.segmentation.windowing.rpeak_sources import (
+from src.data.features.rpeak_sources import (
     RPeakResult,
     RPeakSource,
     build_rpeak_source,
@@ -843,3 +825,206 @@ class AdaptiveSegmentation(BaseSegmentation):
 
 def segment(cfg: SegmentationConfig) -> dict[str, Any]:
     return run_segmentation(cfg)
+
+
+
+
+
+def segment_records_to_npz(
+    records: Sequence[Dict[str, Any]],
+    out_path: Union[str, Path],
+    method: str = "adaptive_rr",
+    adaptive_cfg: Optional[AdaptiveRRConfig] = None,
+    fixed_cfg: Optional[FixedWindowConfig] = None,
+) -> Dict[str, Any]:
+    """
+    Batch-segment a list of already-preprocessed DS1 or DS2 recordings and save
+    directly into the canonical `.npz` format consumed by Modules 2 & 3.
+
+    Each entry in `records` must be a dict containing:
+      - `record_id`: str/int (e.g. '101', '202', '232')
+      - `signal`: 1D float32 preprocessed MLII array
+      - `r_peaks`: 1D int array of all cardiac R-peaks (sorted)
+      - `y_binary`: 1D int array (0=Normal, 1=Abnormal) aligned with `r_peaks`
+      - optional `y_aami`: 1D array ('N','S','V','F','Q') aligned with `r_peaks`
+      - optional `keep_mask`: 1D bool mask (e.g., True for N/S/V/F, False for Q)
+
+    Args:
+        method: One of `"adaptive_rr"`, `"fixed512_raw"`, or `"fixed512_edge_pad"`.
+    """
+    all_beats: List[np.ndarray] = []
+    all_y_bin: List[np.ndarray] = []
+    all_y_aami: List[np.ndarray] = []
+    all_r_idx: List[np.ndarray] = []
+    all_r_ratio: List[np.ndarray] = []
+    all_rec_ids: List[np.ndarray] = []
+    per_record_stats: List[Dict[str, Any]] = []
+
+    has_aami = all(rec.get("y_aami") is not None for rec in records)
+
+    for rec in records:
+        if method == "adaptive_rr":
+            res = segment_adaptive_rr(
+                signal=rec["signal"],
+                r_peaks=rec["r_peaks"],
+                y_binary=rec["y_binary"],
+                y_aami=rec.get("y_aami"),
+                keep_mask=rec.get("keep_mask"),
+                record_id=str(rec["record_id"]),
+                cfg=adaptive_cfg,
+            )
+        elif method == "fixed512_raw":
+            fcfg = fixed_cfg or FixedWindowConfig(window_len=512, r_offset=256, mode="raw")
+            res = segment_fixed_window(
+                signal=rec["signal"],
+                r_peaks=rec["r_peaks"],
+                y_binary=rec["y_binary"],
+                y_aami=rec.get("y_aami"),
+                keep_mask=rec.get("keep_mask"),
+                record_id=str(rec["record_id"]),
+                cfg=fcfg,
+            )
+        elif method == "fixed512_edge_pad":
+            fcfg = fixed_cfg or FixedWindowConfig(
+                window_len=512, r_offset=256, mode="single_beat_edge_pad"
+            )
+            res = segment_fixed_window(
+                signal=rec["signal"],
+                r_peaks=rec["r_peaks"],
+                y_binary=rec["y_binary"],
+                y_aami=rec.get("y_aami"),
+                keep_mask=rec.get("keep_mask"),
+                record_id=str(rec["record_id"]),
+                cfg=fcfg,
+                adaptive_cfg=adaptive_cfg,
+            )
+        else:
+            raise ValueError(f"Unsupported method: {method}")
+
+        per_record_stats.append(res["stats"])
+        if len(res["beats"]) == 0:
+            continue
+        all_beats.extend(res["beats"])
+        all_y_bin.append(res["y_binary"])
+        all_r_idx.append(res["r_idx"])
+        all_r_ratio.append(res["r_ratio"])
+        all_rec_ids.append(res["record_ids"])
+        if has_aami and res["y_aami"] is not None:
+            all_y_aami.append(res["y_aami"])
+
+    y_bin_cat = np.concatenate(all_y_bin, axis=0) if all_y_bin else np.zeros((0,), dtype=np.int64)
+    r_idx_cat = np.concatenate(all_r_idx, axis=0) if all_r_idx else np.zeros((0,), dtype=np.int32)
+    r_ratio_cat = (
+        np.concatenate(all_r_ratio, axis=0) if all_r_ratio else np.zeros((0,), dtype=np.float32)
+    )
+    rec_ids_cat = np.concatenate(all_rec_ids, axis=0) if all_rec_ids else np.zeros((0,), dtype=str)
+    y_aami_cat = np.concatenate(all_y_aami, axis=0) if (has_aami and all_y_aami) else None
+
+    lens_all = np.asarray([len(b) for b in all_beats], dtype=np.int32)
+    total_contam = sum(
+        s["n_kept"] * (s["neighbor_rpeak_contamination_pct"] / 100.0) for s in per_record_stats
+    )
+    meta = {
+        "method": method,
+        "n_records": len(records),
+        "n_beats": int(len(all_beats)),
+        "len_min": int(lens_all.min()) if len(lens_all) else 0,
+        "len_median": float(np.median(lens_all)) if len(lens_all) else 0.0,
+        "len_max": int(lens_all.max()) if len(lens_all) else 0,
+        "overall_neighbor_contamination_pct": (
+            round(100.0 * total_contam / len(all_beats), 3) if len(all_beats) else 0.0
+        ),
+        "adaptive_cfg": asdict(adaptive_cfg or AdaptiveRRConfig()),
+        "fixed_cfg": asdict(fixed_cfg or FixedWindowConfig()),
+    }
+
+    saved_path = save_ecg_beats_npz(
+        path=out_path,
+        beats=all_beats,
+        y_binary=y_bin_cat,
+        r_idx=r_idx_cat,
+        r_ratio=r_ratio_cat,
+        y_aami=y_aami_cat,
+        record_ids=rec_ids_cat,
+        extra_meta=meta,
+    )
+    return {
+        "path": str(saved_path),
+        "meta": meta,
+        "per_record_stats": per_record_stats,
+}
+
+
+def _make_multiregime_synthetic_strip(
+    fs: float = 360.0, seed: int = 42
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Build a continuous ~125 s 360 Hz ECG strip containing:
+      - Normal sinus rhythm (~75 bpm, RR ~ 288)
+      - Sinus tachycardia (~135 bpm, RR ~ 160)
+      - Sinus bradycardia (~48 bpm, RR ~ 450)
+      - PVC ectopic beats (short coupling RR ~ 145 + compensatory pause RR ~ 480)
+      - One 2.2 s long pause (RR = 792 > RR_cap=504) + one 'Q' beat to test keep_mask
+    """
+    rng = np.random.default_rng(seed)
+    rr_plan: List[Tuple[int, int, str]] = []  # (rr_to_this_beat, y_bin, y_aami)
+
+    # 45 Normal sinus beats (~75 bpm)
+    for _ in range(45):
+        rr_plan.append((int(rng.normal(288, 12)), 0, "N"))
+    # 35 Sinus tachycardia beats (~135 bpm)
+    for _ in range(35):
+        rr_plan.append((int(rng.normal(162, 6)), 0, "N"))
+    # 25 Sinus bradycardia beats (~48 bpm)
+    for _ in range(25):
+        rr_plan.append((int(rng.normal(450, 18)), 0, "N"))
+    # 10 PVC couplets: Normal -> short PVC -> compensatory pause Normal
+    for _ in range(10):
+        rr_plan.append((int(rng.normal(288, 10)), 0, "N"))
+        rr_plan.append((int(rng.normal(148, 8)), 1, "V"))
+        rr_plan.append((int(rng.normal(480, 15)), 0, "N"))
+    # 1 extreme 2.2s pause + 1 'Q' unclassifiable beat + 10 Normal recovery beats
+    rr_plan.append((792, 0, "N"))
+    rr_plan.append((288, 1, "Q"))
+    for _ in range(10):
+        rr_plan.append((int(rng.normal(288, 10)), 0, "N"))
+
+    r_peaks_list: List[int] = []
+    y_bin_list: List[int] = []
+    y_aami_list: List[str] = []
+    cur = 400
+    for rr, yb, ya in rr_plan:
+        cur += max(rr, 100)
+        r_peaks_list.append(cur)
+        y_bin_list.append(yb)
+        y_aami_list.append(ya)
+
+    total_len = r_peaks_list[-1] + 500
+    sig = rng.normal(0.0, 0.03, size=total_len).astype(np.float32)
+
+    # Stamp clean P-QRS-T beats centered strictly at each R-peak
+    t_rel = np.arange(-120, 161, dtype=np.float32)
+    for rp, yb in zip(r_peaks_list, y_bin_list):
+        if yb == 0:
+            wave = (
+                0.25 * np.exp(-0.5 * ((t_rel + 52.0) / 10.0) ** 2)
+                - 0.30 * np.exp(-0.5 * ((t_rel + 10.0) / 3.5) ** 2)
+                + 3.50 * np.exp(-0.5 * (t_rel / 4.5) ** 2)
+                - 0.55 * np.exp(-0.5 * ((t_rel - 11.0) / 4.0) ** 2)
+                + 0.70 * np.exp(-0.5 * ((t_rel - 75.0) / 18.0) ** 2)
+            )
+        else:
+            wave = (
+                2.80 * np.exp(-0.5 * (t_rel / 11.0) ** 2)
+                - 1.40 * np.exp(-0.5 * ((t_rel - 22.0) / 11.0) ** 2)
+                - 0.85 * np.exp(-0.5 * ((t_rel - 80.0) / 22.0) ** 2)
+            )
+        s0, e0 = rp - 120, rp + 161
+        sig[s0:e0] += wave.astype(np.float32)
+
+    r_peaks = np.asarray(r_peaks_list, dtype=np.int64)
+    y_bin = np.asarray(y_bin_list, dtype=np.int64)
+    y_aami = np.asarray(y_aami_list)
+    keep_mask = y_aami != "Q"
+    return sig, r_peaks, y_bin, y_aami, keep_mask
+

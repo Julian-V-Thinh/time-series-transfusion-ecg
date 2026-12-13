@@ -27,9 +27,11 @@ from typing import Any, Iterable, Optional
 import numpy as np
 import torch
 
-from .metrics.clinical_validity import ClinicalIntervals
-from .metrics.diversity import DensityCoverage, DiscriminativeScore, SpectralEntropy
-from .metrics.fidelity import (
+from .metrics import (
+    ClinicalIntervals,
+    DensityCoverage, 
+    DiscriminativeScore, 
+    SpectralEntropy,
     ACF,
     DTW,
     FED,
@@ -38,12 +40,12 @@ from .metrics.fidelity import (
     PSD,
     RMSE,
     ContextFID,
+    FED,
     PearsonCorrelation,
     PrecisionRecall,
+    KSTest,
 )
-from .metrics.mathematical_primitives import KSTest
 from .metrics.utils import flatten_metrics
-
 
 def _extract_batch_tensor(batch: Any, channel_first: bool = True) -> torch.Tensor:
     """Extract a signal tensor from a loader batch.

@@ -26,10 +26,6 @@ from typing import Optional
 import numpy as np
 from scipy.signal import butter, filtfilt
 
-__all__ = [
-    "HamiltonTompkinsConfig",
-    "HamiltonTompkinsDetector",
-]
 
 
 @dataclass(frozen=True)

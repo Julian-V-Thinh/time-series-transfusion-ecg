@@ -1,24 +1,25 @@
 from __future__ import annotations
-
 from typing import List, Optional, Sequence, Tuple
-
+from dataclasses import dataclass
 import numpy as np
 
 from .base import BaseWindower
+from . import register_windower
 
+# [Loại]_[Cơ chế]_[Ràng buộc]
 
-class HardFixedWindowing(BaseWindower):
+@register_windower("fixed_stride")
+class FixedStrideWindowing(BaseWindower):
 
     def __init__(self, seq_len: int, stride: int):
         """Initialize the window length and stride.
 
-
         Args:
-            seq_len: Number of samples in each window.
-            stride: Sample offset between consecutive windows.
+              seq_len: Number of samples in each window.
+              stride: Sample offset between consecutive windows.
 
-        Raises:
-        ValueError: If ``seq_len`` or ``stride`` is not positive.
+          Raises:
+          ValueError: If ``seq_len`` or ``stride`` is not positive.
 
         """
 
@@ -67,8 +68,6 @@ class HardFixedWindowing(BaseWindower):
         return windows, spans
 
 
-
-
 def compute_matched_stride(
     records_lengths: Sequence[int],
     records_r_peaks: Sequence[np.ndarray],
@@ -76,8 +75,8 @@ def compute_matched_stride(
     step_beats: int = 2,
     r_peak_offset: int = 256,
 ) -> int:
-    """Tính toán tham số stride cho HardFixedWindowing sao cho tổng số cửa sổ
-    sinh ra trên toàn bộ dataset khớp với RPeakAlignedWindowing.
+    """Tính toán tham số stride cho FixedStrideWindowing sao cho tổng số cửa sổ
+    sinh ra trên toàn bộ dataset khớp với RPeakAlignedFixedWindowing.
 
     Args:
         records_lengths: Danh sách tổng số mẫu (T) của từng bản ghi.
@@ -87,7 +86,7 @@ def compute_matched_stride(
         r_peak_offset: Vị trí neo đỉnh R của phương pháp đối chiếu.
 
     Returns:
-        Giá trị stride nguyên tối ưu cho HardFixedWindowing.
+        Giá trị stride nguyên tối ưu cho FixedStrideWindowing.
     """
     target_total_windows = 0
     valid_spans_lengths = []
@@ -96,7 +95,7 @@ def compute_matched_stride(
         if total < seq_len or len(r_peaks) == 0:
             continue
 
-        # Đếm chính xác số cửa sổ R-aligned hợp lệ sẽ sinh ra
+
         r_sorted = np.sort(np.asarray(r_peaks, dtype=np.int64))
         count = 0
         for idx in range(0, len(r_sorted), step_beats):
@@ -108,10 +107,9 @@ def compute_matched_stride(
         valid_spans_lengths.append(total - seq_len)
 
     if target_total_windows == 0 or not valid_spans_lengths:
-        return seq_len  # Fallback mặc định không chồng lấp
+        return seq_len
 
-    # Giải phương trình xấp xỉ: sum((T_i - seq_len) // stride + 1) ≈ target_total_windows
-    # => stride ≈ sum(T_i - seq_len) / max(1, target_total_windows - num_valid_records)
+
     num_records = len(valid_spans_lengths)
     denominator = max(1, target_total_windows - num_records)
     estimated_stride = int(round(sum(valid_spans_lengths) / denominator))
@@ -119,7 +117,8 @@ def compute_matched_stride(
     return max(1, estimated_stride)
 
 
-class SingleBeatFixedWindowing(BaseWindower):
+@register_windower("single_beat_edge_padded")
+class SingleBeatEdgePaddedWindowing(BaseWindower):
     """B1b baseline: one beat ``[-before, +after]`` edge-padded to ``pad_to``.
 
     The source window is ``108 + 180 = 288`` samples around each annotated /
@@ -205,7 +204,8 @@ class SingleBeatFixedWindowing(BaseWindower):
         return np.stack(windows, axis=0), spans
 
 
-class RPeakAlignedWindowing(BaseWindower):
+@register_windower("r_peak_aligned-fixed")
+class RPeakAlignedFixedWindowing(BaseWindower):
     """Cut a preprocessed ECG record into fixed-length windows aligned to R-peaks."""
 
     def __init__(
@@ -276,3 +276,194 @@ class RPeakAlignedWindowing(BaseWindower):
         ).astype(np.float32)
 
         return windows, spans
+
+
+@dataclass
+class RPeakAlignedFixedWindowConfig:
+    """R-aligned Fixed-512 baseline configuration (B1a raw / B1b single-beat edge-pad)."""
+
+    window_len: int = 512
+    r_offset: int = 256
+    mode: str = "raw"
+    pad_boundary: bool = False
+
+def segment_fixed_window(
+    signal: np.ndarray,
+    r_peaks: Sequence[int],
+    y_binary: Optional[Sequence[int]] = None,
+    y_aami: Optional[Sequence[Any]] = None,
+    keep_mask: Optional[Sequence[bool]] = None,
+    record_id: Optional[Any] = None,
+    cfg: Optional[RPeakAlignedFixedWindowConfig] = None,
+    adaptive_cfg: Optional[AdaptiveRRConfig] = None,
+) -> Dict[str, Any]:
+    """
+    Segment one already-filtered & normalized 1D ECG recording into R-aligned
+    fixed-length windows (default Fixed-512, r_offset=256):
+      - `mode="raw"` (Baseline B1a): direct slice `[R_j - r_offset : R_j - r_offset + W]`
+        from the continuous signal (naturally captures adjacent-beat bleed for comparison).
+      - `mode="single_beat_edge_pad"` (Baseline B1b): takes the clean single-beat Adaptive-RR
+        waveform and places its R-peak at `r_offset` inside a `W`-sample canvas, edge-padding
+        unused left/right tails (0.0% neighbor bleed, isolates padding-tail effect).
+    """
+    cfg = cfg or RPeakAlignedFixedWindowConfig()
+    if cfg.mode not in ("raw", "single_beat_edge_pad"):
+        raise ValueError(f"Unsupported RPeakAlignedFixedWindowConfig.mode: {cfg.mode}")
+
+    sig = np.asarray(signal, dtype=np.float32).reshape(-1)
+    n_sig = len(sig)
+    peaks = np.asarray(r_peaks, dtype=np.int64).reshape(-1)
+    n_peaks = len(peaks)
+    W = int(cfg.window_len)
+    r_off = int(cfg.r_offset)
+    if not (0 < r_off < W):
+        raise ValueError(f"r_offset={r_off} must lie strictly inside (0, {W}).")
+
+    if cfg.mode == "single_beat_edge_pad":
+
+        adapt = segment_adaptive_rr(
+            signal=sig,
+            r_peaks=peaks,
+            y_binary=y_binary,
+            y_aami=y_aami,
+            keep_mask=keep_mask,
+            record_id=record_id,
+            cfg=adaptive_cfg,
+        )
+        beats_pad: List[np.ndarray] = []
+        pad_fracs: List[float] = []
+        for beat, r_loc in zip(adapt["beats"], adapt["r_idx"]):
+            L = len(beat)
+            canvas = np.empty((W,), dtype=np.float32)
+
+            dst_start = r_off - int(r_loc)
+            src_start = 0
+            if dst_start < 0:
+                src_start = -dst_start
+                dst_start = 0
+            copy_len = min(L - src_start, W - dst_start)
+            dst_end = dst_start + copy_len
+            canvas[dst_start:dst_end] = beat[src_start : src_start + copy_len]
+            if dst_start > 0:
+                canvas[:dst_start] = canvas[dst_start]
+            if dst_end < W:
+                canvas[dst_end:] = canvas[dst_end - 1]
+            beats_pad.append(canvas)
+            pad_fracs.append(1.0 - float(copy_len) / float(W))
+
+        n_kept = len(beats_pad)
+        stats = {
+            "method": f"fixed_{W}_single_beat_edge_pad",
+            "record_id": record_id,
+            "n_input_rpeaks": int(n_peaks),
+            "n_kept": n_kept,
+            "n_dropped_boundary": adapt["stats"]["n_dropped_boundary"],
+            "n_dropped_too_short": adapt["stats"]["n_dropped_too_short"],
+            "neighbor_rpeak_contamination_pct": 0.0,
+            "mean_edge_padded_fraction_pct": (
+                round(100.0 * float(np.mean(pad_fracs)), 2) if pad_fracs else 0.0
+            ),
+            "len_min": W if n_kept else 0,
+            "len_median": float(W) if n_kept else 0.0,
+            "len_max": W if n_kept else 0,
+            "r_ratio_mean": round(float(r_off / W), 4) if n_kept else 0.0,
+        }
+        return {
+            "beats": beats_pad,
+            "lengths": np.full((n_kept,), W, dtype=np.int32),
+            "r_idx": np.full((n_kept,), r_off, dtype=np.int32),
+            "r_ratio": np.full((n_kept,), float(r_off / W), dtype=np.float32),
+            "source_peak_indices": adapt["source_peak_indices"],
+            "y_binary": adapt["y_binary"],
+            "y_aami": adapt["y_aami"],
+            "record_ids": adapt["record_ids"],
+            "stats": stats,
+        }
+
+
+    y_bin_in = np.asarray(y_binary, dtype=np.int64).reshape(-1) if y_binary is not None else None
+    y_aami_in = np.asarray(y_aami).reshape(-1) if y_aami is not None else None
+    keep_in = np.asarray(keep_mask, dtype=bool).reshape(-1) if keep_mask is not None else None
+
+    beats_out: List[np.ndarray] = []
+    starts_out: List[int] = []
+    ends_out: List[int] = []
+    src_idx_out: List[int] = []
+    y_bin_out: List[int] = []
+    y_aami_out: List[Any] = []
+    rec_out: List[Any] = []
+
+    n_filtered_mask = 0
+    n_dropped_boundary = 0
+    n_neighbor_contaminated = 0
+    neighbor_counts: List[int] = []
+
+    for j in range(n_peaks):
+        if keep_in is not None and not bool(keep_in[j]):
+            n_filtered_mask += 1
+            continue
+
+        r_cur = int(peaks[j])
+        start = r_cur - r_off
+        end = start + W
+
+        if start < 0 or end > n_sig:
+            if not cfg.pad_boundary:
+                n_dropped_boundary += 1
+                continue
+            pad_l = max(0, -start)
+            pad_r = max(0, end - n_sig)
+            core = sig[max(0, start) : min(n_sig, end)]
+            beat = np.pad(core, (pad_l, pad_r), mode="edge").astype(np.float32, copy=False)
+        else:
+            beat = sig[start:end].copy()
+
+        n_nb = _count_neighbor_r_peaks(peaks, j, max(0, start), min(n_sig, end))
+        neighbor_counts.append(n_nb)
+        if n_nb > 0:
+            n_neighbor_contaminated += 1
+
+        beats_out.append(beat)
+        starts_out.append(int(start))
+        ends_out.append(int(end))
+        src_idx_out.append(int(j))
+        if y_bin_in is not None:
+            y_bin_out.append(int(y_bin_in[j]))
+        if y_aami_in is not None:
+            y_aami_out.append(y_aami_in[j])
+        if record_id is not None:
+            rec_out.append(record_id)
+
+    n_kept = len(beats_out)
+    stats = {
+        "method": f"fixed_{W}_raw",
+        "record_id": record_id,
+        "n_input_rpeaks": int(n_peaks),
+        "n_kept": n_kept,
+        "n_filtered_by_keep_mask": int(n_filtered_mask),
+        "n_dropped_boundary": int(n_dropped_boundary),
+        "neighbor_rpeak_contamination_pct": (
+            round(100.0 * n_neighbor_contaminated / n_kept, 2) if n_kept else 0.0
+        ),
+        "mean_neighbor_rpeaks_per_window": (
+            round(float(np.mean(neighbor_counts)), 3) if neighbor_counts else 0.0
+        ),
+        "len_min": W if n_kept else 0,
+        "len_median": float(W) if n_kept else 0.0,
+        "len_max": W if n_kept else 0,
+        "r_ratio_mean": round(float(r_off / W), 4) if n_kept else 0.0,
+    }
+
+    return {
+        "beats": beats_out,
+        "lengths": np.full((n_kept,), W, dtype=np.int32),
+        "r_idx": np.full((n_kept,), r_off, dtype=np.int32),
+        "r_ratio": np.full((n_kept,), float(r_off / W), dtype=np.float32),
+        "starts": np.asarray(starts_out, dtype=np.int64),
+        "ends": np.asarray(ends_out, dtype=np.int64),
+        "source_peak_indices": np.asarray(src_idx_out, dtype=np.int64),
+        "y_binary": np.asarray(y_bin_out, dtype=np.int64) if y_bin_in is not None else None,
+        "y_aami": np.asarray(y_aami_out) if y_aami_in is not None else None,
+        "record_ids": np.asarray(rec_out) if record_id is not None else None,
+        "stats": stats,
+    }

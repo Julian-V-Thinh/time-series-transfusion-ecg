@@ -1,4 +1,3 @@
-
 dataset:
   dataset_name: "mitdb"
   data_dir: "datasets/mitdb/1.0.0"   # used by legacy classifiers; pipeline uses segmentation_cfg.raw_data_dir

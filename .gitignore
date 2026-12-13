@@ -30,6 +30,7 @@ env/
 reports/
 *.class
 *.j
+
 checkpoints/
 artifacts/
 notebooks/
@@ -44,6 +45,9 @@ wandb/
 *tests/
 *docs/
 *.sh
+*.db
+*.pth 
+*.pytest_cache/
 
 # The broad patterns above also match project source folders. Keep the real
 # code and documentation trackable while still ignoring external data dirs.

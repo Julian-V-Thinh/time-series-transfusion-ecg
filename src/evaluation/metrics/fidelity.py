@@ -31,23 +31,19 @@ from typing import Any, Optional, Sequence
 
 import numpy as np
 
-from .metric import BaseMetric
-from .utils import (
-    align_to_r_peaks,
-    as_3d,
+from .base import (
+    BaseMetric,
     as_pair,
-    autocorrelation,
     flatten_samples,
     frechet_distance,
-    mean_fft_magnitude,
-    multi_scale_mmd,
+    jsd_1d,
     pairwise_sq_dists,
-    power_spectral_density,
+    welch_band_psd,
 )
 
-
-class MMD(BaseMetric):
-    """Maximum mean discrepancy with a multi-scale RBF kernel.
+class MMDSquared(BaseMetric):
+    """
+    Maximum mean discrepancy with a multi-scale RBF kernel.
 
     MMD compares the empirical distributions of real and synthetic windows.
     A multi-scale kernel captures both coarse shape differences and
@@ -70,69 +66,159 @@ class MMD(BaseMetric):
         Thambawita, V. (2024). *ECGEN-Eval*.
         https://github.com/vlbthambawita/ECGEN-Eval/blob/main/ecgen_eval/metrics/mmd.py
     """
-
     def __init__(
         self,
-        name: str = "mmd",
+        name: str = "mmd2",
         scales: Sequence[float] = (0.25, 0.5, 1.0, 2.0, 4.0),
-        align_r_peaks: bool = False,
-        fs: float = 360.0,
-        max_samples: int = 500,
+        max_samples: int = 256,
         seed: int = 42,
-        **kwargs: Any,
     ) -> None:
-        """Configure the multi-scale MMD metric.
-
-        Args:
-            name: Metric key used in reports.
-            scales: Multipliers applied to the median-heuristic bandwidth.
-            align_r_peaks: Whether to align R peaks before computing MMD.
-            fs: Sampling frequency used for R-peak detection.
-            max_samples: Maximum number of windows sampled from each side.
-            seed: Seed controlling subsampling.
-            **kwargs: Extra configuration stored on the instance.
-        """
-        super().__init__(name, scales=tuple(scales), max_samples=max_samples, **kwargs)
-        self.scales = tuple(float(scale) for scale in scales)
-        self.align_r_peaks = bool(align_r_peaks)
-        self.fs = float(fs)
+        super().__init__(name)
+        self.scales = tuple(float(s) for s in scales)
         self.max_samples = int(max_samples)
         self.seed = int(seed)
 
-    def compute(
-        self,
-        real: Any,
-        fake: Any,
-        *,
-        max_samples: Optional[int] = None,
-        seed: Optional[int] = None,
-    ) -> float:
-        """Compute multi-scale RBF MMD between real and synthetic windows.
+    def _single_scale_mmd2(self, x: np.ndarray, y: np.ndarray, bandwidth: float) -> float:
+        gamma = 1.0 / (2.0 * (bandwidth ** 2))
+        k_xx = np.exp(-gamma * pairwise_sq_dists(x, x)).mean()
+        k_yy = np.exp(-gamma * pairwise_sq_dists(y, y)).mean()
+        k_xy = np.exp(-gamma * pairwise_sq_dists(x, y)).mean()
+        return float(max(k_xx + k_yy - 2.0 * k_xy, 0.0))
 
-        Args:
-            real: Real windows with shape ``(N, T, C)`` or ``(N, T)``.
-            fake: Synthetic windows with the same ``T`` and ``C``.
-            max_samples: Optional override for the subsampling limit.
-            seed: Optional override for the subsampling seed.
-
-        Returns:
-            Mean MMD over the configured scales.  Lower values indicate a
-            closer match and identical sets return ``0.0``.
-
-        Raises:
-            ValueError: If shapes are incompatible or no samples remain.
-        """
-        limit = self.max_samples if max_samples is None else int(max_samples)
-        rng_seed = self.seed if seed is None else int(seed)
-        real_arr, fake_arr = as_pair(
-            real, fake, max_samples=limit, seed=rng_seed
-        )
-        if self.align_r_peaks:
-            real_arr = align_to_r_peaks(real_arr, fs=self.fs)
-            fake_arr = align_to_r_peaks(fake_arr, fs=self.fs)
+    def compute(self, real: Any, fake: Any) -> float:
+        real_arr, fake_arr = as_pair(real, fake, max_samples=self.max_samples, seed=self.seed)
         x = flatten_samples(real_arr)
         y = flatten_samples(fake_arr)
-        return multi_scale_mmd(x, y, scales=self.scales)
+        combined = np.concatenate([x, y], axis=0)
+        dists = np.sqrt(pairwise_sq_dists(combined, combined))
+        pos = dists[dists > 1e-12]
+        base_bw = float(np.median(pos)) if pos.size > 0 else 1.0
+        vals = [self._single_scale_mmd2(x, y, max(base_bw * s, 1e-6)) for s in self.scales]
+        return float(np.mean(vals))
+
+class WelchPSDBandMetric(BaseMetric):
+    """Welch PSD comparison over [0.5, 40] Hz returning both JSD and MAE."""
+
+    def __init__(
+        self,
+        name: str = "welch_psd_0_40hz",
+        fs: float = 360.0,
+        fmin: float = 0.5,
+        fmax: float = 40.0,
+        channel: int = 0,
+        max_samples: int = 256,
+        seed: int = 42,
+    ) -> None:
+        super().__init__(name)
+        self.fs = float(fs)
+        self.fmin = float(fmin)
+        self.fmax = float(fmax)
+        self.channel = int(channel)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(self, real: Any, fake: Any) -> dict[str, float]:
+        real_arr, fake_arr = as_pair(real, fake, max_samples=self.max_samples, seed=self.seed)
+        _, p_real = welch_band_psd(real_arr, fs=self.fs, channel=self.channel, fmin=self.fmin, fmax=self.fmax)
+        _, p_fake = welch_band_psd(fake_arr, fs=self.fs, channel=self.channel, fmin=self.fmin, fmax=self.fmax)
+        mean_real = p_real.mean(axis=0)
+        mean_fake = p_fake.mean(axis=0)
+        mae = float(np.mean(np.abs(mean_real - mean_fake)))
+        jsd = jsd_1d(mean_real, mean_fake)
+        return {"jsd": jsd, "mae": mae}
+
+
+class AlphaPrecision(BaseMetric):
+    """Approximation of alpha-Precision in feature/waveform space."""
+
+    def __init__(
+        self,
+        name: str = "alpha_precision",
+        alpha: float = 0.95,
+        max_samples: int = 256,
+        seed: int = 42,
+    ) -> None:
+        super().__init__(name)
+        if not 0.0 < alpha < 1.0:
+            raise ValueError("alpha must be in (0, 1)")
+        self.alpha = float(alpha)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(self, real: Any, fake: Any) -> float:
+        real_arr, fake_arr = as_pair(real, fake, max_samples=self.max_samples, seed=self.seed)
+        x = flatten_samples(real_arr)
+        y = flatten_samples(fake_arr)
+        center = x.mean(axis=0, keepdims=True)
+        real_radii = np.linalg.norm(x - center, axis=1)
+        fake_radii = np.linalg.norm(y - center, axis=1)
+        threshold = float(np.quantile(real_radii, self.alpha))
+        return float(np.mean(fake_radii <= threshold))
+
+
+class LDSMetric(BaseMetric):
+    """Label-free Discriminative Score (LDS) between real and synthetic beats."""
+
+    def __init__(
+        self,
+        name: str = "lds",
+        test_size: float = 0.3,
+        max_samples: int = 256,
+        seed: int = 42,
+    ) -> None:
+        super().__init__(name)
+        self.test_size = float(test_size)
+        self.max_samples = int(max_samples)
+        self.seed = int(seed)
+
+    def compute(self, real: Any, fake: Any) -> dict[str, float]:
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.metrics import accuracy_score
+        from sklearn.model_selection import train_test_split
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        real_arr, fake_arr = as_pair(real, fake, max_samples=self.max_samples, seed=self.seed)
+        n = min(len(real_arr), len(fake_arr))
+        if n < 4:
+            raise ValueError("LDSMetric requires at least 4 samples per domain")
+
+        x = np.concatenate([flatten_samples(real_arr[:n]), flatten_samples(fake_arr[:n])], axis=0)
+        y = np.concatenate([np.ones(n, dtype=np.int64), np.zeros(n, dtype=np.int64)], axis=0)
+
+        x_tr, x_te, y_tr, y_te = train_test_split(
+            x, y, test_size=self.test_size, random_state=self.seed, stratify=y
+        )
+        clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, random_state=self.seed))
+        clf.fit(x_tr, y_tr)
+        acc = float(accuracy_score(y_te, clf.predict(x_te)))
+        # Deviation from random guess (0.5), scaled to [0, 1]
+        lds = float(min(1.0, 2.0 * abs(acc - 0.5)))
+        return {"lds": lds, "discriminative_acc": acc}
+
+
+def compute_embedding_frechet(
+    real_emb: np.ndarray,
+    fake_emb: np.ndarray,
+    *,
+    max_samples: Optional[int] = None,
+    seed: int = 42,
+) -> float:
+    """Compute Frechet distance given pre-extracted real and fake embeddings."""
+    r = np.asarray(real_emb, dtype=np.float64)
+    f = np.asarray(fake_emb, dtype=np.float64)
+    if r.ndim != 2 or f.ndim != 2 or r.shape[1] != f.shape[1]:
+        raise ValueError("Embeddings must be 2D arrays with matching feature dimension")
+    if max_samples is not None:
+        limit = int(max_samples)
+        rng = np.random.default_rng(seed)
+        if len(r) > limit:
+            r = r[rng.permutation(len(r))[:limit]]
+        if len(f) > limit:
+            f = f[rng.permutation(len(f))[:limit]]
+    return frechet_distance(r, f)
+
+
 
 
 class ContextFID(BaseMetric):
@@ -427,7 +513,7 @@ class FED(BaseMetric):
         self.checkpoint = (
             Path(checkpoint)
             if checkpoint is not None
-            else Path("artifacts/checkpoints/encoders/fed/1_lead_ECGFounder.pth")
+            else Path("src/evaluation/metrics/encoders/fed/1_lead_ECGFounder.pth")
         )
         self.in_channels = int(in_channels)
         self.n_classes = int(n_classes)
@@ -468,7 +554,7 @@ class FED(BaseMetric):
         path = Path(checkpoint) if checkpoint is not None else self.checkpoint
         if not path.exists():
             # also try singular 'checkpoint' for convenience
-            alt = Path(str(path).replace("artifacts/checkpoints/", "artifacts/checkpoint/"))
+            alt = Path(str(path).replace("src/evalation/metrics/encoders/", "src/evalation/metrics/encoder/"))
             if alt.exists():
                 path = alt
             else:

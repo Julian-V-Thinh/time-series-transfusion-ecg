@@ -19,6 +19,15 @@ dependencies = [
     "dtw-python>=1.9.0",
 ]
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.pyright]
+extraPaths = ["src"]
+venvPath = "."
+venv = ".venv"
+
 [dependency-groups]
 dev        = ["pytest", "mypy", "ruff"]
 track      = ["wandb>=0.15,<1.0", "tensorboard>=2.13,<3.0"]

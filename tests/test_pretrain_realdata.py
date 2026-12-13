@@ -20,7 +20,7 @@ from src.data.loader.loader_gen import (
     ECGGroupAwareBatchSampler,
     collate_pad,
 )
-from src.data.processing.preprocess import (
+from src.data.processing import (
     Normalizer,
     PreprocessConfig,
     bandpass_filter,
