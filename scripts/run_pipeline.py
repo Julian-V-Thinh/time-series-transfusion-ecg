@@ -519,8 +519,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--num-workers", type=int, default=2)
     p_tr.add_argument("--amp", action="store_true")
     p_tr.add_argument("--save-every", type=int, default=30)
+    p_tr.add_argument("--save-last-every", type=int, default=1)
     p_tr.add_argument("--log-every", type=int, default=5)
     p_tr.add_argument("--resume", type=str, default=None)
+    p_tr.add_argument("--auto-resume", action="store_true")
+    p_tr.add_argument("--backup-dir", type=str, default=None)
     p_tr.add_argument("--device", type=str, default="auto")
     p_tr.add_argument("--seed", type=int, default=42)
 

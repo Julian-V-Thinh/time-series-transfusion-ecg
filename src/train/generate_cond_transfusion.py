@@ -3,7 +3,7 @@
 """Module 2 (WP3 + WP4): Training & DDIM-50 Sampling CLI for Masked Conditional TransFusion.
 
 Fixes included over initial draft:
-
+  1. Exact per-window gradient accumulation divisor (unbiased final partial accum window).
   2. GradScaler skipped-step guard (only advances LR scheduler, EMA, and global_step when
      optimizer.step() actually executed without overflow).
   3. Full resume state persistence (GradScaler state + Python/NumPy/PyTorch RNG states).
@@ -15,9 +15,13 @@ import argparse
 import csv
 import json
 import math
+import os
 import random
+import shutil
+import signal
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -101,11 +105,51 @@ def _restore_rng_state(state: Optional[Dict[str, Any]]) -> None:
         torch.cuda.set_rng_state_all(state["torch_cuda"])
 
 
+def _mirror_file_atomic(src: Path, backup_dir: Optional[Path]) -> None:
+    if backup_dir is None or not src.exists():
+        return
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        dst = backup_dir / src.name
+        tmp = backup_dir / f".{src.name}.tmp.{os.getpid()}"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except Exception as exc:
+        print(f"[WP3][WARN] Failed to mirror {src.name} to {backup_dir}: {exc}", flush=True)
+
+
+def _atomic_torch_save(
+    payload: Dict[str, Any],
+    path: Path,
+    backup_dir: Optional[Path] = None,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    _mirror_file_atomic(path, backup_dir)
+
+
 def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
     set_global_seed(args.seed)
     device = resolve_device(args.device)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    backup_dir_arg = getattr(args, "backup_dir", None)
+    backup_dir = Path(backup_dir_arg) if backup_dir_arg else None
+    if backup_dir is not None:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+    save_last_every = max(int(getattr(args, "save_last_every", 1)), 0)
+    auto_resume = bool(getattr(args, "auto_resume", False))
 
     dataset = ECGBeatDataset.from_npz(args.data)
     ds_summary = dataset.summary()
@@ -174,22 +218,34 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
+    resume_path: Optional[Path] = Path(args.resume) if getattr(args, "resume", None) else None
+    if resume_path is None and auto_resume:
+        local_last = out_dir / "checkpoint_last.pt"
+        backup_last = (backup_dir / "checkpoint_last.pt") if backup_dir is not None else None
+        if local_last.exists():
+            resume_path = local_last
+        elif backup_last is not None and backup_last.exists():
+            resume_path = backup_last
+
     start_epoch = 0
     global_step = 0
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+    if resume_path is not None:
+        ckpt = torch.load(resume_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state"])
         ema.load_state_dict(ckpt["ema_state"])
         if "optimizer_state" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state"])
         if "scheduler_state" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state"])
-        if "scaler_state" in ckpt and scaler.is_enabled():
+        if "scaler_state" in ckpt and ckpt["scaler_state"] is not None and scaler.is_enabled():
             scaler.load_state_dict(ckpt["scaler_state"])
         _restore_rng_state(ckpt.get("rng_state"))
         start_epoch = int(ckpt.get("epoch", 0))
         global_step = int(ckpt.get("global_step", 0))
-        print(f"[WP3] Resumed from {args.resume} at epoch={start_epoch}, global_step={global_step}")
+        print(
+            f"[WP3] Resumed from {resume_path} at epoch={start_epoch}, global_step={global_step}",
+            flush=True,
+        )
 
     n_params = sum(p.numel() for p in model.parameters())
     print(
@@ -201,173 +257,295 @@ def train_transfusion(args: argparse.Namespace) -> Dict[str, Any]:
         f"Padding waste: {bucket_info['bucketed_padding_waste_pct']:.2f}% "
         f"(vs naive {bucket_info['naive_padding_waste_pct']:.2f}%)\n"
         f"      Fixed schedule: epochs={args.epochs}, bs={args.batch_size}, "
-        f"grad_accum={grad_accum}, lr={args.lr}, p_drop={args.label_dropout}, ema={args.ema_decay}"
+        f"grad_accum={grad_accum}, lr={args.lr}, p_drop={args.label_dropout}, ema={args.ema_decay}\n"
+        f"      Checkpointing: save_last_every={save_last_every}, save_every={args.save_every}, "
+        f"auto_resume={auto_resume}, backup_dir={backup_dir}",
+        flush=True,
     )
 
     history_path = out_dir / "train_history.csv"
+    history_fields = [
+        "epoch",
+        "global_step",
+        "masked_mse",
+        "dropped_frac",
+        "lr",
+        "tokens_per_sec",
+        "epoch_sec",
+        "skipped_steps",
+    ]
     history_rows: List[Dict[str, Any]] = []
-    if start_epoch == 0 or not history_path.exists():
+    if start_epoch == 0 and not history_path.exists():
         with history_path.open("w", newline="") as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=[
-                    "epoch",
-                    "global_step",
-                    "masked_mse",
-                    "dropped_frac",
-                    "lr",
-                    "tokens_per_sec",
-                    "epoch_sec",
-                    "skipped_steps",
-                ],
-            )
+            writer = csv.DictWriter(f, fieldnames=history_fields)
             writer.writeheader()
+    elif start_epoch == 0 and resume_path is None:
+        with history_path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=history_fields)
+            writer.writeheader()
+    elif not history_path.exists():
+        if backup_dir is not None and (backup_dir / "train_history.csv").exists():
+            shutil.copy2(backup_dir / "train_history.csv", history_path)
+        else:
+            with history_path.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=history_fields)
+                writer.writeheader()
+
+    def _build_ckpt_payload(completed_epochs: int, interrupted: bool = False) -> Dict[str, Any]:
+        return {
+            "config": asdict(config),
+            "model_state": model.state_dict(),
+            "ema_state": ema.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": scheduler.state_dict(),
+            "scaler_state": scaler.state_dict() if scaler.is_enabled() else None,
+            "rng_state": _capture_rng_state(),
+            "epoch": int(completed_epochs),
+            "global_step": int(global_step),
+            "interrupted_mid_epoch": bool(interrupted),
+            "condition_bank": condition_bank.to_dict(),
+            "train_meta": {
+                "data_path": str(args.data),
+                "dataset_summary": ds_summary,
+                "bucket_summary": bucket_info,
+                "seed": args.seed,
+                "epochs": args.epochs,
+                "batch_size": args.batch_size,
+                "grad_accum": grad_accum,
+                "lr": args.lr,
+                "ema_decay": args.ema_decay,
+            },
+        }
+
+    # Graceful SIGINT / SIGTERM handling so Colab stop or runtime preemption saves checkpoint_last.pt
+    stop_state = {"requested": False, "signal": None, "count": 0}
+    prev_handlers: Dict[int, Any] = {}
+    is_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _handle_stop_signal(signum: int, _frame: Any) -> None:
+        stop_state["count"] += 1
+        stop_state["requested"] = True
+        stop_state["signal"] = signum
+        sig_name = signal.Signals(signum).name if signum in signal.Signals._value2member_map_ else str(signum)
+        if stop_state["count"] == 1:
+            print(
+                f"\n[WP3] Received {sig_name}: saving emergency checkpoint_last.pt after current batch "
+                f"and exiting cleanly... (send again to force quit)",
+                flush=True,
+            )
+        else:
+            raise KeyboardInterrupt(f"Force quit on repeated {sig_name}")
+
+    if is_main_thread:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_stop_signal)
+            except (ValueError, OSError):
+                pass
 
     t_train_start = time.perf_counter()
     n_loader_batches = len(loader)
+    completed_epochs = start_epoch
+    stopped_early = False
 
-    for epoch in range(start_epoch, args.epochs):
-        t_ep = time.perf_counter()
-        batch_sampler.set_epoch(epoch)
-        model.train()
-        diffusion.train()
-        optimizer.zero_grad(set_to_none=True)
-
-        epoch_loss_sum = 0.0
-        epoch_drop_sum = 0.0
-        epoch_tokens = 0.0
-        n_batches = 0
-        epoch_skipped = 0
-
-        for step_idx, batch in enumerate(loader):
-            # Exact divisor for current accumulation window (fixes final partial window bias)
-            group_start = (step_idx // grad_accum) * grad_accum
-            accum_divisor = min(grad_accum, max(1, n_loader_batches - group_start))
-
-            x0 = batch["x0"].to(device, non_blocking=True)
-            lengths = batch["lengths"].to(device, non_blocking=True)
-            padding_mask = batch["padding_mask"].to(device, non_blocking=True)
-            y = batch["y"].to(device, non_blocking=True)
-            r_ratio = batch["r_ratio"].to(device, non_blocking=True)
-
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                loss, stats = diffusion.compute_loss(
-                    x0=x0,
-                    lengths=lengths,
-                    padding_mask=padding_mask,
-                    y=y,
-                    r_ratio=r_ratio,
-                )
-                scaled_loss = loss / float(accum_divisor)
-
-            if scaler.is_enabled():
-                scaler.scale(scaled_loss).backward()
-            else:
-                scaled_loss.backward()
-
-            epoch_loss_sum += stats["loss"]
-            epoch_drop_sum += stats["dropped_frac"]
-            epoch_tokens += stats["valid_tokens"]
-            n_batches += 1
-
-            is_update_step = ((step_idx + 1) % grad_accum == 0) or (
-                (step_idx + 1) == n_loader_batches
-            )
-            if is_update_step:
-                step_skipped = False
-                if scaler.is_enabled():
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    scale_before = scaler.get_scale()
-                    scaler.step(optimizer)
-                    scaler.update()
-                    step_skipped = scaler.get_scale() < scale_before
-                else:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-                    optimizer.step()
-
-                optimizer.zero_grad(set_to_none=True)
-                if step_skipped:
-                    epoch_skipped += 1
-                else:
-                    scheduler.step()
-                    ema.update(model)
-                    global_step += 1
-
-        epoch_sec = time.perf_counter() - t_ep
-        avg_mse = epoch_loss_sum / max(n_batches, 1)
-        avg_drop = epoch_drop_sum / max(n_batches, 1)
-        cur_lr = float(optimizer.param_groups[0]["lr"])
-        tok_per_sec = epoch_tokens / max(epoch_sec, 1e-6)
-
-        row = {
-            "epoch": epoch + 1,
-            "global_step": global_step,
-            "masked_mse": round(avg_mse, 6),
-            "dropped_frac": round(avg_drop, 4),
-            "lr": cur_lr,
-            "tokens_per_sec": round(tok_per_sec, 1),
-            "epoch_sec": round(epoch_sec, 2),
-            "skipped_steps": epoch_skipped,
-        }
-        history_rows.append(row)
-        with history_path.open("a", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(row.keys()))
-            writer.writerow(row)
-
-        if (epoch + 1) == 1 or (epoch + 1) % args.log_every == 0 or (epoch + 1) == args.epochs:
+    try:
+        if start_epoch >= args.epochs:
             print(
-                f"  Epoch {epoch + 1:03d}/{args.epochs:03d} | "
-                f"Masked MSE={avg_mse:.5f} | p_drop_obs={avg_drop:.3f} | "
-                f"lr={cur_lr:.2e} | {tok_per_sec:,.0f} tok/s ({epoch_sec:.1f}s)"
+                f"[WP3] Checkpoint already at epoch {start_epoch}/{args.epochs}; nothing left to train.",
+                flush=True,
             )
 
-        should_save_periodic = (args.save_every > 0) and ((epoch + 1) % args.save_every == 0)
-        if should_save_periodic or (epoch + 1) == args.epochs:
-            ckpt_payload = {
-                "config": asdict(config),
-                "model_state": model.state_dict(),
-                "ema_state": ema.state_dict(),
-                "optimizer_state": optimizer.state_dict(),
-                "scheduler_state": scheduler.state_dict(),
-                "scaler_state": scaler.state_dict() if scaler.is_enabled() else None,
-                "rng_state": _capture_rng_state(),
-                "epoch": epoch + 1,
+        for epoch in range(start_epoch, args.epochs):
+            t_ep = time.perf_counter()
+            batch_sampler.set_epoch(epoch)
+            model.train()
+            diffusion.train()
+            optimizer.zero_grad(set_to_none=True)
+
+            epoch_loss_sum = 0.0
+            epoch_drop_sum = 0.0
+            epoch_tokens = 0.0
+            n_batches = 0
+            epoch_skipped = 0
+            nonfinite_warned = 0
+
+            for step_idx, batch in enumerate(loader):
+                # Exact divisor for current accumulation window (fixes final partial window bias)
+                group_start = (step_idx // grad_accum) * grad_accum
+                accum_divisor = min(grad_accum, max(1, n_loader_batches - group_start))
+
+                x0 = batch["x0"].to(device, non_blocking=True)
+                lengths = batch["lengths"].to(device, non_blocking=True)
+                padding_mask = batch["padding_mask"].to(device, non_blocking=True)
+                y = batch["y"].to(device, non_blocking=True)
+                r_ratio = batch["r_ratio"].to(device, non_blocking=True)
+
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                    loss, stats = diffusion.compute_loss(
+                        x0=x0,
+                        lengths=lengths,
+                        padding_mask=padding_mask,
+                        y=y,
+                        r_ratio=r_ratio,
+                    )
+                    scaled_loss = loss / float(accum_divisor)
+
+                if not torch.isfinite(loss):
+                    optimizer.zero_grad(set_to_none=True)
+                    epoch_skipped += 1
+                    nonfinite_warned += 1
+                    if nonfinite_warned <= 3:
+                        print(
+                            f"[WP3][WARN] Non-finite loss at epoch {epoch + 1} batch {step_idx + 1}; "
+                            f"skipping micro-batch.",
+                            flush=True,
+                        )
+                    continue
+
+                if scaler.is_enabled():
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+
+                epoch_loss_sum += stats["loss"]
+                epoch_drop_sum += stats["dropped_frac"]
+                epoch_tokens += stats["valid_tokens"]
+                n_batches += 1
+
+                is_update_step = ((step_idx + 1) % grad_accum == 0) or (
+                    (step_idx + 1) == n_loader_batches
+                )
+                if is_update_step:
+                    step_skipped = False
+                    if scaler.is_enabled():
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        scale_before = scaler.get_scale()
+                        scaler.step(optimizer)
+                        scaler.update()
+                        step_skipped = scaler.get_scale() < scale_before
+                    else:
+                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                        if torch.isfinite(grad_norm):
+                            optimizer.step()
+                        else:
+                            step_skipped = True
+
+                    optimizer.zero_grad(set_to_none=True)
+                    if step_skipped:
+                        epoch_skipped += 1
+                    else:
+                        scheduler.step()
+                        ema.update(model)
+                        global_step += 1
+
+                if stop_state["requested"]:
+                    stopped_early = True
+                    last_path = out_dir / "checkpoint_last.pt"
+                    payload = _build_ckpt_payload(completed_epochs=epoch, interrupted=True)
+                    _atomic_torch_save(payload, last_path, backup_dir=backup_dir)
+                    _mirror_file_atomic(history_path, backup_dir)
+                    print(
+                        f"[WP3] Emergency checkpoint saved -> {last_path} "
+                        f"(completed_epochs={epoch}, global_step={global_step}, "
+                        f"interrupted at epoch {epoch + 1} batch {step_idx + 1}/{n_loader_batches}).",
+                        flush=True,
+                    )
+                    break
+
+            if stopped_early:
+                break
+
+            completed_epochs = epoch + 1
+            epoch_sec = time.perf_counter() - t_ep
+            avg_mse = epoch_loss_sum / max(n_batches, 1)
+            avg_drop = epoch_drop_sum / max(n_batches, 1)
+            cur_lr = float(optimizer.param_groups[0]["lr"])
+            tok_per_sec = epoch_tokens / max(epoch_sec, 1e-6)
+
+            row = {
+                "epoch": completed_epochs,
                 "global_step": global_step,
-                "condition_bank": condition_bank.to_dict(),
-                "train_meta": {
-                    "data_path": str(args.data),
-                    "dataset_summary": ds_summary,
-                    "bucket_summary": bucket_info,
-                    "seed": args.seed,
-                    "epochs": args.epochs,
-                    "batch_size": args.batch_size,
-                    "grad_accum": grad_accum,
-                    "lr": args.lr,
-                    "ema_decay": args.ema_decay,
-                },
+                "masked_mse": round(avg_mse, 6),
+                "dropped_frac": round(avg_drop, 4),
+                "lr": cur_lr,
+                "tokens_per_sec": round(tok_per_sec, 1),
+                "epoch_sec": round(epoch_sec, 2),
+                "skipped_steps": epoch_skipped,
             }
-            last_path = out_dir / "checkpoint_last.pt"
-            torch.save(ckpt_payload, last_path)
-            if should_save_periodic and (epoch + 1) != args.epochs:
-                torch.save(ckpt_payload, out_dir / f"checkpoint_ep{epoch + 1:03d}.pt")
+            history_rows.append(row)
+            with history_path.open("a", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=history_fields)
+                writer.writerow(row)
+                f.flush()
+            _mirror_file_atomic(history_path, backup_dir)
+
+            if completed_epochs == 1 or completed_epochs % args.log_every == 0 or completed_epochs == args.epochs:
+                print(
+                    f"  Epoch {completed_epochs:03d}/{args.epochs:03d} | "
+                    f"Masked MSE={avg_mse:.5f} | p_drop_obs={avg_drop:.3f} | "
+                    f"lr={cur_lr:.2e} | {tok_per_sec:,.0f} tok/s ({epoch_sec:.1f}s)",
+                    flush=True,
+                )
+
+            should_save_last = (
+                (save_last_every > 0 and completed_epochs % save_last_every == 0)
+                or completed_epochs == args.epochs
+            )
+            should_save_periodic = (args.save_every > 0) and (completed_epochs % args.save_every == 0)
+            if should_save_last or should_save_periodic:
+                ckpt_payload = _build_ckpt_payload(completed_epochs=completed_epochs, interrupted=False)
+                last_path = out_dir / "checkpoint_last.pt"
+                _atomic_torch_save(ckpt_payload, last_path, backup_dir=backup_dir)
+                if should_save_periodic and completed_epochs != args.epochs:
+                    _atomic_torch_save(
+                        ckpt_payload,
+                        out_dir / f"checkpoint_ep{completed_epochs:03d}.pt",
+                        backup_dir=backup_dir,
+                    )
+    except KeyboardInterrupt:
+        stopped_early = True
+        last_path = out_dir / "checkpoint_last.pt"
+        payload = _build_ckpt_payload(completed_epochs=completed_epochs, interrupted=True)
+        _atomic_torch_save(payload, last_path, backup_dir=backup_dir)
+        _mirror_file_atomic(history_path, backup_dir)
+        print(
+            f"\n[WP3] KeyboardInterrupt caught: emergency checkpoint saved -> {last_path} "
+            f"(completed_epochs={completed_epochs}, global_step={global_step}).",
+            flush=True,
+        )
+    finally:
+        if is_main_thread:
+            for sig, handler in prev_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except (ValueError, OSError):
+                    pass
 
     total_sec = time.perf_counter() - t_train_start
+    status = "interrupted" if stopped_early else "completed"
     summary = {
-        "status": "completed",
+        "status": status,
         "checkpoint": str(out_dir / "checkpoint_last.pt"),
         "history_csv": str(history_path),
         "n_params": n_params,
-        "epochs_completed": args.epochs,
+        "epochs_completed": completed_epochs,
         "global_step": global_step,
         "final_masked_mse": history_rows[-1]["masked_mse"] if history_rows else None,
         "total_train_sec": round(total_sec, 2),
         "dataset_summary": ds_summary,
         "bucket_summary": bucket_info,
     }
-    with (out_dir / "train_summary.json").open("w") as f:
+    summary_path = out_dir / "train_summary.json"
+    with summary_path.open("w") as f:
         json.dump(summary, f, indent=2)
-    print(f"[WP3] Done in {total_sec:.1f}s. Final checkpoint: {out_dir / 'checkpoint_last.pt'}")
+    _mirror_file_atomic(summary_path, backup_dir)
+    print(
+        f"[WP3] {status.capitalize()} in {total_sec:.1f}s (epochs_completed={completed_epochs}/{args.epochs}). "
+        f"Latest checkpoint: {out_dir / 'checkpoint_last.pt'}",
+        flush=True,
+    )
     return summary
 
 
@@ -777,8 +955,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--num-workers", type=int, default=2)
     p_train.add_argument("--amp", action="store_true")
     p_train.add_argument("--save-every", type=int, default=30)
+    p_train.add_argument("--save-last-every", type=int, default=1)
     p_train.add_argument("--log-every", type=int, default=5)
     p_train.add_argument("--resume", type=str, default=None)
+    p_train.add_argument("--auto-resume", action="store_true")
+    p_train.add_argument("--backup-dir", type=str, default=None)
     p_train.add_argument("--device", type=str, default="auto")
     p_train.add_argument("--seed", type=int, default=42)
 
@@ -821,3 +1002,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
