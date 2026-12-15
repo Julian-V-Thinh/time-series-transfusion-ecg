@@ -196,6 +196,7 @@ def build_suite(
     max_samples: int = 250,
     seed: int = 42,
     clinical_max_samples: int = 50,
+    expected_peak_ratio: Optional[float] = None,
     length: Optional[int] = None,
     include_pearson: bool = True,
     include_prdc: bool = True,
@@ -223,6 +224,8 @@ def build_suite(
         p = dict(params)
         if name == "clinical_morphology_singlebeat":
             p.setdefault("max_samples", clinical_max_samples)
+            if expected_peak_ratio is not None:
+                p.setdefault("expected_peak_ratio", float(expected_peak_ratio))
         suite[name] = _instantiate(name, common, p)
 
     if context_fid_metric is not None:
@@ -255,6 +258,8 @@ def compute_generation_report(
     *,
     strict: bool = False,
     key_style: str = "registry",
+    labels_real: Optional[Any] = None,
+    labels_fake: Optional[Any] = None,
     **suite_kwargs: Any,
 ) -> tuple[dict[str, float], dict[str, str]]:
     if key_style not in {"registry", "legacy"}:
@@ -270,6 +275,8 @@ def compute_generation_report(
             kwargs = {}
             if name == "fidelity_frechet_ts2vec":
                 kwargs = {"checkpoint": cfid_ckpt} if cfid_ckpt is not None else {"fit": True}
+            elif name == "clinical_morphology_singlebeat" and labels_real is not None and labels_fake is not None:
+                kwargs = {"labels_real": labels_real, "labels_fake": labels_fake}
             results[key] = metric.compute(real, fake, **kwargs)
         except Exception as exc:
             if strict:
@@ -401,6 +408,9 @@ def evaluate_generation(
     fed_metric: Any = None,
     max_samples: int = 250,
     clinical_max_samples: int = 50,
+    expected_peak_ratio: Optional[float] = None,
+    labels_real: Optional[Any] = None,
+    labels_fake: Optional[Any] = None,
     save_visuals: bool = True,
     include_projection: bool = True,
     seed: int = 42,
@@ -418,6 +428,8 @@ def evaluate_generation(
         fake,
         strict=strict,
         key_style=key_style,
+        labels_real=labels_real,
+        labels_fake=labels_fake,
         fs=fs,
         context_fid_checkpoint=context_fid_checkpoint,
         context_fid_metric=context_fid_metric,
@@ -427,6 +439,7 @@ def evaluate_generation(
         fed_metric=fed_metric,
         max_samples=max_samples,
         clinical_max_samples=clinical_max_samples,
+        expected_peak_ratio=expected_peak_ratio,
         seed=seed,
         include_dtw=include_dtw,
         include_prdc=include_prdc,

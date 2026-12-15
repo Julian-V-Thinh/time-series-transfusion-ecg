@@ -1,3 +1,4 @@
+
 """Distribution / set distances (NumPy only)."""
 from __future__ import annotations
 
@@ -8,7 +9,8 @@ from scipy.spatial.distance import jensenshannon
 from scipy.stats import wasserstein_distance
 
 __all__ = ["EPS", "pairwise_sq_dists", "nearest_index", "median_bandwidth", "rbf_mmd2",
-           "multi_scale_mmd2", "frechet_distance", "wasserstein_1d", "jsd_1d", "prdc_stats"]
+           "multi_scale_mmd2", "frechet_distance", "wasserstein_1d", "jsd_1d", "prdc_stats",
+           "sakoe_chiba_dtw_distance"]
 
 EPS = 1e-12
 
@@ -111,3 +113,41 @@ def prdc_stats(real: np.ndarray, fake: np.ndarray, k: int = 5) -> dict[str, floa
         "density": float(in_real_ball.sum(axis=1).mean() / k),
         "coverage": float((d.min(axis=0) < rad_x).mean()),
     }
+
+
+def sakoe_chiba_dtw_distance(
+    a: np.ndarray,
+    b: np.ndarray,
+    *,
+    band_ratio: float = 0.10,
+    normalize: bool = True,
+) -> float:
+    """Exact 1-D Sakoe-Chiba banded DTW distance (NumPy only, symmetric1 step pattern).
+
+    Normalizes by ``len(a) + len(b)`` by default to match standard normalized DTW conventions.
+    """
+    x = np.asarray(a, dtype=np.float64).reshape(-1)
+    y = np.asarray(b, dtype=np.float64).reshape(-1)
+    n, m = len(x), len(y)
+    if n == 0 or m == 0:
+        return float("nan")
+    band = max(int(np.ceil(float(band_ratio) * max(n, m))), abs(n - m), 1)
+    inf = 1e30
+    prev = np.full(m + 1, inf, dtype=np.float64)
+    prev[0] = 0.0
+    for i in range(1, n + 1):
+        curr = np.full(m + 1, inf, dtype=np.float64)
+        j_lo = max(1, i - band)
+        j_hi = min(m, i + band)
+        xi = x[i - 1]
+        for j in range(j_lo, j_hi + 1):
+            cost = abs(xi - y[j - 1])
+            best = prev[j]
+            if curr[j - 1] < best:
+                best = curr[j - 1]
+            if prev[j - 1] < best:
+                best = prev[j - 1]
+            curr[j] = cost + best
+        prev = curr
+    dist = float(prev[m])
+    return dist / float(n + m) if normalize else dist

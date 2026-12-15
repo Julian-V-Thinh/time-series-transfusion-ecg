@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 """Unified CLI for the end-to-end ECG_TransFusion pipeline (WP1 -> WP5).
 
@@ -43,7 +44,11 @@ from src.data.segmentation.segmenter import (
     run_segmentation,
 )
 from src.data.segmentation.windowing.adaptive_rr import AdaptiveRRConfig
-from src.evaluation.metrics.utility import DetectionUtility, RetrievalUtility
+from src.evaluation.metrics.utility import (
+    DetectionUtility,
+    RetrievalUtility,
+    make_cnn_classifier,
+)
 from src.evaluation.runner import evaluate_generation
 from src.train.generate_cond_transfusion import (
     run_sanity_check,
@@ -66,10 +71,10 @@ def _build_windowing_cfg(args: argparse.Namespace):
             )
         )
     if args.windowing == "b1a_fixed_512":
-        return FixedWindowConfig(mode="rpeak_aligned", seq_len=512, r_peak_offset=180)
+        return FixedWindowConfig(mode="rpeak_aligned", seq_len=512, r_peak_offset=256)
     if args.windowing == "b1b_single_beat_512":
         return FixedWindowConfig(
-            mode="single_beat", seq_len=512, before=108, after=180, r_peak_offset=180
+            mode="single_beat", seq_len=512, before=108, after=180, r_peak_offset=256
         )
     raise ValueError(f"Unsupported windowing preset: {args.windowing}")
 
@@ -126,68 +131,177 @@ def _as_beat_list_2d(beats: List[np.ndarray]) -> List[np.ndarray]:
     return out
 
 
+def _amplitude_audit(beats: List[np.ndarray]) -> Dict[str, Any]:
+    if not beats:
+        return {"n_beats": 0}
+    stds = np.asarray([float(np.std(b)) for b in beats], dtype=np.float64)
+    ranges = np.asarray([float(np.ptp(b)) for b in beats], dtype=np.float64)
+    abs_max = np.asarray([float(np.max(np.abs(b))) for b in beats], dtype=np.float64)
+    lens = np.asarray([int(b.shape[0]) for b in beats], dtype=np.int64)
+    all_vals = np.concatenate([b.reshape(-1) for b in beats[: min(len(beats), 5000)]])
+    return {
+        "n_beats": int(len(beats)),
+        "len_min": int(lens.min()),
+        "len_median": float(np.median(lens)),
+        "len_max": int(lens.max()),
+        "global_mean": float(np.mean(all_vals)),
+        "global_std": float(np.std(all_vals)),
+        "mean_beat_std": float(stds.mean()),
+        "median_beat_std": float(np.median(stds)),
+        "mean_beat_range": float(ranges.mean()),
+        "p99_abs": float(np.quantile(np.abs(all_vals), 0.99)),
+        "max_abs": float(abs_max.max()),
+    }
+
+
+def _aggregate_seed_metrics(runs: List[Dict[str, Any]]) -> Dict[str, Dict[str, float]]:
+    keys = sorted({k for r in runs for k in r.get("metrics", {}).keys()})
+    agg: Dict[str, Dict[str, float]] = {}
+    for k in keys:
+        vals = [
+            float(r["metrics"][k])
+            for r in runs
+            if k in r.get("metrics", {}) and np.isfinite(r["metrics"][k])
+        ]
+        if vals:
+            arr = np.asarray(vals, dtype=np.float64)
+            agg[k] = {
+                "mean": float(arr.mean()),
+                "std": float(arr.std(ddof=1)) if len(arr) > 1 else 0.0,
+                "n_seeds": int(len(arr)),
+            }
+    return agg
+
+
 def cmd_evaluate(args: argparse.Namespace) -> Dict[str, Any]:
     out_dir = Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ds2 = load_ecg_beats_npz(args.real_test)
     real_test_beats = _as_beat_list_2d(ds2["beats"])
-    report: Dict[str, Any] = {"real_test": str(args.real_test), "pools": {}}
+    expected_peak_ratio = None
+    if "r_ratio" in ds2 and ds2["r_ratio"] is not None and len(ds2["r_ratio"]) > 0:
+        rr_arr = np.asarray(ds2["r_ratio"], dtype=np.float64)
+        if np.isfinite(rr_arr).any():
+            expected_peak_ratio = float(np.nanmedian(rr_arr))
+
+    seeds_raw = getattr(args, "seeds", None)
+    if seeds_raw:
+        seeds = [int(s.strip()) for s in str(seeds_raw).split(",") if s.strip()]
+    else:
+        seeds = [int(args.seed)]
+    primary_seed = seeds[0]
+
+    fit_context_fid = bool(getattr(args, "fit_context_fid", False))
+    fed_checkpoint = getattr(args, "fed_checkpoint", None)
+    dtw_rerank_top_m = int(getattr(args, "dtw_rerank_top_m", 0))
+    downstream_clf = str(getattr(args, "downstream_clf", "logreg"))
+    cnn_epochs = int(getattr(args, "cnn_epochs", 12))
+
+    report: Dict[str, Any] = {
+        "real_test": str(args.real_test),
+        "seeds": seeds,
+        "expected_peak_ratio": expected_peak_ratio,
+        "amplitude_audit": {"ds2_test": _amplitude_audit(real_test_beats)},
+        "pools": {},
+    }
+
+    def _eval_pool(
+        pool_key: str,
+        fake_beats: List[np.ndarray],
+        labels_real: Any = None,
+        labels_fake: Any = None,
+    ) -> Dict[str, Any]:
+        seed_runs: List[Dict[str, Any]] = []
+        for idx, s in enumerate(seeds):
+            res = evaluate_generation(
+                real=real_test_beats,
+                fake=fake_beats,
+                fs=args.fs,
+                output_dir=(out_dir / pool_key) if idx == 0 else None,
+                max_samples=args.max_samples,
+                clinical_max_samples=args.clinical_max_samples,
+                expected_peak_ratio=expected_peak_ratio,
+                labels_real=labels_real,
+                labels_fake=labels_fake,
+                save_visuals=(not args.no_visuals) and (idx == 0),
+                include_projection=(not args.no_projection) and (idx == 0),
+                include_dtw=args.include_dtw,
+                include_prdc=True,
+                include_discriminative=True,
+                include_pearson=True,
+                fit_context_fid=fit_context_fid,
+                fed_checkpoint=fed_checkpoint,
+                seed=s,
+            )
+            seed_runs.append(res)
+        primary = seed_runs[0]
+        if len(seed_runs) > 1:
+            primary["multi_seed_summary"] = _aggregate_seed_metrics(seed_runs)
+            primary["per_seed_metrics"] = {
+                str(s): r["metrics"] for s, r in zip(seeds, seed_runs)
+            }
+        return primary
 
     if args.pool_u:
         pool_u = load_ecg_beats_npz(args.pool_u)
         fake_u_beats = _as_beat_list_2d(pool_u["beats"])
-        report["pools"]["pool_u"] = evaluate_generation(
-            real=real_test_beats,
-            fake=fake_u_beats,
-            fs=args.fs,
-            output_dir=out_dir / "pool_u",
-            max_samples=args.max_samples,
-            clinical_max_samples=args.clinical_max_samples,
-            save_visuals=not args.no_visuals,
-            include_projection=not args.no_projection,
-            include_dtw=args.include_dtw,
-            include_prdc=True,
-            include_discriminative=True,
-            include_pearson=True,
-            seed=args.seed,
-        )
+        report["amplitude_audit"]["pool_u"] = _amplitude_audit(fake_u_beats)
+        report["pools"]["pool_u"] = _eval_pool("pool_u", fake_u_beats)
 
     if args.pool_c:
         pool_c = load_ecg_beats_npz(args.pool_c)
         fake_c_beats = _as_beat_list_2d(pool_c["beats"])
-        report["pools"]["pool_c_matched"] = evaluate_generation(
-            real=real_test_beats,
-            fake=fake_c_beats,
-            fs=args.fs,
-            output_dir=out_dir / "pool_c_matched",
-            max_samples=args.max_samples,
-            clinical_max_samples=args.clinical_max_samples,
-            save_visuals=not args.no_visuals,
-            include_projection=not args.no_projection,
-            include_dtw=args.include_dtw,
-            include_prdc=True,
-            include_discriminative=True,
-            include_pearson=True,
-            seed=args.seed,
+        report["amplitude_audit"]["pool_c_matched"] = _amplitude_audit(fake_c_beats)
+        report["pools"]["pool_c_matched"] = _eval_pool(
+            "pool_c_matched",
+            fake_c_beats,
+            labels_real=ds2.get("y_binary"),
+            labels_fake=pool_c.get("y_binary"),
         )
 
         if args.real_train:
             ds1 = load_ecg_beats_npz(args.real_train)
             ds1_beats = _as_beat_list_2d(ds1["beats"])
+            report["amplitude_audit"]["ds1_full"] = _amplitude_audit(ds1_beats)
             ds2_rec_ids = ds2.get("record_ids")
+            ds2_y_aami = ds2.get("y_aami")
 
-            det_metric = DetectionUtility(abnormal_classes=(1,), seed=args.seed)
-            det_res = det_metric.compute(
-                ds1_real_x=ds1_beats,
-                ds1_real_y=ds1["y_binary"],
-                ds2_real_x=real_test_beats,
-                ds2_real_y=ds2["y_binary"],
-                synth_x=fake_c_beats,
-                synth_y=pool_c["y_binary"],
-                ds2_record_ids=ds2_rec_ids,
-                include_tr_plus_s=True,
-            )
+            downstream_block: Dict[str, Any] = {}
+            if downstream_clf in ("logreg", "both"):
+                det_metric = DetectionUtility(abnormal_classes=(1,), seed=primary_seed)
+                downstream_block["detection_ds2_slices"] = det_metric.compute(
+                    ds1_real_x=ds1_beats,
+                    ds1_real_y=ds1["y_binary"],
+                    ds2_real_x=real_test_beats,
+                    ds2_real_y=ds2["y_binary"],
+                    synth_x=fake_c_beats,
+                    synth_y=pool_c["y_binary"],
+                    ds2_record_ids=ds2_rec_ids,
+                    ds2_real_y_aami=ds2_y_aami,
+                    include_tr_plus_s=True,
+                )
+
+            if downstream_clf in ("cnn", "both"):
+                cnn_det = DetectionUtility(
+                    classifier=make_cnn_classifier(seed=primary_seed, epochs=cnn_epochs),
+                    abnormal_classes=(1,),
+                    seed=primary_seed,
+                )
+                cnn_res = cnn_det.compute(
+                    ds1_real_x=ds1_beats,
+                    ds1_real_y=ds1["y_binary"],
+                    ds2_real_x=real_test_beats,
+                    ds2_real_y=ds2["y_binary"],
+                    synth_x=fake_c_beats,
+                    synth_y=pool_c["y_binary"],
+                    ds2_record_ids=ds2_rec_ids,
+                    ds2_real_y_aami=ds2_y_aami,
+                    include_tr_plus_s=True,
+                )
+                downstream_block["detection_ds2_slices_cnn1d"] = cnn_res
+                if "detection_ds2_slices" not in downstream_block:
+                    downstream_block["detection_ds2_slices"] = cnn_res
 
             ks_valid = tuple(
                 k for k in (1, 5, 10, 20) if k <= min(len(ds1_beats), len(fake_c_beats))
@@ -198,7 +312,8 @@ def cmd_evaluate(args: argparse.Namespace) -> Dict[str, Any]:
                     ks=ks_valid,
                     max_queries=min(args.max_samples, len(real_test_beats)),
                     max_gallery=min(args.max_samples * 2, max(len(ds1_beats), len(fake_c_beats))),
-                    seed=args.seed,
+                    dtw_rerank_top_m=dtw_rerank_top_m,
+                    seed=primary_seed,
                 )
                 ret_res = ret_metric.compute(
                     ds2_x=real_test_beats,
@@ -209,10 +324,8 @@ def cmd_evaluate(args: argparse.Namespace) -> Dict[str, Any]:
                     synth_y=pool_c["y_binary"],
                 )
 
-            report["downstream"] = {
-                "detection_ds2_slices": det_res,
-                "retrieval_knn": ret_res,
-            }
+            downstream_block["retrieval_knn"] = ret_res
+            report["downstream"] = downstream_block
 
     summary_path = out_dir / "wp5_summary.json"
     summary_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -558,6 +671,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--no-visuals", action="store_true")
     p_ev.add_argument("--no-projection", action="store_true")
     p_ev.add_argument("--include-dtw", action="store_true")
+    p_ev.add_argument("--dtw-rerank-top-m", type=int, default=0, help="Top-M L2 candidates reranked by Sakoe-Chiba DTW in retrieval (e.g. 50)")
+    p_ev.add_argument("--fit-context-fid", action="store_true", help="Fit TS2Vec encoder on real beats for Context-FID")
+    p_ev.add_argument("--fed-checkpoint", type=str, default=None, help="Optional path to 1_lead_ECGFounder.pth for FED")
+    p_ev.add_argument("--downstream-clf", choices=["logreg", "cnn", "both"], default="logreg", help="Downstream detection classifier(s)")
+    p_ev.add_argument("--cnn-epochs", type=int, default=12, help="Training epochs for 1D-CNN downstream classifier")
+    p_ev.add_argument("--seeds", type=str, default=None, help="Comma-separated seeds for multi-seed mean+-SD (e.g. 42,43,44)")
     p_ev.add_argument("--seed", type=int, default=42)
 
     # verify

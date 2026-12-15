@@ -149,7 +149,7 @@ Mô hình là TransFusion (Sikder, Ramachandranpillai, Heintz, 2025; giấy phé
 **Baseline (R1):**
 
 1. Dữ liệu, 
-2. Tiền xử lý: lọc Butterworth thông dải 0,5 đến 40 Hz, bậc 2, lọc hai chiều (zero-phase, `sosfiltfilt`); **robust z-score mặc định** theo bản ghi và theo kênh, `(x - median) / (IQR + eps)`. `zscore` (mean/std) chỉ là tùy chọn ablation. 
+2. Tiền xử lý: lọc Butterworth thông dải 0,5 đến 40 Hz, bậc 2, lọc hai chiều (zero-phase, `sosfiltfilt`); **z-score mặc định** theo bản ghi, `(x - mean) / (std + eps)` (phương sai đơn vị, phù hợp giả định nhiễu Gaussian của diffusion). `robust_zscore` là tùy chọn ablation: `(x - median) / (max(IQR / 1.349, 0.5 * std) + eps)`. 
 **Câu hỏi**: 
   - Tính khả nghịch (intertibility) cùa dữ liệu : có khả năng tái tao dữ liệu sau khi chuẩn hóa 
   - padding: 

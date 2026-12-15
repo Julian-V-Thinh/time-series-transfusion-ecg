@@ -16,6 +16,7 @@ import numpy as np
 from configs import (
     DatasetSplit,
     SplitConfig,
+    beat_symbols,
     build_dataset_split,
     check_leakage_data,
     check_smoke_leakage_data,
@@ -407,6 +408,10 @@ def segment_record(
 
     r_sorted = np.asarray(rpeaks, dtype=np.int64)
     w = cfg.windowing
+    if not cfg.windowing.uses_rpeaks and ann_ok and len(ann_samples):
+        # Hard fixed windows have no detector anchors; use beat annotations for labeling/RR context.
+        beat_mask = np.asarray([str(s) in beat_symbols for s in ann_symbols], dtype=bool)
+        r_sorted = np.asarray(ann_samples, dtype=np.int64)[beat_mask]
     kept_indices: list[int] = []
     kept_spans: list[tuple[int, int]] = []
     trace_rows: list[dict[str, Any]] = []

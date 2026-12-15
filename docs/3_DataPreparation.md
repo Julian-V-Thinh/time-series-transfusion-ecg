@@ -55,10 +55,11 @@ Mã nguồn: `src/data/processing/preprocessing.py` (shim tương thích:
 
 1. **Lọc nhiễu**: Butterworth band-pass bậc 2, 0.5–40 Hz, zero-phase bằng
    `scipy.signal.sosfiltfilt`. Cấu hình mặc định `PreprocessConfig`.
-2. **Chuẩn hóa**: mặc định `robust_zscore` theo công thức WP1
-   `(x - median) / (IQR + eps)`, tính trên toàn bản ghi. `zscore` (mean/std) chỉ
-   là tùy chọn ablation. Có thể giới hạn biên bằng `clip_sigma`. Với bản ghi
-   IQR ≈ 0 (tín hiệu phẳng/lượng tử hóa), scale fallback về std để tránh chia 0.
+2. **Chuẩn hóa**: mặc định `zscore` theo bản ghi, `(x - mean) / (std + eps)`,
+   để phương sai đơn vị phù hợp giả định nhiễu Gaussian của diffusion. Tùy chọn
+   `robust_zscore` dùng `(x - median) / (max(IQR / 1.349, 0.5 * std) + eps)`
+   (chuẩn hóa IQR theo thang Gaussian, floor bằng `0.5 * std` để tránh IQR sụp
+   ở nhịp chậm/tín hiệu phẳng). Có thể giới hạn biên bằng `clip_sigma`.
 3. Mọi bước tính trên **từng bản ghi** nên không rò rỉ thống kê giữa các tập.
 
 `preprocess_record_traced()` trả về `raw`, `filtered`, `normalized`, thống kê

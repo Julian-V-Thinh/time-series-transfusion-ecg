@@ -1,3 +1,4 @@
+
 """Fidelity: how close are synthetic beats to real beats (shape, spectrum, distribution).
 
 Vector-space metrics receive beats resampled to one length (``arrays.unify``);
@@ -21,7 +22,7 @@ from . import register_metric
 from .arrays import as_3d, as_pair, flatten_samples, sample_beats_pair
 from .base import BaseMetric
 from .distances import (EPS, frechet_distance, jsd_1d, multi_scale_mmd2, nearest_index,
-                        pairwise_sq_dists, wasserstein_1d)
+                        pairwise_sq_dists, sakoe_chiba_dtw_distance, wasserstein_1d)
 from .spectral import autocorrelation, mean_fft_magnitude, power_spectral_density, welch_band_psd
 
 __all__ = ["MMDSquared", "WelchPSDBand", "PSD", "FFTMAE", "ACF", "RMSE", "DTW", "PearsonBestMatch",
@@ -154,21 +155,25 @@ class RMSE(BaseMetric):
 
 @register_metric("fidelity_dtw_nearest")
 class DTW(BaseMetric):
-    """Mean normalised DTW between each fake and its nearest real (needs ``dtw-python``)."""
+    """Mean normalised Sakoe-Chiba banded DTW between each fake and its nearest real."""
 
-    def __init__(self, name=None, *, channel=0, max_samples=64, seed=42, length=None):
+    def __init__(self, name=None, *, channel=0, band_ratio: float = 0.10, max_samples=64, seed=42, length=None):
         super().__init__(name, max_samples=max_samples, seed=seed, length=length)
         self.channel = int(channel)
+        self.band_ratio = float(band_ratio)
 
     def compute(self, real: Any, fake: Any) -> float:
-        try:
-            from dtw import dtw
-        except ImportError as exc:
-            raise ImportError("DTW requires the optional 'dtw-python' package") from exc
         r, f = _vec_pair(self, real, fake)
         nn = nearest_index(flatten_samples(f), flatten_samples(r))
-        vals = [float(dtw(f[i, :, self.channel], r[j, :, self.channel],
-                          distance_only=True).normalizedDistance) for i, j in enumerate(nn)]
+        vals = [
+            sakoe_chiba_dtw_distance(
+                f[i, :, self.channel],
+                r[j, :, self.channel],
+                band_ratio=self.band_ratio,
+                normalize=True,
+            )
+            for i, j in enumerate(nn)
+        ]
         return float(np.mean(vals))
 
 
