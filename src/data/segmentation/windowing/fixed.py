@@ -1,51 +1,71 @@
-"""Fixed-length ECG windowing baselines (hard stride, B1a R-peak aligned, B1b single-beat edge-padded)."""
+
 from __future__ import annotations
-
+from typing import List, Optional, Sequence, Tuple
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
-
 import numpy as np
 
-from . import register_windower
-from .adaptive_rr import AdaptiveRRConfig, _count_other_peaks, segment_adaptive_rr
 from .base import BaseWindower
+from . import register_windower
 
-__all__ = [
-    "FixedStrideWindowing",
-    "SingleBeatEdgePaddedWindowing",
-    "RPeakAlignedFixedWindowing",
-    "RPeakAlignedFixedWindowConfig",
-    "compute_matched_stride",
-    "segment_fixed_window",
-]
-
+# [Loại]_[Cơ chế]_[Ràng buộc]
 
 @register_windower("fixed_stride")
 class FixedStrideWindowing(BaseWindower):
-    """Hard sliding fixed-length windowing ignoring R-peaks."""
 
     def __init__(self, seq_len: int, stride: int):
+        """Initialize the window length and stride.
+
+        Args:
+              seq_len: Number of samples in each window.
+              stride: Sample offset between consecutive windows.
+
+          Raises:
+          ValueError: If ``seq_len`` or ``stride`` is not positive.
+
+        """
+
         if seq_len <= 0 or stride <= 0:
+
             raise ValueError("seq_len and stride must be > 0")
+
         self.seq_len = int(seq_len)
+
         self.stride = int(stride)
 
     def apply(
         self,
         signals: np.ndarray,
     ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
-        arr = np.asarray(signals, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr[:, None]
-        total, leads = arr.shape
+        """Cut a record into consecutive fixed-length windows.
+
+
+        Args:
+            signals: Record with shape ``(T, leads)``.
+
+        Returns:
+            A pair ``(windows, spans)`` with stacked ``(N, seq_len, leads)``
+
+        windows and their half-open sample spans. Empty windows are
+        returned when the record is shorter than ``seq_len``.
+
+        """
+
+        total, leads = signals.shape
+
         if total < self.seq_len:
+
             return np.empty((0, self.seq_len, leads), dtype=np.float32), []
 
         spans = [
             (start, start + self.seq_len)
             for start in range(0, total - self.seq_len + 1, self.stride)
         ]
-        windows = np.stack([arr[start:end] for start, end in spans], axis=0).astype(np.float32)
+
+        windows = np.stack(
+            [signals[start:end] for start, end in spans],
+            axis=0,
+        ).astype(np.float32)
+
         return windows, spans
 
 
@@ -56,34 +76,58 @@ def compute_matched_stride(
     step_beats: int = 2,
     r_peak_offset: int = 256,
 ) -> int:
-    """Compute stride for FixedStrideWindowing to match RPeakAlignedFixedWindowing window count."""
+    """Tính toán tham số stride cho FixedStrideWindowing sao cho tổng số cửa sổ
+    sinh ra trên toàn bộ dataset khớp với RPeakAlignedFixedWindowing.
+
+    Args:
+        records_lengths: Danh sách tổng số mẫu (T) của từng bản ghi.
+        records_r_peaks: Danh sách mảng r_peaks tương ứng của từng bản ghi.
+        seq_len: Độ dài cửa sổ (mặc định 512).
+        step_beats: Bước nhảy số nhịp của phương pháp đối chiếu.
+        r_peak_offset: Vị trí neo đỉnh R của phương pháp đối chiếu.
+
+    Returns:
+        Giá trị stride nguyên tối ưu cho FixedStrideWindowing.
+    """
     target_total_windows = 0
     valid_spans_lengths = []
 
     for total, r_peaks in zip(records_lengths, records_r_peaks):
         if total < seq_len or len(r_peaks) == 0:
             continue
+
+
         r_sorted = np.sort(np.asarray(r_peaks, dtype=np.int64))
         count = 0
         for idx in range(0, len(r_sorted), step_beats):
             start = int(r_sorted[idx]) - r_peak_offset
             if start >= 0 and (start + seq_len) <= total:
                 count += 1
+
         target_total_windows += count
         valid_spans_lengths.append(total - seq_len)
 
     if target_total_windows == 0 or not valid_spans_lengths:
         return seq_len
 
+
     num_records = len(valid_spans_lengths)
     denominator = max(1, target_total_windows - num_records)
     estimated_stride = int(round(sum(valid_spans_lengths) / denominator))
+
     return max(1, estimated_stride)
 
 
 @register_windower("single_beat_edge_padded")
 class SingleBeatEdgePaddedWindowing(BaseWindower):
-    """B1b baseline: one beat ``[-before, +after]`` edge-padded to ``pad_to``."""
+    """B1b baseline: one beat ``[-before, +after]`` edge-padded to ``pad_to``.
+
+    The source window is ``108 + 180 = 288`` samples around each annotated /
+    detected R-peak.  It is placed inside the ``pad_to = 512`` output so the R
+    peak sits at ``r_peak_offset`` (default 256), then edge padding fills the
+    remainder.  Edge padding (replication) is used instead of zeros because
+    after z-scoring zero is the signal mean, not the isoelectric baseline.
+    """
 
     def __init__(
         self,
@@ -112,6 +156,7 @@ class SingleBeatEdgePaddedWindowing(BaseWindower):
 
     @staticmethod
     def _extract_edge(arr: np.ndarray, start: int, end: int, target: int) -> np.ndarray:
+        """Extract ``[start, end)`` and edge-pad clipped samples to ``target``."""
         total = int(arr.shape[0])
         left = max(0, -int(start))
         right = max(0, int(end) - total)
@@ -170,6 +215,19 @@ class RPeakAlignedFixedWindowing(BaseWindower):
         r_peak_offset: int = 256,
         step_beats: int = 2,
     ):
+        """Initialize the window length, R-peak anchor offset, and beat stride.
+
+        Args:
+            seq_len: Number of samples in each window (default: 512 at 360Hz).
+            r_peak_offset: Target index of the anchor R-peak within each window
+                (default: 256, centering the R-peak).
+            step_beats: Number of R-peaks to advance between consecutive windows
+                (default: 2 to reduce overlap across ~1.42s windows).
+
+        Raises:
+            ValueError: If ``seq_len`` or ``step_beats`` is not positive, or if
+                ``r_peak_offset`` is outside ``[0, seq_len - 1]``.
+        """
         if seq_len <= 0 or step_beats <= 0:
             raise ValueError("seq_len and step_beats must be > 0")
         if not (0 <= r_peak_offset < seq_len):
@@ -184,26 +242,40 @@ class RPeakAlignedFixedWindowing(BaseWindower):
         signals: np.ndarray,
         r_peaks: np.ndarray,
     ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
-        arr = np.asarray(signals, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr[:, None]
-        total, leads = arr.shape
+        """Cut a record into consecutive R-peak-aligned fixed-length windows.
+
+        Args:
+            signals: Preprocessed ECG record with shape ``(T, leads)``.
+            r_peaks: 1D array of sample indices corresponding to R-peaks.
+
+        Returns:
+            A pair ``(windows, spans)`` with stacked ``(N, seq_len, leads)``
+            windows and their half-open sample spans. Empty windows are
+            returned when no valid R-peak window fits within the record.
+        """
+        total, leads = signals.shape
         if total < self.seq_len or len(r_peaks) == 0:
             return np.empty((0, self.seq_len, leads), dtype=np.float32), []
 
         r_peaks = np.sort(np.asarray(r_peaks, dtype=np.int64))
+
         spans: List[Tuple[int, int]] = []
         for idx in range(0, len(r_peaks), self.step_beats):
             r_pos = int(r_peaks[idx])
             start = r_pos - self.r_peak_offset
             end = start + self.seq_len
+
             if start >= 0 and end <= total:
                 spans.append((start, end))
 
         if not spans:
             return np.empty((0, self.seq_len, leads), dtype=np.float32), []
 
-        windows = np.stack([arr[start:end] for start, end in spans], axis=0).astype(np.float32)
+        windows = np.stack(
+            [signals[start:end] for start, end in spans],
+            axis=0,
+        ).astype(np.float32)
+
         return windows, spans
 
 
@@ -216,7 +288,6 @@ class RPeakAlignedFixedWindowConfig:
     mode: str = "raw"
     pad_boundary: bool = False
 
-
 def segment_fixed_window(
     signal: np.ndarray,
     r_peaks: Sequence[int],
@@ -227,7 +298,15 @@ def segment_fixed_window(
     cfg: Optional[RPeakAlignedFixedWindowConfig] = None,
     adaptive_cfg: Optional[AdaptiveRRConfig] = None,
 ) -> Dict[str, Any]:
-    """Segment one 1-D ECG into R-aligned fixed-length windows (B1a raw or B1b edge-pad)."""
+    """
+    Segment one already-filtered & normalized 1D ECG recording into R-aligned
+    fixed-length windows (default Fixed-512, r_offset=256):
+      - `mode="raw"` (Baseline B1a): direct slice `[R_j - r_offset : R_j - r_offset + W]`
+        from the continuous signal (naturally captures adjacent-beat bleed for comparison).
+      - `mode="single_beat_edge_pad"` (Baseline B1b): takes the clean single-beat Adaptive-RR
+        waveform and places its R-peak at `r_offset` inside a `W`-sample canvas, edge-padding
+        unused left/right tails (0.0% neighbor bleed, isolates padding-tail effect).
+    """
     cfg = cfg or RPeakAlignedFixedWindowConfig()
     if cfg.mode not in ("raw", "single_beat_edge_pad"):
         raise ValueError(f"Unsupported RPeakAlignedFixedWindowConfig.mode: {cfg.mode}")
@@ -242,6 +321,7 @@ def segment_fixed_window(
         raise ValueError(f"r_offset={r_off} must lie strictly inside (0, {W}).")
 
     if cfg.mode == "single_beat_edge_pad":
+
         adapt = segment_adaptive_rr(
             signal=sig,
             r_peaks=peaks,
@@ -301,6 +381,7 @@ def segment_fixed_window(
             "stats": stats,
         }
 
+
     y_bin_in = np.asarray(y_binary, dtype=np.int64).reshape(-1) if y_binary is not None else None
     y_aami_in = np.asarray(y_aami).reshape(-1) if y_aami is not None else None
     keep_in = np.asarray(keep_mask, dtype=bool).reshape(-1) if keep_mask is not None else None
@@ -338,7 +419,7 @@ def segment_fixed_window(
         else:
             beat = sig[start:end].copy()
 
-        n_nb = _count_other_peaks(peaks, j, max(0, start), min(n_sig, end))
+        n_nb = _count_neighbor_r_peaks(peaks, j, max(0, start), min(n_sig, end))
         neighbor_counts.append(n_nb)
         if n_nb > 0:
             n_neighbor_contaminated += 1

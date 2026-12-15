@@ -70,11 +70,12 @@ def _build_windowing_cfg(args: argparse.Namespace):
                 guard_samples=args.guard_samples,
             )
         )
+    r_peak_offset = int(getattr(args, "r_peak_offset", 256))
     if args.windowing == "b1a_fixed_512":
-        return FixedWindowConfig(mode="rpeak_aligned", seq_len=512, r_peak_offset=256)
+        return FixedWindowConfig(mode="rpeak_aligned", seq_len=512, r_peak_offset=r_peak_offset)
     if args.windowing == "b1b_single_beat_512":
         return FixedWindowConfig(
-            mode="single_beat", seq_len=512, before=108, after=180, r_peak_offset=256
+            mode="single_beat", seq_len=512, before=108, after=180, r_peak_offset=r_peak_offset
         )
     raise ValueError(f"Unsupported windowing preset: {args.windowing}")
 
@@ -595,6 +596,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--min-len", type=int, default=144)
     p_prep.add_argument("--max-len", type=int, default=540)
     p_prep.add_argument("--guard-samples", type=int, default=18)
+    p_prep.add_argument(
+        "--r-peak-offset",
+        type=int,
+        default=256,
+        help="R-peak index inside fixed-512 windows (B1a/B1b); default 256 (ratio=0.50)",
+    )
     p_prep.add_argument("--val-size", type=int, default=4)
     p_prep.add_argument("--seed", type=int, default=42)
     p_prep.add_argument("--smoke", action="store_true")
