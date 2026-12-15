@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """Unified CLI for the end-to-end ECG_TransFusion pipeline (WP1 -> WP5).
 

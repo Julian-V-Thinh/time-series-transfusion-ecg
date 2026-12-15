@@ -6,7 +6,12 @@ from typing import AbstractSet, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from configs import beat_symbols, aami_strict_label, binary_label
+from configs import aami_strict_label, binary_label
+
+try:
+    from configs import BEAT_SYMBOLS
+except ImportError:
+    from configs import beat_symbols as BEAT_SYMBOLS
 
 __all__ = [
     "load_atr_annotations",
@@ -52,7 +57,7 @@ def filter_beat_annotations(
     samples: np.ndarray,
     symbols: Sequence[str],
     *,
-    allowed_beat_symbols: AbstractSet[str] = beat_symbols,
+    allowed_beat_symbols: AbstractSet[str] = BEAT_SYMBOLS,
 ) -> Tuple[np.ndarray, List[str]]:
     """Keep only beat annotations (dropping rhythm/noise/non-beat markers like '+', '~', '|').
 
@@ -118,7 +123,7 @@ def nearest_annotation_label(
     candidates: List[Tuple[int, int, str]] = []
     for k in range(lo, hi):
         sym = syms[k]
-        if beat_only and sym not in beat_symbols:
+        if beat_only and sym not in BEAT_SYMBOLS:
             continue
         dist = abs(int(arr[k]) - target)
         # Tie-breaker: prefer symbols with a strict AAMI label (0) over unmapped beat symbols (1)
@@ -130,3 +135,6 @@ def nearest_annotation_label(
 
     _, _, best_sym = min(candidates, key=lambda item: (item[0], item[1]))
     return aami_strict_label(best_sym), binary_label(best_sym)
+
+
+

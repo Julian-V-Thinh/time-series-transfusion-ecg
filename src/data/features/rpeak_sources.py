@@ -1,3 +1,4 @@
+
 """R-peak sources for adaptive RR-interval windowing."""
 from __future__ import annotations
 
@@ -94,9 +95,12 @@ class AnnRPeakSource:
     def __init__(self, data_dir: str | Path, *, beat_symbols: Sequence[str] | None = None):
         self.data_dir = Path(data_dir)
         if beat_symbols is None:
-            from configs import BEAT_SYMBOLS
+            try:
+                from configs import BEAT_SYMBOLS as _default_beat_symbols
+            except ImportError:
+                from configs import beat_symbols as _default_beat_symbols
 
-            beat_symbols = BEAT_SYMBOLS
+            beat_symbols = _default_beat_symbols
         self.beat_symbols = frozenset(beat_symbols)
 
     def extract(
